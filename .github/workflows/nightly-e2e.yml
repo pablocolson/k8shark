@@ -59,6 +59,8 @@ jobs:
       # No --set worker.demo=true here, unlike ci.yml's e2e-kind — the whole
       # point of this workflow is to exercise the real capture path (AF_PACKET
       # + hostNetwork + capabilities + RBAC-driven k8s enrichment).
+      # capture.onDemand is on by default (no worker pods until a session is
+      # started), so pin the legacy always-on DaemonSet to get a worker to probe.
       - name: helm install (real capture)
         run: |
           helm install k8shark helm/k8shark \
@@ -67,6 +69,7 @@ jobs:
             --set image.front=k8shark-front \
             --set image.tag=nightly \
             --set image.pullPolicy=Never \
+            --set capture.onDemand.enabled=false \
             --wait --timeout=5m
 
       - name: Deploy an HTTP traffic target + generator
