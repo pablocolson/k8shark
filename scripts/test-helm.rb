@@ -21,6 +21,10 @@ def check(condition, message)
 end
 
 defaults = chart
+memcached = chart("--set", "worker.memcachedPorts={11212,11213}")
+worker_args = pod(memcached, "k8shark-worker").fetch("containers").first.fetch("args")
+check(worker_args.include?("--memcached-ports=11212,11213"), "missing custom Memcached ports")
+
 hub = pod(defaults, "k8shark-hub")
 container = hub.fetch("containers").first
 check(container.fetch("args").none? { |arg| arg.start_with?("--export-file=") }, "file export should be opt-in")

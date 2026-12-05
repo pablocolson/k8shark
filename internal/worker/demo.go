@@ -123,7 +123,7 @@ func genEntry(rnd *rand.Rand, node, nodeIP string, seq int64) *api.Entry {
 	for dst.name == src.name {
 		dst = demoServices[rnd.Intn(len(demoServices))]
 	}
-	kind := rnd.Intn(12)
+	kind := rnd.Intn(13)
 	hairpin := false
 	switch seq % 20 {
 	case 0:
@@ -250,6 +250,20 @@ func genEntry(rnd *rand.Rand, node, nodeIP string, seq int64) *api.Entry {
 		genMongo(rnd, e)
 	case 8: // Kafka
 		genKafka(rnd, e)
+	case 12: // Memcached
+		e.Protocol = api.ProtocolMemcached
+		e.Destination = api.Endpoint{IP: "10.0.2.26", Port: memcachedPort, Name: "memcached", Namespace: "platform"}
+		keys := rnd.Intn(4) + 1
+		hits := rnd.Intn(keys + 1)
+		outcome := "miss"
+		if hits > 0 {
+			outcome = "hit"
+		}
+		e.Request = api.Payload{Command: "gets", Summary: fmt.Sprintf("gets (%d keys)", keys),
+			Memcached: &api.MemcachedDetail{Command: "gets", Keys: keys}}
+		e.Response = api.Payload{Summary: fmt.Sprintf("%s (%d hits)", outcome, hits),
+			Memcached: &api.MemcachedDetail{Outcome: outcome, Hits: &hits, ValueBytes: new(int64(hits * 64))}}
+		e.Status = "success"
 	case 5: // AMQP (RabbitMQ 0-9-1)
 		op := amqpOps[rnd.Intn(len(amqpOps))]
 		e.Protocol = api.ProtocolAMQP

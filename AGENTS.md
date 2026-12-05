@@ -66,7 +66,7 @@ user-visible capability.
   optional Postgres bind params (`--redact-pg-params`); the **raw hex view is scrubbed too** (HTTP, RESP,
   Postgres password/bind, MySQL auth, AMQP SASL, Kafka SASL, Mongo SASL), length-preserving.
 - Capture tuning: `--body-bytes`, `--raw-bytes` (<0 disables raw), `--capture-bodies`, `--iface`, custom ports
-  (`--http-ports`, `--redis-ports`, `--valkey-ports`, `--amqp-ports`).
+  (`--http-ports`, `--redis-ports`, `--valkey-ports`, `--amqp-ports`, `--memcached-ports`).
 
 ### Protocols dissected (`pkg/api` `Protocol*`)
 - **HTTP/1.x** (methods, status, headers, bodies with bounded gzip/deflate decoding, HEAD and 1xx handling,
@@ -80,6 +80,8 @@ user-visible capability.
   to the wrong request.
 - **Redis / Valkey** (RESP2/RESP3, pipelined subscription confirmations and standalone pub/sub messages,
   DB tracking from successful `SELECT`, filterable errors and `MOVED`/`ASK` targets; Valkey by port).
+- **Memcached** (text commands, FIFO replies, one-way `noreply`; metadata only: no keys, values,
+  error text or raw payloads; binary and meta skipped).
 - **PostgreSQL** (simple + extended query, portals, bind params, row counts, SQLSTATE errors, tx status,
   multi-statement simple queries coalesced at ReadyForQuery, PortalSuspended).
 - **MySQL/MariaDB** (COM_QUERY, prepared statements incl. PREPARE_OK definition blocks, result sets, errors).
@@ -240,10 +242,10 @@ make ui         # React build → ui/dist
 
 ## Protocols & dispatch
 
-Dissected today: **HTTP/1.x (+ WebSocket), DNS (UDP/TCP), Redis/Valkey (RESP2/RESP3, incl. pub/sub), Postgres,
+Dissected today: **HTTP/1.x (+ WebSocket), DNS (UDP/TCP), Redis/Valkey (RESP2/RESP3, incl. pub/sub), Memcached (text), Postgres,
 MySQL, MongoDB, Kafka, AMQP 0-9-1, generic L4 (tcp/udp flows + icmp)** — see "Features" above. `route()` in
 `worker.go`: TCP → `tcpassembly` → `consumeStream()` dispatches by **server port** (6379 Redis, 5432 Postgres,
-3306 MySQL, 27017 MongoDB, 9092 Kafka, 5672 AMQP, 53 DNS-over-TCP, configurable extra ports, else content
+3306 MySQL, 27017 MongoDB, 9092 Kafka, 5672 AMQP, 53 DNS-over-TCP, 11211 Memcached, configurable extra ports, else content
 sniff / HTTP); UDP → DNS handler or generic UDP flow; ICMP →
 per-packet entry. Any TCP conn that produced an L7 entry is flagged (`markL7`) so it isn't also emitted as a
 generic L4 flow. Redis/Valkey groups subscription confirmations and applies `SELECT` in reply order.

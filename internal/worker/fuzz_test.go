@@ -46,6 +46,16 @@ func FuzzConsumePostgres(f *testing.F) {
 	})
 }
 
+func FuzzConsumeMemcached(f *testing.F) {
+	f.Add([]byte("gets a b\r\n"), []byte("VALUE a 0 5 10\r\nvalue\r\nEND\r\n"))
+	f.Add([]byte("set a 0 0 5 noreply\r\nvalue\r\nget b\r\n"), []byte("END\r\n"))
+	f.Add([]byte("cas a 0 0 1 4\r\nx\r\ndelete b\r\n"), []byte("EXISTS\r\nSERVER_ERROR failure\r\n"))
+	f.Add([]byte("\x80\x00"), []byte("\x81\x00"))
+	f.Fuzz(func(t *testing.T, request, response []byte) {
+		fuzzTCPExchange(memcachedPort, request, response)
+	})
+}
+
 func FuzzConsumeAMQP(f *testing.F) {
 	f.Add(amqpFrame(amqpFrameMethod, 1, amqpMethod(amqpClassQueue, 10,
 		append(appendU16(nil, 0), amqpShortStrBytes("q")...))))

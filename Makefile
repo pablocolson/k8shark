@@ -80,7 +80,7 @@ bench:
 FUZZTIME ?= 30s
 fuzz:
 	@for pkg_tgt in \
-		internal/worker:FuzzConsumeRedis internal/worker:FuzzConsumePostgres \
+		internal/worker:FuzzConsumeRedis internal/worker:FuzzConsumeMemcached internal/worker:FuzzConsumePostgres \
 		internal/worker:FuzzConsumeAMQP internal/worker:FuzzConsumeStream \
 		internal/worker:FuzzConsumeMySQL internal/worker:FuzzConsumeMongo \
 		internal/worker:FuzzConsumeKafka internal/worker:FuzzConsumeDNSTCP \

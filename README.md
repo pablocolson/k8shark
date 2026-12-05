@@ -31,8 +31,9 @@ A single Go binary provides three roles, selected by sub-command:
 
 ## Features
 
-- **Real-time L7 traffic** — HTTP, DNS, Redis/Valkey (RESP2/RESP3, incl. pub/sub), Postgres, AMQP 0-9-1, and generic TCP/UDP/ICMP flows, paired request↔response with latency.
+- **Real-time L7 traffic** — HTTP, DNS, Redis/Valkey (RESP2/RESP3, incl. pub/sub), Memcached (text metadata), Postgres, AMQP 0-9-1, and generic TCP/UDP/ICMP flows, paired request↔response with latency.
 - **Redis/Valkey troubleshooting** — multi-channel subscription confirmations stay with their command; `redis.errorKind`, `redis.slot`, and `redis.redirectTarget` filter observed cluster redirects without implying the client retried.
+- **Memcached privacy** — the text dissector retains only commands, outcomes, key/hit counts, and value sizes. It never retains keys, values, error text, or raw payloads, regardless of capture flags. Synthesized pcap contains metadata summaries only. Binary and meta protocols are not dissected.
   AMQP methods are standalone sender→receiver events: the detail shows the channel, delivery tag and applicable acknowledgment/requeue/redelivery flags, without inferring delivery-to-ack latency.
   Kafka reports an outcome as `decoded` when it observes a definite error or verifies all applicable error codes. `partial` means it read some codes but hit the scan limit or an unreadable field before verifying success; `unknown` means no outcome was decoded. Both use an empty status, so they still count as traffic but not as successes, warnings or errors. Use `kafka.decodeState`, `kafka.errorCode` (zero only for decoded success) and `kafka.groupId` to filter these entries.
   FIFO dissectors show requests and responses separately when a pending-queue gap makes pairing unreliable.
@@ -176,6 +177,7 @@ verify a private-CA cert on its `wss://` hub connection).
 | `worker.iface` | `""` | Capture interface (`""` = any). |
 | `worker.privileged` | `true` | AF_PACKET needs elevated privileges + host network. |
 | `worker.valkeyPorts` / `worker.amqpPorts` | `[]` | Extra RESP/AMQP ports beyond the 6379/5672 defaults. |
+| `worker.memcachedPorts` | `[]` | Extra Memcached text ports beyond the 11211 default (`--memcached-ports`). |
 | `worker.capture.*` | see values.yaml | Per-direction body/raw capture-depth bounds + header redaction (`redactHeaders`, default on). |
 | `worker.tls.enabled` | `false` | Attach eBPF uprobes to OpenSSL/boringssl to decrypt TLS traffic. Needs `hostPID` + `BPF`/`PERFMON`/`SYS_ADMIN`/`SYS_RESOURCE`/`SYS_PTRACE` and a node with BTF. |
 | `worker.tls.goTLS` | `false` | Go `crypto/tls` uprobes — not implemented yet. |
@@ -266,7 +268,7 @@ coverage limits.
 
 ## Protocols dissected
 
-HTTP · DNS · Redis/Valkey (RESP2/RESP3, incl. pub/sub) · Postgres · AMQP
+HTTP · DNS · Redis/Valkey (RESP2/RESP3, incl. pub/sub) · Memcached (text metadata) · Postgres · AMQP
 0-9-1 · generic TCP/UDP flows + ICMP. TLS-wrapped traffic dissects the same
 way once decrypted by the eBPF layer — dispatch there is by content-sniff
 rather than port, since the traffic has already left the network stack by

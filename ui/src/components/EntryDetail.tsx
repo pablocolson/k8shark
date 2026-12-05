@@ -367,6 +367,12 @@ function MessageTab({
       push(rows, "cluster slot", p.redis?.slot);
       push(rows, "redirect target", p.redis?.redirectTarget);
     }
+  } else if (protocol === "memcached") {
+    push(rows, "command", p.memcached?.command);
+    push(rows, "outcome", p.memcached?.outcome);
+    push(rows, "requested keys", p.memcached?.keys);
+    push(rows, "hits", p.memcached?.hits);
+    push(rows, "value bytes", p.memcached?.valueBytes);
   } else if (protocol === "mysql") {
     if (side === "request") {
       push(rows, "query", p.query);
