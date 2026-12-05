@@ -144,7 +144,7 @@ func aggregateGroups(entries []*api.Entry, groupBy string) []GroupSummary {
 				a.Warnings++
 			}
 			a.protocols[string(e.Protocol)] = struct{}{}
-			if e.Pairing == "" {
+			if e.Pairing == "" && !e.HTTPResponseOpen() {
 				a.elapsed = append(a.elapsed, e.ElapsedMs)
 			}
 			if e.Timestamp.Before(a.FirstSeen) {

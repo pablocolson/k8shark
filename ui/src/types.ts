@@ -74,11 +74,22 @@ export interface RawView {
   truncated?: boolean;
 }
 
+export type HTTPBodyState = "complete" | "truncated-preview" | "incomplete" | "open";
+
 export interface HTTPDetail {
   version?: string;
   query?: Record<string, string>;
   contentType?: string;
   ttfbMs?: number;
+  timingSource?: "capture" | "parser" | "demo";
+  uploadMs?: number;
+  finalTtfbMs?: number;
+  downloadMs?: number;
+  uploadOverlapMs?: number;
+  bodyState?: HTTPBodyState;
+  observedBytes?: number;
+  transferEncoding?: string[];
+  trailers?: Record<string, string>;
 }
 
 export interface DNSQuestion {
@@ -234,6 +245,7 @@ export interface Entry {
   protocol: Protocol;
   timestamp: string;
   elapsedMs: number;
+  httpStreamRevision?: boolean;
   node: string;
   nodeIp?: string;
   src: Endpoint;
@@ -339,6 +351,7 @@ export interface Envelope {
   // same as that many "entry" frames in order (the hub coalesces the live
   // feed and history replay to cut frame count).
   entries?: Entry[];
+  removedIds?: string[];
   stats?: Stats;
   filter?: string;
   error?: string;

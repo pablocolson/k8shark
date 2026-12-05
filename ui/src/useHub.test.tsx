@@ -275,4 +275,13 @@ describe("useHub flush updater", () => {
     expect(flushUpdater([original], 2)([first, corrected])).toEqual([first, corrected]);
     expect(flushUpdater([corrected, original], 2)([])).toEqual([corrected]);
   });
+
+  it("replaces a completed HTTP stream in place or removes it from an open-only view", () => {
+    const open = fakeEntry("stream");
+    const final = { ...open, httpStreamRevision: true, elapsedMs: 1200 };
+    const another = fakeEntry("another");
+    expect(flushUpdater([final, open], 5)([another, open])).toEqual([another, final]);
+    expect(flushUpdater([open], 5)([another, final])).toEqual([another, final]);
+    expect(flushUpdater([open], 5, new Set([open.id]))([another, open])).toEqual([another]);
+  });
 });

@@ -163,7 +163,7 @@ export function EntryDetail({
 
       <div className="detail-meta">
         <Meta k="status" v={String(entry.statusCode || entry.status || (entry.protocol === "kafka" ? "unknown" : "—"))} />
-        {entry.protocol !== "amqp" && <Meta k="latency" v={entry.pairing ? "—" : `${entry.elapsedMs} ms`} />}
+        {entry.protocol !== "amqp" && <Meta k="latency" v={entry.pairing || entry.response.http?.bodyState === "open" ? "—" : `${entry.elapsedMs} ms`} />}
         <Meta k="node" v={entry.node} sub={entry.nodeIp} />
         <Meta k="time" v={new Date(entry.timestamp).toLocaleString([], { hour12: false })} />
         {entry.appsec && (
@@ -244,13 +244,28 @@ function visibleTabs(e: Entry): TabId[] {
   const tabs: TabId[] = ["overview", "request", "response"];
   const isHTTP = e.protocol === "http";
   if (isHTTP && (hasHeaders(e.request) || hasHeaders(e.response))) tabs.push("headers");
-  if (e.request.body || e.response.body) tabs.push("body");
+  if (hasBodyDetail(e.request) || hasBodyDetail(e.response)) tabs.push("body");
   if (e.request.raw || e.response.raw) tabs.push("raw");
   if (e.l4) tabs.push("l4");
   return tabs;
 }
 
 const hasHeaders = (p: Payload) => !!p.headers && Object.keys(p.headers).length > 0;
+const hasBodyDetail = (p: Payload) => !!p.body ||
+  (p.http?.bodyState !== undefined && (p.http.bodyState !== "complete" || !!p.http.observedBytes));
+
+const httpBodyLabels = {
+  complete: "complete",
+  "truncated-preview": "preview truncated",
+  incomplete: "incomplete",
+  open: "open",
+} as const;
+
+function HTTPBodyBadge({ p }: { p: Payload }) {
+  const state = p.http?.bodyState;
+  if (!state) return null;
+  return <span className={`chip http-body-${state}`}>{httpBodyLabels[state]}</span>;
+}
 
 // --- Overview ---------------------------------------------------------------
 
@@ -317,8 +332,45 @@ function OverviewTab({ entry }: { entry: Entry }) {
     push(rows, "bytes", rq.bytes);
   }
   return (
-    <Section title="overview">
-      <KV rows={rows} />
+    <>
+      <Section title="overview">
+        <KV rows={rows} />
+        {rs.http?.bodyState && <div className="subhead">response body <HTTPBodyBadge p={rs} /></div>}
+      </Section>
+      {proto === "http" && <HTTPTiming entry={entry} />}
+    </>
+  );
+}
+
+function HTTPTiming({ entry }: { entry: Entry }) {
+  const upload = entry.request.http?.uploadMs;
+  const response = entry.response.http;
+  const source = response?.timingSource ?? entry.request.http?.timingSource;
+  if (!source) return null;
+  if (source === "parser") {
+    return <Section title="HTTP timing"><p>Parser-time estimate; packet timing unavailable.</p></Section>;
+  }
+  const wait = response?.finalTtfbMs;
+  const download = response?.downloadMs;
+  const overlap = response?.uploadOverlapMs;
+  const responseStart = Math.max(0, (upload ?? 0) + (wait ?? 0) - (overlap ?? 0));
+  const total = Math.max(1, upload ?? 0, responseStart + (download ?? 0));
+  const rows = [
+    { label: "Upload", ms: upload, start: 0 },
+    { label: "Wait for final response", ms: wait, start: upload ?? 0 },
+    { label: "Download", ms: download, start: responseStart },
+  ];
+  return (
+    <Section title={source === "demo" ? "HTTP timing (simulated)" : "HTTP timing (packet capture)"}>
+      {rows.map(({ label, ms, start }) => ms !== undefined && (
+        <div key={label} className="http-timing-row">
+          <span>{label}: {ms} ms</span>
+          <div className="http-timing-track" aria-hidden="true">
+            <div style={{ left: `${100 * start / total}%`, width: `${100 * ms / total}%` }} />
+          </div>
+        </div>
+      ))}
+      {overlap !== undefined && <p>Final response started {overlap} ms before upload ended.</p>}
     </Section>
   );
 }
@@ -347,7 +399,12 @@ function MessageTab({
       push(rows, "ttfb", p.http?.ttfbMs ? `${p.http.ttfbMs} ms` : undefined);
     }
     push(rows, "content-type", p.contentType);
-    push(rows, "size", p.size ? `${p.size} B` : undefined);
+    push(rows, "transfer encoding", p.http?.transferEncoding?.join(", "));
+    if (p.http?.observedBytes !== undefined) {
+      push(rows, "body bytes observed", `${p.http.observedBytes} B`);
+    } else {
+      push(rows, "size", p.size ? `${p.size} B` : undefined);
+    }
   } else if (protocol === "postgres") {
     if (side === "request") {
       push(rows, "query", p.query);
@@ -416,10 +473,12 @@ function MessageTab({
   return (
     <Section title={side}>
       <KV rows={rows} />
+      {p.http?.bodyState && <div className="subhead">body <HTTPBodyBadge p={p} /></div>}
 
       {p.http?.query && Object.keys(p.http.query).length > 0 && (
         <MapBlock title="query params" m={p.http.query} />
       )}
+      {p.http?.trailers && <MapBlock title="trailers" m={p.http.trailers} />}
       {p.redis?.args && p.redis.args.length > 0 && <ListBlock title="args" items={p.redis.args} />}
       {p.redis?.attributes && Object.keys(p.redis.attributes).length > 0 && (
         <MapBlock title="attributes" m={p.redis.attributes} />
@@ -465,8 +524,8 @@ function HeadersTab({ entry }: { entry: Entry }) {
 function BodyTab({ entry }: { entry: Entry }) {
   return (
     <Section title="body">
-      {entry.request.body && <BodyBlock title="request" p={entry.request} />}
-      {entry.response.body && <BodyBlock title="response" p={entry.response} />}
+      {hasBodyDetail(entry.request) && <BodyBlock title="request" p={entry.request} />}
+      {hasBodyDetail(entry.response) && <BodyBlock title="response" p={entry.response} />}
     </Section>
   );
 }
@@ -478,14 +537,15 @@ function BodyBlock({ title, p }: { title: string; p: Payload }) {
     <>
       <div className="subhead">
         {title}
-        {p.truncated && <span className="chip trunc">truncated</span>}
+        <HTTPBodyBadge p={p} />
+        {p.truncated && !p.http?.bodyState && <span className="chip trunc">truncated</span>}
         {displayed && <CopyButton text={displayed} label={`${title} body`} />}
       </div>
       {pretty ? (
         <pre className="body mono" dangerouslySetInnerHTML={{ __html: highlightJSON(pretty) }} />
-      ) : (
+      ) : displayed ? (
         <pre className="body mono">{p.body}</pre>
-      )}
+      ) : <p>No body preview available.</p>}
     </>
   );
 }

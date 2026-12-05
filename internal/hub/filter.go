@@ -583,6 +583,22 @@ func valueMatcher(field, op, want string) (func(actual string) bool, error) {
 	return nil, fmt.Errorf("field %q: unsupported operator %q", field, op)
 }
 
+func httpPhase(e *api.Entry, field string) *int64 {
+	if field == "http.uploadms" {
+		if h := e.Request.HTTP; h != nil {
+			return h.UploadMs
+		}
+		return nil
+	}
+	if h := e.Response.HTTP; h != nil {
+		if field == "http.finalttfbms" {
+			return h.FinalTTFBMs
+		}
+		return h.DownloadMs
+	}
+	return nil
+}
+
 // numericFieldGetter returns typed accessors for fields whose wire values are
 // numeric. Unknown and dynamic fields intentionally return nil so relational
 // comparisons retain the string/ParseFloat fallback in valueMatcher.
@@ -590,7 +606,9 @@ func numericFieldGetter(field string) func(*api.Entry) (float64, bool) {
 	lower := strings.ToLower(field)
 	switch lower {
 	case "elapsedms", "elapsed", "latency":
-		return func(e *api.Entry) (float64, bool) { return float64(e.ElapsedMs), e.Pairing == "" }
+		return func(e *api.Entry) (float64, bool) {
+			return float64(e.ElapsedMs), e.Pairing == "" && !e.HTTPResponseOpen()
+		}
 	case "src.port":
 		return func(e *api.Entry) (float64, bool) { return float64(e.Source.Port), true }
 	case "dst.port":
@@ -717,6 +735,13 @@ func numericFieldGetter(field string) func(*api.Entry) (float64, bool) {
 			}
 			return float64(e.Response.HTTP.TTFBMs), true
 		}
+	case "http.uploadms", "http.finalttfbms", "http.downloadms":
+		return func(e *api.Entry) (float64, bool) {
+			if v := httpPhase(e, lower); v != nil {
+				return float64(*v), true
+			}
+			return 0, false
+		}
 	case "l4.ipversion":
 		return func(e *api.Entry) (float64, bool) {
 			if e.L4 == nil {
@@ -800,7 +825,7 @@ func fieldGetter(field string) func(*api.Entry) string {
 		return func(e *api.Entry) string { return e.Pairing }
 	case "elapsedms", "elapsed", "latency":
 		return func(e *api.Entry) string {
-			if e.Pairing != "" {
+			if e.Pairing != "" || e.HTTPResponseOpen() {
 				return ""
 			}
 			return strconv.FormatInt(e.ElapsedMs, 10)
@@ -1258,6 +1283,20 @@ func fieldGetter(field string) func(*api.Entry) string {
 		return func(e *api.Entry) string {
 			if e.Response.HTTP != nil {
 				return strconv.FormatInt(e.Response.HTTP.TTFBMs, 10)
+			}
+			return ""
+		}
+	case "http.uploadms", "http.finalttfbms", "http.downloadms":
+		return func(e *api.Entry) string {
+			if v := httpPhase(e, lower); v != nil {
+				return strconv.FormatInt(*v, 10)
+			}
+			return ""
+		}
+	case "http.response.bodystate":
+		return func(e *api.Entry) string {
+			if h := e.Response.HTTP; h != nil {
+				return string(h.BodyState)
 			}
 			return ""
 		}

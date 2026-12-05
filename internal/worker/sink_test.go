@@ -648,6 +648,19 @@ func TestAssembleBatchCoalescesQueued(t *testing.T) {
 	}
 }
 
+func TestHTTPStreamCompletionUsesSeparateBatchField(t *testing.T) {
+	s := newSink("", "", "n", discardLogger())
+	open := batchEntry("stream", 0)
+	final := *open
+	final.HTTPStreamFinal = true
+	s.emit(&final)
+	frame, _ := s.assembleBatch(open)
+	env := decodeFrame(t, frame)
+	if len(env.Entries) != 1 || len(env.HTTPUpdates) != 1 || env.HTTPUpdates[0].ID != open.ID {
+		t.Fatalf("want one initial entry and one separate completion, got %+v", env)
+	}
+}
+
 // TestAssembleBatchStopsAtEntryCap keeps the frame bounded by count even when
 // the channel is deeper than one batch, and leaves the remainder queued for the
 // next iteration rather than dropping it.

@@ -100,11 +100,13 @@ func runDemo(s *sink, node, nodeIP string, rps int, stop <-chan struct{}) {
 	t := time.NewTicker(interval)
 	defer t.Stop()
 	var seq int64
+	var openStream *api.Entry
+	var nextStream time.Time
 	for {
 		select {
 		case <-stop:
 			return
-		case <-t.C:
+		case now := <-t.C:
 			if s.paused() {
 				// A demo worker is still a worker: the hub's pause/resume
 				// control (see sink.reader) can't tell it apart from a real
@@ -112,9 +114,45 @@ func runDemo(s *sink, node, nodeIP string, rps int, stop <-chan struct{}) {
 				continue
 			}
 			seq++
+			if openStream != nil && now.Sub(openStream.Timestamp) >= 5*time.Second {
+				s.emit(finishDemoHTTPStream(openStream, now))
+				openStream = nil
+			}
+			if openStream == nil && !now.Before(nextStream) {
+				openStream = demoHTTPStream(node, nodeIP, now)
+				nextStream = now.Add(15 * time.Second)
+				s.emit(openStream)
+			}
 			s.emit(genEntry(rnd, node, nodeIP, seq))
 		}
 	}
+}
+
+func demoHTTPStream(node, nodeIP string, now time.Time) *api.Entry {
+	const path = "/api/events"
+	return &api.Entry{
+		ID: node + "-sse-" + strconv.FormatInt(now.UnixNano(), 36), Protocol: api.ProtocolHTTP,
+		Timestamp: now, Node: node, NodeIP: nodeIP, StatusCode: 200, Status: "success",
+		Source:      api.Endpoint{IP: "10.0.1.10", Port: 42424, Name: "frontend", Namespace: "shop"},
+		Destination: api.Endpoint{IP: "10.0.1.12", Port: 8080, Name: "cart", Namespace: "shop"},
+		Request: api.Payload{Method: "GET", Path: path, Summary: "GET " + path, HTTP: &api.HTTPDetail{
+			Version: "HTTP/1.1", TimingSource: "demo", UploadMs: new(int64(0)), BodyState: api.HTTPBodyComplete, ObservedBytes: new(int64(0)),
+		}},
+		Response: api.Payload{StatusCode: 200, Summary: "200 OK", ContentType: "text/event-stream", HTTP: &api.HTTPDetail{
+			Version: "HTTP/1.1", ContentType: "text/event-stream", TimingSource: "demo", FinalTTFBMs: new(int64(30)), TTFBMs: 30,
+			BodyState: api.HTTPBodyOpen, ObservedBytes: new(int64(0)), TransferEncoding: []string{"chunked"},
+		}},
+	}
+}
+
+func finishDemoHTTPStream(open *api.Entry, now time.Time) *api.Entry {
+	const event = "event: cart-updated\ndata: {\"items\":3}\n\n"
+	payload := open.Response
+	h := *payload.HTTP
+	h.DownloadMs = new(wireMilliseconds(open.Timestamp, now) - h.TTFBMs)
+	payload.HTTP = &h
+	httpBody{preview: event, state: api.HTTPBodyComplete, observed: int64(len(event))}.apply(&payload, nil)
+	return finalizeHTTPStream(open, pendingResp{payload: payload, finished: now})
 }
 
 func genEntry(rnd *rand.Rand, node, nodeIP string, seq int64) *api.Entry {
@@ -315,6 +353,10 @@ func genEntry(rnd *rand.Rand, node, nodeIP string, seq int64) *api.Entry {
 		if hairpin {
 			e.Destination.Port, host = 80, "auth.demo.example"
 		}
+		upload := int64(0)
+		if reqCT != "" {
+			upload = elapsed / 5
+		}
 		e.Request = api.Payload{
 			Method:      method,
 			Path:        path,
@@ -322,14 +364,14 @@ func genEntry(rnd *rand.Rand, node, nodeIP string, seq int64) *api.Entry {
 			Summary:     method + " " + path,
 			ContentType: reqCT,
 			Headers:     map[string]string{"user-agent": "k8shark-demo/1.0", "accept": "application/json"},
-			HTTP:        &api.HTTPDetail{Version: "HTTP/1.1", ContentType: reqCT, Query: demoQuery(rnd)},
-			Raw:         demoRaw(method + " " + path + " HTTP/1.1\r\nHost: " + host + "\r\nUser-Agent: k8shark-demo/1.0\r\nAccept: application/json\r\n\r\n"),
+			HTTP: &api.HTTPDetail{
+				Version: "HTTP/1.1", ContentType: reqCT, Query: demoQuery(rnd), TimingSource: "demo", UploadMs: new(upload),
+				BodyState: api.HTTPBodyComplete, ObservedBytes: new(int64(0)),
+			},
+			Raw: demoRaw(method + " " + path + " HTTP/1.1\r\nHost: " + host + "\r\nUser-Agent: k8shark-demo/1.0\r\nAccept: application/json\r\n\r\n"),
 		}
 		body := demoJSONBody(code)
-		// TTFB is modeled as the bulk of the total latency (headers/status-line
-		// dominate for these small JSON bodies), leaving a smaller random tail
-		// for body transfer — there's no real request/response gap to measure
-		// in synthetic traffic, unlike the real dissectors.
+		// The phase split models a small upload and a longer wait for headers.
 		ttfb := elapsed/2 + int64(rnd.Intn(int(elapsed/2)+1))
 		e.Response = api.Payload{
 			StatusCode:  code,
@@ -338,8 +380,12 @@ func genEntry(rnd *rand.Rand, node, nodeIP string, seq int64) *api.Entry {
 			ContentType: "application/json",
 			Body:        body,
 			Size:        len(body),
-			HTTP:        &api.HTTPDetail{Version: "HTTP/1.1", ContentType: "application/json", TTFBMs: ttfb},
-			Raw:         demoRaw("HTTP/1.1 " + strconv.Itoa(code) + " " + statusText(code) + "\r\nContent-Type: application/json\r\nContent-Length: " + strconv.Itoa(len(body)) + "\r\n\r\n" + body),
+			HTTP: &api.HTTPDetail{
+				Version: "HTTP/1.1", ContentType: "application/json", TimingSource: "demo", TTFBMs: ttfb,
+				FinalTTFBMs: new(ttfb - upload), DownloadMs: new(elapsed - ttfb),
+				BodyState: api.HTTPBodyComplete, ObservedBytes: new(int64(len(body))),
+			},
+			Raw: demoRaw("HTTP/1.1 " + strconv.Itoa(code) + " " + statusText(code) + "\r\nContent-Type: application/json\r\nContent-Length: " + strconv.Itoa(len(body)) + "\r\n\r\n" + body),
 		}
 		e.StatusCode = code
 		e.Status = classifyHTTP(code)
