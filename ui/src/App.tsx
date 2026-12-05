@@ -13,16 +13,17 @@ import { ServiceMap } from "./components/ServiceMap";
 import { TopView } from "./components/TopView";
 import { CompareView } from "./components/CompareView";
 import { PoliciesView } from "./components/PoliciesView";
+import { NamespacesView } from "./components/NamespacesView";
 import { KonamiShark } from "./components/KonamiShark";
 import { isTypingTarget } from "./dom";
 import type { Entry } from "./types";
 
-type View = "list" | "map" | "top" | "policies";
+type View = "list" | "map" | "top" | "policies" | "namespaces";
 
 // parseView maps the ?view= query param to a View, defaulting to the list.
 function parseView(search: string): View {
   const v = new URLSearchParams(search).get("view");
-  return v === "map" || v === "top" || v === "policies" ? v : "list";
+  return v === "map" || v === "top" || v === "policies" || v === "namespaces" ? v : "list";
 }
 
 function focusFilter() {
@@ -288,6 +289,14 @@ export function App() {
       paused={hub.paused}
     />
   );
+  const showNamespaceEntries = useCallback(
+    (clause: string, bounds: HistoricalRange) => {
+      changeRange(bounds);
+      setSlowest(false);
+      applyClauseAndShowList(clause);
+    },
+    [applyClauseAndShowList, changeRange]
+  );
 
   return (
     <div className="app">
@@ -358,6 +367,10 @@ export function App() {
       ) : view === "policies" ? (
         <div className="main">
           <PoliciesView onApply={applyClauseAndShowList} />
+        </div>
+      ) : view === "namespaces" ? (
+        <div className="main">
+          <NamespacesView filter={filter} range={range} onApply={showNamespaceEntries} />
         </div>
       ) : (
         <div className="main">
