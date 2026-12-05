@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { invalidateDetail, skipPausedFrame } from "./entryDetail";
 import { trafficParams, type HistoricalRange } from "./query";
 import type { Entry, Envelope, Stats, StatsPoint } from "./types";
 
@@ -21,10 +22,12 @@ const HIDDEN_FLUSH_INTERVAL_MS = 250;
 
 // wsURL builds the hub WebSocket URL from the current origin. Works behind
 // nginx (in-cluster) and behind the vite dev proxy (local).
+// view=compact asks for table rows instead of full entries; a hub that predates
+// it ignores the parameter and keeps sending full entries.
 function wsURL(filter: string): string {
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
-  const q = filter ? `?filter=${encodeURIComponent(filter)}` : "";
-  return `${proto}//${location.host}/ws${q}`;
+  const q = filter ? `&filter=${encodeURIComponent(filter)}` : "";
+  return `${proto}//${location.host}/ws?view=compact${q}`;
 }
 
 export interface HubState {
@@ -237,6 +240,13 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
     };
     ws.onmessage = (ev) => {
       if (wsRef.current !== ws) return;
+      if (pausedRef.current) {
+        const skipped = skipPausedFrame(ev.data);
+        if (skipped !== null) {
+          setPausedCount((c) => c + skipped);
+          return;
+        }
+      }
       let msg: Envelope;
       try {
         msg = JSON.parse(ev.data);
@@ -257,21 +267,28 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
           return next;
         });
       } else if (msg.type === "entry" && msg.entry) {
+        invalidateDetail(msg.entry.id);
         if (pausedRef.current) {
           setPausedCount((c) => c + 1);
           return;
         }
+        removedRef.current.delete(msg.entry.id);
         bufRef.current.push(msg.entry);
         scheduleFlush();
-      } else if (msg.type === "entryBatch" && msg.entries) {
+      } else if (msg.type === "entryBatch") {
         // A batch is equivalent to its entries arriving as individual frames,
         // oldest first — feed them through the same buffer/pause path.
-        const batch = msg.entries;
+        const batch = msg.entries ?? [];
+        for (const e of batch) invalidateDetail(e.id);
+        for (const id of msg.removedIds ?? []) invalidateDetail(id);
         if (pausedRef.current) {
           setPausedCount((c) => c + batch.length);
           return;
         }
-        for (const e of batch) bufRef.current.push(e);
+        for (const e of batch) {
+          removedRef.current.delete(e.id);
+          bufRef.current.push(e);
+        }
         for (const id of msg.removedIds ?? []) removedRef.current.add(id);
         scheduleFlush();
       } else if (msg.type === "filterError") {

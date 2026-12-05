@@ -374,5 +374,7 @@ func (s *Server) applyAppSecVerdict(e *api.Entry, verdict *api.AppSecVerdict) {
 		s.log.Error("cache AppSec verdict", "err", err)
 		return
 	}
-	s.broadcast(&updated, raw)
+	if raw != nil {
+		s.broadcastChange(&updated, raw, e)
+	}
 }

@@ -282,6 +282,9 @@ export interface Entry {
   // Cilium policy verdict, on protocol "cilium" entries streamed from Hubble.
   policy?: PolicyVerdict;
   appsec?: AppSecVerdict;
+  // A live-stream row: no headers, bodies, raw samples, L4 or protocol
+  // sub-objects. See entryDetail.ts for the full entry.
+  compact?: boolean;
 }
 
 export interface AppSecVerdict {
@@ -370,6 +373,7 @@ export interface Envelope {
   // feed and history replay to cut frame count).
   entries?: Entry[];
   removedIds?: string[];
+  count?: number; // entries.length, on compact batches
   stats?: Stats;
   filter?: string;
   error?: string;

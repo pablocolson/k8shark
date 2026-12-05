@@ -51,6 +51,11 @@ A single Go binary provides three roles, selected by sub-command:
   ```
   Operators: `== != contains > < >= <=`, plus `matches` (regex), `startswith`, `in (…)`, boolean `and / or / not`, parentheses. Depth- and length-bounded against pathological input. **Full field + operator reference: [docs/ifl.md](docs/ifl.md).**
 - **Entry detail** — method/path/host/status, headers, body snippet, raw hex view, source→destination endpoints with k8s names.
+- **Compact live stream** — the dashboard requests `/ws?view=compact` for table rows without headers, bodies or raw
+  samples. Filters still run on full entries and other WebSocket clients keep receiving full entries. The dashboard
+  fetches `/api/entry/{id}` when you open or pin a row; if it has expired from the hub, the dashboard shows the summary
+  and says what is unavailable. CSV exports summary columns. JSON fetches full entries; unavailable ones stay marked
+  `"compact": true` in a `-partial` file. Cached rows count toward `--buffer-bytes`.
 - **Cilium policies in action** — with `cilium.hubble.enabled`, the hub streams Cilium's policy verdicts and policy drops from hubble-relay: each one becomes a `protocol == cilium` entry naming the CNP/CCNP that allowed or denied it, and the **Policies** tab lists every CNP / CCNP / NetworkPolicy with live allowed/denied counts (unused policies included).
 - **Live service map** — service-to-service graph built from live flows.
 - **Live stats** — total entries, entries/sec, worker count, per-protocol breakdown; click a protocol pill to filter by it.
