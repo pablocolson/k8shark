@@ -277,7 +277,15 @@ func (s *sink) assembleBatch(first *api.Entry) ([]byte, []*api.Entry) {
 	if err != nil {
 		return nil, nil
 	}
-	raws := [][]byte{b}
+	var raws, updates [][]byte
+	add := func(e *api.Entry, raw []byte) {
+		if e.HTTPStreamFinal {
+			updates = append(updates, raw)
+		} else {
+			raws = append(raws, raw)
+		}
+	}
+	add(first, b)
 	entries := []*api.Entry{first}
 	size := len(b)
 
@@ -292,7 +300,7 @@ drain:
 			if err != nil {
 				continue // same silent skip a marshal failure got before batching
 			}
-			raws = append(raws, eb)
+			add(e, eb)
 			entries = append(entries, e)
 			size += len(eb)
 		default:
@@ -300,21 +308,30 @@ drain:
 		}
 	}
 
-	if len(raws) == 1 {
+	if len(entries) == 1 && len(updates) == 0 {
 		frame := make([]byte, 0, len(`{"type":"entry","entry":}`)+len(raws[0]))
 		frame = append(frame, `{"type":"entry","entry":`...)
 		frame = append(frame, raws[0]...)
 		return append(frame, '}'), entries
 	}
-	frame := make([]byte, 0, len(`{"type":"entryBatch","entries":[]}`)+size+len(raws))
+	frame := make([]byte, 0, len(`{"type":"entryBatch","entries":[],"httpUpdates":[]}`)+size+len(entries))
 	frame = append(frame, `{"type":"entryBatch","entries":[`...)
-	for i, r := range raws {
-		if i > 0 {
-			frame = append(frame, ',')
-		}
-		frame = append(frame, r...)
+	frame = appendEntriesJSON(frame, raws)
+	if len(updates) != 0 {
+		frame = append(frame, `],"httpUpdates":[`...)
+		frame = appendEntriesJSON(frame, updates)
 	}
 	return append(frame, `]}`...), entries
+}
+
+func appendEntriesJSON(dst []byte, raws [][]byte) []byte {
+	for i, r := range raws {
+		if i > 0 {
+			dst = append(dst, ',')
+		}
+		dst = append(dst, r...)
+	}
+	return dst
 }
 
 // pump writes buffered entries (plus a periodic self-report frame) to the

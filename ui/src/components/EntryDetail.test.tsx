@@ -56,6 +56,21 @@ describe("EntryDetail", () => {
     expect(screen.getByText("Final response started 55 ms before upload ended.")).toBeInTheDocument();
   });
 
+  it("distinguishes an interrupted response even with no captured preview", async () => {
+    const user = userEvent.setup();
+    render(<EntryDetail entry={{
+      ...httpEntry, response: {
+        ...httpEntry.response, body: undefined,
+        http: { bodyState: "incomplete", observedBytes: 12, transferEncoding: ["chunked"] },
+      },
+    }} onClose={vi.fn()} />);
+    expect(screen.getByText("incomplete")).toBeInTheDocument();
+    await user.click(screen.getByRole("tab", { name: "response" }));
+    expect(screen.getByRole("row", { name: "body bytes observed 12 B" })).toBeInTheDocument();
+    await user.click(screen.getByRole("tab", { name: "body" }));
+    expect(screen.getByText("No body preview available.")).toBeInTheDocument();
+  });
+
   it("shows a broker confirm's direction and scope without inventing latency", () => {
     render(<EntryDetail entry={{
       ...httpEntry, protocol: "amqp", elapsedMs: 0,

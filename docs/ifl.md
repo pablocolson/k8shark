@@ -91,7 +91,34 @@ Which operators a given field accepts depends on its **type**:
 | `http.uploadMs` | number |
 | `http.finalTtfbMs` | number |
 | `http.downloadMs` | number |
+| `http.response.bodyState` | enum (`complete` `truncated-preview` `incomplete` `open`) |
 | `request.header.<name>` `response.header.<name>` | freetext (any captured header, resolved by prefix) |
+
+`http.ttfbms` is from request start to first final response byte. The capture-only
+phases are upload (first to last request byte), final TTFB (last request byte to
+first final response byte), and download (first to last observed final response
+byte, including framing). Final TTFB is zero if the response starts before the
+upload ends; the detail shows the overlap. Incomplete uploads have no upload
+duration or final TTFB. Decrypted TLS has no packet phases and is marked
+`timingSource: parser`. Missing phases are not recorded zeroes.
+
+`observedBytes` counts body octets after transfer framing is removed and before
+content decompression, even when previews are disabled. `truncated-preview`
+means the transfer finished but the preview was capped. `incomplete` means the
+capture could not confirm the end (e.g. short Content-Length, missing final
+chunk, malformed framing, or an unverified close-delimited response). Trailers
+are recorded only after complete framing; the allowlist is `Grpc-Status`,
+`Server-Timing`, `Digest`, and `Content-Digest`.
+
+SSE emits an open header snapshot immediately; other chunked responses emit one
+if the parser is still reading the body after 750 ms. If the matching upload
+is still being read, the pair waits for it; if both sides finish first, only
+the final snapshot is emitted. A completion replaces the retained open row
+with the same ID/sequence, re-evaluates live filters, and does not increment
+traffic counts. Open rows do not contribute a latency sample. Completion of
+an evicted or missing row is ignored; export and AppSec process only the final
+snapshot. A best-effort capture or transport loss may leave only the open
+snapshot available.
 
 ### DNS
 

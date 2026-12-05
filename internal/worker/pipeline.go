@@ -178,6 +178,8 @@ type pendingResp struct {
 	status             string
 	firstByte          time.Time
 	wireStart, wireEnd time.Time
+	finished           time.Time
+	stream             *httpStreamCapture
 }
 
 // reqBacklogCap bounds the per-connection pending-request queue.
@@ -223,7 +225,7 @@ func (p *pipeline) enqueueRequestOnly(key string, proto api.Protocol, req api.Pa
 // tcpreader.ReaderStream releases the assembler as soon as its reader asks for
 // bytes it doesn't have yet, so once an HTTP request body spans more than one
 // reassembly the assembler is free to hand the *response* direction its data
-// while this goroutine is still blocked inside drainBody. The response
+// while this goroutine is still blocked inside readHTTPBody. The response
 // goroutine then reaches completeResponse first — and the request it is
 // looking for cannot possibly be enqueued until that goroutine returns and
 // lets the assembler feed the request direction again. Enqueueing after the
@@ -241,14 +243,14 @@ func (p *pipeline) reserveRequest(key string, req api.Payload, src, dst api.Endp
 // knowable once the body has been read, and returns the response that arrived
 // in the meantime, if any — completeResponse already popped the request in that
 // case, so the caller owns pr outright and must emit the pair itself.
-func (p *pipeline) fillRequest(key string, pr *pendingReq, body string, truncated bool, size int, raw *api.RawView, wireEnd time.Time) *pendingResp {
+func (p *pipeline) fillRequest(key string, pr *pendingReq, body httpBody, trailers http.Header, raw *api.RawView, wireEnd time.Time) *pendingResp {
 	p.mu.Lock()
-	pr.req.Body = body
-	pr.req.Truncated = truncated
-	pr.req.Size = size
+	body.apply(&pr.req, trailers)
 	pr.req.Raw = raw
-	pr.wireEnd = wireEnd
-	setHTTPPhase(&pr.req.HTTP.UploadMs, pr.wireStart, pr.wireEnd)
+	if body.state != api.HTTPBodyIncomplete {
+		pr.wireEnd = wireEnd
+		setHTTPPhase(&pr.req.HTTP.UploadMs, pr.wireStart, pr.wireEnd)
+	}
 	pr.filled = true
 	resp := pr.resp
 	pr.resp = nil
@@ -510,6 +512,12 @@ func (p *pipeline) emitUnpairedRequest(pr *pendingReq, reason string, l4 *api.L4
 }
 
 func (p *pipeline) emitUnpairedResponse(flow responseFlow, resp pendingResp, reason string) {
+	p.publishHTTPResponse(resp, func(resp pendingResp) *api.Entry {
+		return p.unpairedResponse(flow, resp, reason)
+	})
+}
+
+func (p *pipeline) unpairedResponse(flow responseFlow, resp pendingResp, reason string) *api.Entry {
 	ts := resp.wireStart
 	if ts.IsZero() {
 		ts = resp.firstByte
@@ -517,12 +525,12 @@ func (p *pipeline) emitUnpairedResponse(flow responseFlow, resp pendingResp, rea
 	if ts.IsZero() {
 		ts = time.Now()
 	}
-	p.sink.emit(&api.Entry{
+	return &api.Entry{
 		ID: p.node + "-" + strconv.FormatUint(p.seq.Add(1), 36), Protocol: flow.protocol,
 		Timestamp: ts, Node: p.node, NodeIP: p.nodeIP,
 		Source: flow.client, Destination: flow.server, Response: resp.payload, StatusCode: resp.statusCode, Status: resp.status,
 		Pairing: api.PairingUnpairedResponse, PairingReason: reason, L4: p.snapshotL4(flow.key),
-	})
+	}
 }
 
 // emitPair builds and emits the finished entry for an already-paired
@@ -538,6 +546,16 @@ func requestTimestamp(pr *pendingReq) time.Time {
 }
 
 func (p *pipeline) emitPair(key string, pr *pendingReq, resp pendingResp) {
+	if resp.stream == nil {
+		p.sink.emit(p.pairedEntry(key, pr, resp))
+		return
+	}
+	p.publishHTTPResponse(resp, func(resp pendingResp) *api.Entry {
+		return p.pairedEntry(key, pr, resp)
+	})
+}
+
+func (p *pipeline) pairedEntry(key string, pr *pendingReq, resp pendingResp) *api.Entry {
 	entry := &api.Entry{
 		ID:          p.node + "-" + strconv.FormatUint(p.seq.Add(1), 36),
 		Protocol:    pr.protocol,
@@ -553,6 +571,9 @@ func (p *pipeline) emitPair(key string, pr *pendingReq, resp pendingResp) {
 		Status:      resp.status,
 	}
 	applyHTTPTiming(entry, pr, resp)
+	if resp.stream != nil {
+		entry.ElapsedMs = 0
+	}
 	// EXT-3: surface an end-to-end correlation id (W3C traceparent trace-id /
 	// x-request-id / x-correlation-id) from the request headers as a top-level
 	// Entry field, so a request can be followed across services. Only the HTTP
@@ -562,7 +583,7 @@ func (p *pipeline) emitPair(key string, pr *pendingReq, resp pendingResp) {
 	// Snapshot L4 after p.mu is released (snapshotL4 takes only flowMu, never
 	// nested inside mu). May be nil for a capture that started mid-connection.
 	entry.L4 = p.snapshotL4(key)
-	p.sink.emit(entry)
+	return entry
 }
 
 // --- TCP dispatch -----------------------------------------------------------
@@ -824,7 +845,7 @@ func (p *pipeline) consumeHTTPWithTiming(c connID, r io.Reader, wire *httpWireRe
 					StatusCode: resp.StatusCode,
 					Headers:    p.flattenHeaders(resp.Header),
 					Raw:        rawOf(cr),
-					HTTP:       &api.HTTPDetail{Version: resp.Proto, TimingSource: timingSource},
+					HTTP:       &api.HTTPDetail{Version: resp.Proto, TimingSource: timingSource, BodyState: api.HTTPBodyComplete, ObservedBytes: new(int64(0))},
 					Summary:    "101 Switching Protocols",
 				}
 				p.finishHTTPResponse(flow, payload, firstByte, wireStart, wire.boundary(br, sniff, true))
@@ -838,27 +859,27 @@ func (p *pipeline) consumeHTTPWithTiming(c connID, r io.Reader, wire *httpWireRe
 			// Without the method, a HEAD response can appear to have a
 			// body even if the next bytes belong to another response.
 			ambiguousBody := unsynced && resp.Body != http.NoBody
-			var body string
-			var full int
-			truncated := ambiguousBody
-			if !ambiguousBody {
-				body, truncated, full = p.drainBody(resp.Body)
-				body, truncated = decompressBody(body, truncated, resp.Header.Get("Content-Encoding"), p.bodyCap)
-			}
 			ct := resp.Header.Get("Content-Type")
 			payload := api.Payload{
 				StatusCode:  resp.StatusCode,
 				Headers:     p.flattenHeaders(resp.Header),
-				Body:        safeBody(body),
-				Truncated:   truncated,
-				Size:        full,
 				ContentType: ct,
-				Raw:         rawOf(cr),
-				HTTP:        &api.HTTPDetail{Version: resp.Proto, ContentType: ct, TimingSource: timingSource},
+				HTTP:        &api.HTTPDetail{Version: resp.Proto, ContentType: ct, TimingSource: timingSource, TransferEncoding: resp.TransferEncoding},
 				Summary:     strconv.Itoa(resp.StatusCode) + " " + http.StatusText(resp.StatusCode),
 			}
-			p.finishHTTPResponse(flow, payload, firstByte, wireStart, wire.boundary(br, sniff, true))
-			if ambiguousBody {
+			body := httpBody{state: api.HTTPBodyIncomplete}
+			finish := func(final pendingResp) { p.completeTimedResponse(flow, final) }
+			if !ambiguousBody {
+				sse := isEventStream(ct)
+				if resp.Body != http.NoBody && (sse || len(resp.TransferEncoding) > 0) {
+					finish = p.watchHTTPBody(flow, httpResponseSnapshot(payload, firstByte, wireStart, time.Time{}), sse)
+				}
+				body = p.readHTTPBody(resp.Body, resp.Header.Get("Content-Encoding"), resp.ContentLength < 0 && len(resp.TransferEncoding) == 0)
+			}
+			body.apply(&payload, resp.Trailer)
+			payload.Raw = rawOf(cr)
+			finish(httpResponseSnapshot(payload, firstByte, wireStart, wire.boundary(br, sniff, true)))
+			if body.state == api.HTTPBodyIncomplete {
 				return
 			}
 		}
@@ -891,7 +912,7 @@ func (p *pipeline) consumeHTTPWithTiming(c connID, r io.Reader, wire *httpWireRe
 		p.markL7(key)
 		ct := req.Header.Get("Content-Type")
 		// Reserve the pending slot *before* reading the body — see
-		// reserveRequest. Once drainBody has to ask the reassembler for more
+		// reserveRequest. Once readHTTPBody has to ask the reassembler for more
 		// bytes, the response direction can overtake this goroutine, and a
 		// response that finds nothing pending is dropped outright.
 		pr := p.reserveRequest(key, api.Payload{
@@ -900,23 +921,25 @@ func (p *pipeline) consumeHTTPWithTiming(c connID, r io.Reader, wire *httpWireRe
 			Host:        req.Host,
 			Headers:     p.flattenHeaders(req.Header),
 			ContentType: ct,
-			HTTP:        &api.HTTPDetail{Version: req.Proto, ContentType: ct, Query: parseQuery(req.URL, p.redactHeaders), TimingSource: timingSource},
+			HTTP:        &api.HTTPDetail{Version: req.Proto, ContentType: ct, Query: parseQuery(req.URL, p.redactHeaders), TimingSource: timingSource, TransferEncoding: req.TransferEncoding},
 			Summary:     req.Method + " " + redactedRequestURI(req.URL, p.redactHeaders),
 		}, src, dst, wireStart)
-		body, truncated, full := p.drainBody(req.Body)
-		body, truncated = decompressBody(body, truncated, req.Header.Get("Content-Encoding"), p.bodyCap)
+		body := p.readHTTPBody(req.Body, req.Header.Get("Content-Encoding"), false)
 		// rawOf is read here rather than at reserve time so the Raw view still
 		// covers the body bytes the tee saw while draining.
-		if resp := p.fillRequest(key, pr, safeBody(body), truncated, full, rawOf(cr), wire.boundary(br, sniff, true)); resp != nil {
+		if resp := p.fillRequest(key, pr, body, req.Trailer, rawOf(cr), wire.boundary(br, sniff, true)); resp != nil {
 			// The response beat us to it and was parked on the pending request;
 			// completeResponse already popped it, so emitting is now our job.
 			p.emitPair(key, pr, *resp)
+		}
+		if body.state == api.HTTPBodyIncomplete {
+			return
 		}
 		if isWebSocketUpgradeRequest(req) {
 			// The client asked to switch protocols. Its half of the connection
 			// carries WebSocket frames from here on (the server's 101 is seen
 			// and paired on the response goroutine); switch this direction to
-			// frame parsing. drainBody read nothing for the bodyless upgrade
+			// frame parsing. readHTTPBody read nothing for the bodyless upgrade
 			// GET, so br is positioned at the first client frame.
 			p.consumeWSFrames(br, src, dst)
 			return
@@ -925,11 +948,15 @@ func (p *pipeline) consumeHTTPWithTiming(c connID, r io.Reader, wire *httpWireRe
 }
 
 func (p *pipeline) finishHTTPResponse(flow responseFlow, resp api.Payload, firstByte, wireStart, wireEnd time.Time) {
+	p.completeTimedResponse(flow, httpResponseSnapshot(resp, firstByte, wireStart, wireEnd))
+}
+
+func httpResponseSnapshot(resp api.Payload, firstByte, wireStart, wireEnd time.Time) pendingResp {
 	setHTTPPhase(&resp.HTTP.DownloadMs, wireStart, wireEnd)
-	p.completeTimedResponse(flow, pendingResp{
+	return pendingResp{
 		payload: resp, statusCode: resp.StatusCode, status: classifyHTTP(resp.StatusCode),
-		firstByte: firstByte, wireStart: wireStart, wireEnd: wireEnd,
-	})
+		firstByte: firstByte, wireStart: wireStart, wireEnd: wireEnd, finished: time.Now(),
+	}
 }
 
 // --- WebSocket (RFC 6455) ---------------------------------------------------
@@ -1559,38 +1586,11 @@ func portOf(s string) int {
 	return n
 }
 
-// drainBody reads up to p.bodyCap bytes of a message body, always consuming the
-// rest so the stream advances. It returns the snippet, whether it was cut, and
-// the full body length. When capture is disabled the body is discarded.
-//
-// A one-byte probe gates buffer allocation so an empty body (a GET request, a
-// 204/304 response) allocates nothing, and the snippet buffer then grows only
-// with the bytes actually present rather than a fixed p.bodyCap scratch buffer.
-func (p *pipeline) drainBody(rc io.ReadCloser) (body string, truncated bool, full int) {
-	if rc == nil {
-		return "", false, 0
-	}
-	defer rc.Close()
-	if !p.captureBodies || p.bodyCap <= 0 {
-		_, _ = io.Copy(io.Discard, rc)
-		return "", false, 0
-	}
-	var first [1]byte
-	if n, _ := io.ReadFull(rc, first[:]); n == 0 {
-		return "", false, 0 // empty body — no allocation
-	}
-	var b bytes.Buffer
-	b.WriteByte(first[0])
-	n, _ := io.Copy(&b, io.LimitReader(rc, int64(p.bodyCap-1)))
-	extra, _ := io.Copy(io.Discard, rc) // consume the rest so the stream advances
-	return b.String(), extra > 0, 1 + int(n) + int(extra)
-}
-
 // decompressBody transparently inflates a gzip/deflate-encoded HTTP body so
 // it's readable in the UI and matchable by request.body/response.body
 // filters, which otherwise never see anything but opaque compressed bytes —
 // the majority of real-world HTTP APIs respond compressed. body is the
-// already bodyCap-bounded raw (compressed) bytes drainBody produced, so
+// already bodyCap-bounded raw (compressed) bytes readHTTPBody produced, so
 // decompression only ever processes at most bodyCap input bytes; the output
 // is separately capped at limit bytes as a zip-bomb guard, since a small
 // compressed payload can still expand enormously. A body that was itself cut

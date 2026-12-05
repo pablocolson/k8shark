@@ -88,7 +88,7 @@ func serviceGraph(entries []*api.Entry, focus, rank string, exactFocus bool) []G
 		case "warning":
 			a.Warnings++
 		}
-		if e.Pairing == "" {
+		if e.Pairing == "" && !e.HTTPResponseOpen() {
 			a.elapsed = append(a.elapsed, e.ElapsedMs)
 		}
 	}

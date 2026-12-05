@@ -71,6 +71,7 @@ user-visible capability.
 ### Protocols dissected (`pkg/api` `Protocol*`)
 - **HTTP/1.x** (methods, status, headers, bodies with bounded gzip/deflate decoding, HEAD and 1xx handling,
   capture-time upload/final response wait/download and overlap (parser-time estimate for decrypted TLS),
+  body framing state and observed bytes, open SSE/slow chunked response snapshots completed on the same row,
   W3C `traceparent` / `x-request-id` correlation → `trace.id`, WebSocket upgrade → `ws` frames).
 - **DNS** over UDP and TCP (question/answers, rcode, flags), keyed by both endpoints + transport + ID with the
   echoed question checked; `dns.outcome` (answer/nxdomain/servfail/refused/nodata/no-reply/other),

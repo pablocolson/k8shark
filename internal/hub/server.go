@@ -528,7 +528,8 @@ func (we *workerEntry) lastSeenTime() time.Time {
 // Shared by the MsgEntry and MsgEntryBatch branches so a batched entry can
 // never take a different path from an unbatched one.
 func (s *Server) ingest(e *api.Entry) {
-	e.AppSec = nil // only the hub can annotate a verdict
+	e.AppSec = nil               // only the hub can annotate a verdict
+	e.HTTPStreamRevision = false // only the hub can replace a retained row
 	s.resolver.enrichEndpoints(e)
 	s.isolation.annotate(e)
 	raw := s.store.add(e)
@@ -536,8 +537,47 @@ func (s *Server) ingest(e *api.Entry) {
 		s.resolver.trackPending(e)
 	}
 	s.broadcast(e, raw)
-	s.exporter.export(raw) // nil-safe; no-op when export unconfigured
-	s.appSec.enqueue(e)
+	if !e.HTTPResponseOpen() {
+		s.exporter.export(raw) // nil-safe; no-op when export unconfigured
+		s.appSec.enqueue(e)
+	}
+}
+
+func (s *Server) completeHTTPStream(final *api.Entry) {
+	if final == nil || final.Protocol != api.ProtocolHTTP || final.Response.HTTP == nil {
+		return
+	}
+	switch final.Response.HTTP.BodyState {
+	case api.HTTPBodyComplete, api.HTTPBodyTruncatedPreview, api.HTTPBodyIncomplete:
+	default:
+		return
+	}
+	for {
+		old := s.store.get(final.ID)
+		if old == nil || !old.HTTPResponseOpen() || old.Node != final.Node ||
+			!old.Timestamp.Equal(final.Timestamp) || old.StatusCode != final.StatusCode {
+			return // expired, duplicate or unmatched update
+		}
+		updated := *old // preserve endpoints, isolation, sequence and hub annotations
+		updated.Response, updated.ElapsedMs = final.Response, final.ElapsedMs
+		updated.HTTPStreamRevision = true
+		raw, err := s.store.replace(old, &updated)
+		if err != nil {
+			s.log.Error("cache HTTP stream completion", "err", err)
+			return
+		}
+		if raw == nil {
+			if latest := s.store.get(final.ID); latest != nil && latest != old && latest.Seq == old.Seq {
+				continue // raced with late endpoint enrichment
+			}
+			return
+		}
+		s.store.facets.observeHTTPBodyState(updated.Response.HTTP.BodyState)
+		s.broadcastChange(&updated, raw, old)
+		s.exporter.export(raw)
+		s.appSec.enqueue(&updated)
+		return
+	}
 }
 
 // recordWorkerEntries credits n entries to a worker's registry row. Lock-free:
@@ -636,6 +676,9 @@ func (s *Server) handleWorker(w http.ResponseWriter, r *http.Request) {
 				n++
 			}
 			recordWorkerEntries(row, n)
+			for _, e := range env.HTTPUpdates {
+				s.completeHTTPStream(e)
+			}
 		case api.MsgWorkerStats:
 			if ws := env.WorkerStats; ws != nil {
 				s.workerUpdate(node, func(wi *workerInfo) {
@@ -1162,6 +1205,7 @@ func (c *frontClient) snapshotFilter() (Predicate, string) {
 type pendingEntry struct {
 	entry *api.Entry
 	raw   []byte
+	old   *api.Entry // HTTP completion may cause an open-only filter to stop matching
 }
 
 // broadcastFlushInterval is how long live entries coalesce before fan-out.
@@ -1175,6 +1219,10 @@ const broadcastFlushInterval = 30 * time.Millisecond
 // first entry of a window arms a one-shot flush timer, so an idle hub runs no
 // ticker and tests exercising the handler need no background loop.
 func (s *Server) broadcast(e *api.Entry, raw []byte) {
+	s.broadcastChange(e, raw, nil)
+}
+
+func (s *Server) broadcastChange(e *api.Entry, raw []byte, old *api.Entry) {
 	if raw == nil {
 		return
 	}
@@ -1198,7 +1246,7 @@ func (s *Server) broadcast(e *api.Entry, raw []byte) {
 		}
 	}
 	s.bmu.Lock()
-	s.pending = append(s.pending, pendingEntry{entry: e, raw: raw})
+	s.pending = append(s.pending, pendingEntry{entry: e, raw: raw, old: old})
 	first := len(s.pending) == 1
 	s.bmu.Unlock()
 	if first {
@@ -1262,20 +1310,33 @@ func (s *Server) flushBroadcast() {
 	}
 
 	raws := make([][]byte, 0, len(batch))
+	var removed []string
 	for _, g := range groups {
 		raws = raws[:0]
+		removed = removed[:0]
 		for _, p := range batch {
 			if g.pred == nil || g.pred(p.entry) {
 				raws = append(raws, p.raw)
+			} else if p.old != nil && g.pred(p.old) {
+				removed = append(removed, p.old.ID)
 			}
 		}
-		if len(raws) == 0 {
+		if len(raws) == 0 && len(removed) == 0 {
 			continue
 		}
 		frame := assembleBatch(raws)
+		if len(removed) > 0 {
+			ids, err := json.Marshal(removed)
+			if err != nil {
+				s.log.Error("marshal removed stream IDs", "err", err)
+				continue
+			}
+			frame = append(frame[:len(frame)-1], `,"removedIds":`...)
+			frame = append(append(frame, ids...), '}')
+		}
 		for _, c := range g.clients {
 			if !c.trySend(frame) {
-				atomic.AddInt64(&s.broadcastDropped, int64(len(raws)))
+				atomic.AddInt64(&s.broadcastDropped, int64(len(raws)+len(removed)))
 			}
 		}
 	}

@@ -175,17 +175,30 @@ type RawView struct {
 	Truncated bool   `json:"truncated,omitempty"`
 }
 
+type HTTPBodyState string
+
+const (
+	HTTPBodyComplete         HTTPBodyState = "complete"
+	HTTPBodyTruncatedPreview HTTPBodyState = "truncated-preview"
+	HTTPBodyIncomplete       HTTPBodyState = "incomplete"
+	HTTPBodyOpen             HTTPBodyState = "open"
+)
+
 // HTTPDetail is the rich HTTP request/response extras.
 type HTTPDetail struct {
-	Version         string            `json:"version,omitempty"` // "HTTP/1.1"
-	Query           map[string]string `json:"query,omitempty"`   // parsed query params (request side)
-	ContentType     string            `json:"contentType,omitempty"`
-	TTFBMs          int64             `json:"ttfbMs,omitempty"`          // request start -> first final response byte
-	TimingSource    string            `json:"timingSource,omitempty"`    // capture, parser, or demo
-	UploadMs        *int64            `json:"uploadMs,omitempty"`        // request start -> end
-	FinalTTFBMs     *int64            `json:"finalTtfbMs,omitempty"`     // request end -> final response start, floored at zero
-	DownloadMs      *int64            `json:"downloadMs,omitempty"`      // final response start -> end
-	UploadOverlapMs *int64            `json:"uploadOverlapMs,omitempty"` // how early the response started before the upload ended
+	Version          string            `json:"version,omitempty"` // "HTTP/1.1"
+	Query            map[string]string `json:"query,omitempty"`   // parsed query params (request side)
+	ContentType      string            `json:"contentType,omitempty"`
+	TTFBMs           int64             `json:"ttfbMs,omitempty"`          // request start -> first final response byte
+	TimingSource     string            `json:"timingSource,omitempty"`    // capture, parser, or demo
+	UploadMs         *int64            `json:"uploadMs,omitempty"`        // request start -> end
+	FinalTTFBMs      *int64            `json:"finalTtfbMs,omitempty"`     // request end -> final response start, floored at zero
+	DownloadMs       *int64            `json:"downloadMs,omitempty"`      // final response start -> end
+	UploadOverlapMs  *int64            `json:"uploadOverlapMs,omitempty"` // how early the response started before the upload ended
+	BodyState        HTTPBodyState     `json:"bodyState,omitempty"`
+	ObservedBytes    *int64            `json:"observedBytes,omitempty"` // framed body bytes, before content decompression
+	TransferEncoding []string          `json:"transferEncoding,omitempty"`
+	Trailers         map[string]string `json:"trailers,omitempty"`
 }
 
 // DNSQuestion is one question section entry.
@@ -323,16 +336,20 @@ const (
 // Entry is a single captured L7 interaction. It is the atomic unit streamed
 // from worker -> hub -> front.
 type Entry struct {
-	ID          string    `json:"id"`
-	Protocol    Protocol  `json:"protocol"`
-	Timestamp   time.Time `json:"timestamp"`
-	ElapsedMs   int64     `json:"elapsedMs"`        // request->response latency
-	Node        string    `json:"node"`             // capturing node/worker
-	NodeIP      string    `json:"nodeIp,omitempty"` // capturing node's host IP (status.hostIP; empty when not injected, e.g. demo mode)
-	Source      Endpoint  `json:"src"`
-	Destination Endpoint  `json:"dst"`
-	Request     Payload   `json:"request"`
-	Response    Payload   `json:"response"`
+	ID        string    `json:"id"`
+	Protocol  Protocol  `json:"protocol"`
+	Timestamp time.Time `json:"timestamp"`
+	ElapsedMs int64     `json:"elapsedMs"` // request->response latency; not measured on open snapshots
+	// HTTPStreamFinal is worker queue metadata, sent in Envelope.HTTPUpdates.
+	HTTPStreamFinal bool `json:"-"`
+	// HTTPStreamRevision is assigned by the hub when an open response ends.
+	HTTPStreamRevision bool     `json:"httpStreamRevision,omitempty"`
+	Node               string   `json:"node"`             // capturing node/worker
+	NodeIP             string   `json:"nodeIp,omitempty"` // capturing node's host IP (status.hostIP; empty when not injected, e.g. demo mode)
+	Source             Endpoint `json:"src"`
+	Destination        Endpoint `json:"dst"`
+	Request            Payload  `json:"request"`
+	Response           Payload  `json:"response"`
 	// Status is a normalised outcome: "success" | "warning" | "error", or
 	// empty when no outcome is known (e.g. unknown or partial Kafka decoding).
 	Status string `json:"status"`
@@ -364,6 +381,11 @@ type Entry struct {
 	// inferred, a separate logical ingress path.
 	Crossings        []NamespaceCrossing `json:"crossings,omitempty"`
 	IngressAmbiguous bool                `json:"ingressAmbiguous,omitempty"`
+}
+
+// HTTPResponseOpen reports whether this is a provisional response snapshot.
+func (e *Entry) HTTPResponseOpen() bool {
+	return e.Protocol == ProtocolHTTP && e.Response.HTTP != nil && e.Response.HTTP.BodyState == HTTPBodyOpen
 }
 
 // AppSecVerdict is a detection-only annotation, not an applied remediation.
@@ -456,6 +478,8 @@ type Envelope struct {
 	Type          MessageType    `json:"type"`
 	Entry         *Entry         `json:"entry,omitempty"`
 	Entries       []*Entry       `json:"entries,omitempty"`
+	HTTPUpdates   []*Entry       `json:"httpUpdates,omitempty"` // worker completion snapshots accompanying an entryBatch
+	RemovedIDs    []string       `json:"removedIds,omitempty"`  // hub corrections that no longer match the client's live filter
 	Stats         *Stats         `json:"stats,omitempty"`
 	Hello         *Hello         `json:"hello,omitempty"`
 	Filter        string         `json:"filter,omitempty"`

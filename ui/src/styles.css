@@ -407,6 +407,10 @@ table.kv { width: 100%; border-collapse: collapse; }
 table.kv td { padding: 3px 0; vertical-align: top; font-size: 12px; }
 .kv-k { color: var(--text-dim); width: 110px; padding-right: 12px !important; }
 .kv-v { word-break: break-all; }
+.chip.http-body-open { color: var(--accent); }
+.chip.http-body-incomplete { color: var(--err); }
+.chip.http-body-truncated-preview { color: var(--warn); }
+.chip.http-body-complete { color: var(--text-dim); }
 .http-timing-row { display: grid; grid-template-columns: minmax(0, 1fr) 1fr; gap: 8px; align-items: center; margin: 4px 0; font-size: 12px; }
 .http-timing-track { position: relative; height: 6px; background: var(--border); border-radius: 3px; }
 .http-timing-track > div { position: absolute; height: 100%; background: var(--accent); border-radius: inherit; }

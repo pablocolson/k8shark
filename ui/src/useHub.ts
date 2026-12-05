@@ -67,15 +67,22 @@ function errorMessage(error: unknown): string {
 // than once for a single update, so it must not mutate the captured batch.
 // (This used to end up doing `batch.reverse().concat(prev)`, which silently
 // re-ordered the batch oldest-first on the second call.)
-export function flushUpdater(batch: Entry[], cap: number): (prev: Entry[]) => Entry[] {
+function correctionRank(entry: Entry): number {
+  return (entry.httpStreamRevision ? 2 : 0) + (entry.appsec ? 1 : 0);
+}
+
+export function flushUpdater(batch: Entry[], cap: number, removed = new Set<string>()): (prev: Entry[]) => Entry[] {
   const corrections = new Map<string, Entry>();
   for (const e of batch) {
-    if (e.appsec && !corrections.has(e.id)) corrections.set(e.id, e);
+    const previous = corrections.get(e.id);
+    const rank = correctionRank(e);
+    if (rank > (previous ? correctionRank(previous) : 0)) corrections.set(e.id, e);
   }
   return (prev) => {
+    if (removed.size) prev = prev.filter((e) => !removed.has(e.id));
     let next: Entry[];
-    if (corrections.size === 0 && !prev.some((e) => e.appsec)) {
-      next = batch.concat(prev);
+    if (corrections.size === 0 && !prev.some((e) => correctionRank(e))) {
+      next = (removed.size ? batch.filter((e) => !removed.has(e.id)) : batch).concat(prev);
     } else {
       // The hub publishes a verdict as a second copy, not a second capture.
       // Keep rows already on screen in place; a verdict can also be the
@@ -83,12 +90,12 @@ export function flushUpdater(batch: Entry[], cap: number): (prev: Entry[]) => En
       const placed = new Set<string>();
       const updated = prev.map((e) => {
         const correction = corrections.get(e.id);
-        if (correction || e.appsec) placed.add(e.id);
-        return correction ?? e;
+        if (correction || correctionRank(e)) placed.add(e.id);
+        return correction && correctionRank(correction) >= correctionRank(e) ? correction : e;
       });
       next = [];
       for (const e of batch) {
-        if (placed.has(e.id)) continue;
+        if (placed.has(e.id) || removed.has(e.id)) continue;
         const correction = corrections.get(e.id);
         if (correction) placed.add(e.id);
         next.push(correction ?? e);
@@ -156,6 +163,7 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
   // (browsers cap it to ~1/s), so we fall back to it whenever the document isn't
   // visible and switch back to rAF once it is.
   const bufRef = useRef<Entry[]>([]);
+  const removedRef = useRef(new Set<string>());
   const frameRef = useRef<number | null>(null);
   const frameKindRef = useRef<"raf" | "timeout">("raf");
 
@@ -182,8 +190,10 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
     const flush = () => {
       frameRef.current = null;
       const buf = bufRef.current;
-      if (buf.length === 0) return;
+      const removed = removedRef.current;
+      if (buf.length === 0 && removed.size === 0) return;
       bufRef.current = [];
+      removedRef.current = new Set();
       // buf holds this frame's entries oldest-first; newest goes to the front.
       // Reversed here rather than inside the updater because reverse() mutates
       // in place: a second invocation of the updater (StrictMode, dev) would
@@ -192,7 +202,7 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
       // Likewise hoisted out of the updater — queueing a further state update
       // from inside one is a side effect in what must be a pure function.
       if (entriesLenRef.current + buf.length > capRef.current) setTruncated(true);
-      setEntries(flushUpdater(buf, capRef.current));
+      setEntries(flushUpdater(buf, capRef.current, removed));
     };
     if (document.visibilityState === "hidden") {
       frameKindRef.current = "timeout";
@@ -262,6 +272,7 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
           return;
         }
         for (const e of batch) bufRef.current.push(e);
+        for (const id of msg.removedIds ?? []) removedRef.current.add(id);
         scheduleFlush();
       } else if (msg.type === "filterError") {
         setFilterError(msg.error ?? "invalid filter");
@@ -324,6 +335,7 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
     restRef.current = controller;
     cancelScheduledFlush();
     bufRef.current = [];
+    removedRef.current = new Set();
     setEntries([]);
     setTruncated(false);
     setFilterError(null);
@@ -361,6 +373,7 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
     setRequestError(null);
     setOlderError(null);
     bufRef.current = [];
+    removedRef.current = new Set();
     setEntries([]);
     setTruncated(false);
     setNoMoreHistory(false);

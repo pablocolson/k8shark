@@ -201,6 +201,7 @@ var fieldCatalog = []FieldSpec{
 	{Name: "http.uploadms", Type: FieldTypeNumber, Operators: opsNumber, TrackValues: false},
 	{Name: "http.finalttfbms", Type: FieldTypeNumber, Operators: opsNumber, TrackValues: false},
 	{Name: "http.downloadms", Type: FieldTypeNumber, Operators: opsNumber, TrackValues: false},
+	{Name: "http.response.bodystate", Type: FieldTypeString, Operators: opsString, TrackValues: true},
 
 	// Remaining L4Info fields (previously view-only in the detail L4 tab).
 	{Name: "l4.srcmac", Type: FieldTypeString, Operators: opsString, TrackValues: false},
@@ -441,6 +442,12 @@ func (f *facetIndex) observe(e *api.Entry) {
 	for name := range e.Response.Headers {
 		f.responseHeaderNames.increment(name)
 	}
+}
+
+func (f *facetIndex) observeHTTPBodyState(state api.HTTPBodyState) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.fields["http.response.bodystate"].increment(string(state))
 }
 
 // headerFieldNames returns the observed request/response header keys
