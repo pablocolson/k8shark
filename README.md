@@ -92,6 +92,45 @@ Helm chart, then port-forwards the dashboard to <http://localhost:8899> and
 opens a browser. Uninstall the Helm release with `k8shark clean`; the
 namespace is kept by default (see the cleanup options below).
 
+### Upgrading dashboard access
+
+Ingress NetworkPolicies are now **on by default**. The hub permits the k8shark
+worker and front pods; the front permits no pod-network ingress by default.
+`kubectl port-forward` is unaffected and should be restricted to trusted users
+via Kubernetes RBAC. For an ingress controller or Prometheus, allow only its
+namespace and pod labels (combine selectors in one peer), for example:
+
+```yaml
+networkPolicy:
+  frontExtraFrom:
+    - namespaceSelector:
+        matchLabels: { kubernetes.io/metadata.name: ingress-nginx }
+      podSelector:
+        matchLabels: { app.kubernetes.io/component: controller }
+  hubExtraFrom:
+    - namespaceSelector:
+        matchLabels: { kubernetes.io/metadata.name: monitoring }
+      podSelector:
+        matchLabels: { app.kubernetes.io/name: prometheus }
+```
+
+Peer rules operate on the whole port, not just `/metrics`. Require authentication
+at any ingress exposing the front: anyone allowed through it can read traffic
+and use capture controls. nginx injects a capture-only credential for the
+dashboard's capture POSTs; the hub's Origin/Sec-Fetch-Site guard blocks cross-site
+browser mutations, not direct clients on allowed networks. nginx never receives
+the admin or worker token and does not proxy worker ingest. Allowing host-network
+workers depends on the CNI; if namespaced peer rules do not match them, use
+narrowly scoped `hubExtraFrom` node peers or CNI-specific policy and keep worker
+auth enabled. NetworkPolicy enforcement requires a supporting CNI.
+
+With `hub.apiToken` configured, Helm requires three distinct high-entropy
+tokens. Provide `hub.workerToken` and `hub.adminToken` before upgrading (deploy
+the hub and front images together). `hub.allowSharedToken: true` temporarily
+restores shared-token behavior, including its broader authority. Values must
+be supplied explicitly for deterministic GitOps renders; Helm does not generate
+credentials or call `lookup`. `k8shark tap` generates separate tokens by default.
+
 ### On a cluster, via Helm directly
 
 ```bash
@@ -174,9 +213,11 @@ verify a private-CA cert on its `wss://` hub connection).
 | `hub.port` | `8898` | Hub listen port. |
 | `hub.replicas` | `1` | Hub replica count (state is per-pod; there is no shared backing store). |
 | `hub.bufferSize` | `0` | Entry ring size (`0` = 10000). ~10s of history at 1k entries/s — raise for busy clusters. |
-| `hub.apiToken` | `""` | When set, `/api` + WebSockets require this bearer token; workers and the front proxy get it via a Secret. |
-| `hub.workerToken` | `""` | Distinct token required on `/ws/worker` (entry ingest); the worker DaemonSet picks it up automatically. Falls back to `apiToken`. |
-| `hub.adminToken` | `""` | Distinct token required on mutating API calls (capture pause/resume), also grants reads. Falls back to `apiToken`. |
+| `hub.apiToken` | `""` | Read token for API and dashboard WebSocket; injected by the front proxy. |
+| `hub.workerToken` | `""` | Worker ingest token for `/ws/worker`. Required with `hub.apiToken` unless shared-token mode is enabled. |
+| `hub.adminToken` | `""` | Admin token for reads and mutations. Required with `hub.apiToken` unless shared-token mode is enabled. |
+| `hub.allowSharedToken` | `false` | Allow legacy shared tokens during migration. |
+| `networkPolicy.enabled` | `true` | Default ingress isolation for hub and front. |
 | `hub.tls.enabled` | `false` | Serve the hub over HTTPS/wss from `hub.tls.secretName` (a `kubernetes.io/tls` Secret, cert-manager compatible). Workers, the front proxy, probes and scrape config all switch automatically. |
 | `hub.export.file` | `""` | Rotating JSONL file, e.g. `/var/lib/k8shark/export/entries.jsonl`. Must be directly under `/var/lib/k8shark/export`, a writable volume lost when the hub pod is replaced. Alert on `k8shark_hub_export_file_disabled == 1` in `/metrics` to detect failures. |
 | `pdb.enabled` | `true` | PodDisruptionBudget protecting the hub during node drains. |
@@ -201,6 +242,8 @@ dashboard session. The hub persists session intent and expiry on the worker
 DaemonSet, reconciles expiry after a hub restart, and needs its included
 namespaced Role limited to `get`/`patch` on that one DaemonSet. If the hub is
 unavailable at the deadline, cleanup happens when it returns.
+For defense in depth, consider field-level admission that limits the hub's
+DaemonSet patches to the capture annotations and reserved node selector.
 
 For Argo CD, ignore only these runtime-owned fields on `DaemonSet/k8shark-worker`
 and enable `RespectIgnoreDifferences=true` on the Application sync options:
@@ -257,13 +300,17 @@ access to `ciliumnetworkpolicies`, `ciliumclusterwidenetworkpolicies` and
 Filter fields: `policy.verdict`, `policy.name` (`namespace/name`, bare name
 for cluster-wide), `policy.direction`, `policy.dropReason`, `policy.matchType`.
 Policy names in verdicts need Cilium ≥ 1.15; a relay with TLS takes
-`cilium.hubble.tls.*` (a client cert Secret in the k8shark namespace).
+`cilium.hubble.tls.*` (a client cert Secret in the k8shark namespace). Prefer
+authenticated TLS/mTLS; use plaintext h2c only on a trusted network. Malformed
+or oversized flow records are rejected, and an inventory refresh failure
+keeps the last complete inventory.
 
 ### CrowdSec AppSec
 
 The optional hub mirror sends selected reconstructed HTTP requests to CrowdSec
 AppSec during capture and annotates entries with `appsec.action`. It never
-blocks traffic. See the [AppSec setup guide](docs/crowdsec-appsec.md) for Helm
+blocks traffic. It requires verified HTTPS by default and sends no body and
+only allowlisted headers unless configured otherwise. See the [AppSec setup guide](docs/crowdsec-appsec.md) for Helm
 settings and the notification-only profile needed to protect internal IPs.
 
 ### Namespace isolation
@@ -283,7 +330,7 @@ the time it's captured.
 
 Adding a protocol is a self-contained change: a `dissect_<proto>.go` file, a
 `Protocol` constant + `Payload` fields in `pkg/api/types.go`, filter fields in
-`internal/hub/filter.go`, and a UI colour — see `CLAUDE.md` for the exact
+`internal/hub/filter.go`, and a UI colour — see `AGENTS.md` for the exact
 checklist.
 
 ## Building
@@ -315,7 +362,7 @@ itself if you need broader protocol support or its managed offering.
 
 ## Contributing
 
-Issues and PRs welcome — see [`CONTRIBUTING.md`](CONTRIBUTING.md). `CLAUDE.md`
+Issues and PRs welcome — see [`CONTRIBUTING.md`](CONTRIBUTING.md). `AGENTS.md`
 documents the architecture and conventions in more depth if you're extending a
 dissector or the filter language.
 

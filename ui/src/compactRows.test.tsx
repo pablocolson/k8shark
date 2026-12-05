@@ -228,6 +228,16 @@ describe("detail cache", () => {
     // A full-entry batch from an older hub has no count and is parsed as before.
     expect(skipPausedFrame('{"type":"entryBatch","entries":[]}')).toBeNull();
   });
+
+  it("does not count revisions and invalidates a retraction with both wire fields", async () => {
+    stubDetails({ a: full("a"), b: full("b") });
+    await Promise.all([fetchDetail("a"), fetchDetail("b")]);
+    const revision = JSON.stringify({ ...row("a"), rev: 1 });
+    const frame = `{"type":"entryBatch","count":1,"captures":0,"entries":[${revision}],"removedIds":["b"],"retracted":[{"id":"b","seq":2,"rev":1}]}`;
+    expect(skipPausedFrame(frame)).toBe(0);
+    expect(cachedDetail("a")).toBeUndefined();
+    expect(cachedDetail("b")).toBeUndefined();
+  });
 });
 
 class FakeWebSocket {

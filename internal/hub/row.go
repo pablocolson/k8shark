@@ -32,6 +32,7 @@ func compactEntry(e *api.Entry) *api.Entry {
 	row := &api.Entry{
 		ID:                 e.ID,
 		Seq:                e.Seq,
+		Rev:                e.Rev,
 		Protocol:           e.Protocol,
 		Timestamp:          e.Timestamp,
 		ElapsedMs:          e.ElapsedMs,
@@ -169,19 +170,22 @@ func (s *store) dropRow(idx int) {
 }
 
 // recentRows is recentRaw returning compact rows.
-func (s *store) recentRows(limit int, match func(*api.Entry) bool) [][]byte {
+func (s *store) recentRows(limit int, match func(*api.Entry) bool) []cachedRow {
 	entries := s.recent(limit, match)
-	rows := make([][]byte, 0, len(entries))
+	rows := make([]cachedRow, 0, len(entries))
 	for _, e := range entries {
 		if b := s.rowJSON(e); b != nil {
-			rows = append(rows, b)
+			rows = append(rows, cachedRow{e: e, b: b})
 		}
 	}
 	return rows
 }
 
-// assembleRowBatch is assembleBatch for compact viewers. The leading count lets
-// a paused dashboard tally a frame without parsing it.
-func assembleRowBatch(rows [][]byte) []byte {
-	return spliceBatch(`{"type":"entryBatch","count":`+strconv.Itoa(len(rows))+`,"entries":[`, rows)
+// The leading counts let a paused dashboard tally new captures without parsing rows.
+func assembleRowBatch(rows [][]byte, captures int) []byte {
+	prefix := `{"type":"entryBatch","count":` + strconv.Itoa(len(rows))
+	if captures != len(rows) {
+		prefix += `,"captures":` + strconv.Itoa(captures)
+	}
+	return spliceBatch(prefix+`,"entries":[`, rows)
 }

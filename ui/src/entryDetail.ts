@@ -82,23 +82,24 @@ export function watchDetail(id: string, notify: () => void): () => void {
   };
 }
 
-// Compact batches lead with their entry count (hub assembleRowBatch).
-const COUNTED_BATCH = /^\{"type":"entryBatch","count":(\d+),/;
+// Compact batches lead with their row count and optional fresh-capture count.
+const COUNTED_BATCH = /^\{"type":"entryBatch","count":(\d+)(?:,"captures":(\d+))?,/;
 const REMOVED_SUFFIX = '],"removedIds":';
 
-// skipPausedFrame handles a live batch without parsing it: it returns the
-// entry count, after invalidating any detail the batch corrects, or null for
-// any other frame (which the caller parses as usual).
+// skipPausedFrame counts fresh captures and invalidates corrected details
+// without parsing rows, or returns null to use the normal frame parser.
 export function skipPausedFrame(data: string): number | null {
   const match = COUNTED_BATCH.exec(data);
   if (!match) return null;
-  if (!cache.size && !inFlight.size && !watchers.size) return Number(match[1]);
+  const count = Number(match[2] ?? match[1]);
+  if (!cache.size && !inFlight.size && !watchers.size) return count;
   const known = new Set([...cache.keys(), ...inFlight.keys(), ...watchers.keys()]);
   const removed = data.lastIndexOf(REMOVED_SUFFIX);
   if (removed !== -1) {
     // Only decode the small ID list, never the paused entries themselves.
     try {
-      const ids: unknown = JSON.parse(data.slice(removed + REMOVED_SUFFIX.length, -1));
+      const end = data.indexOf('],"retracted":[', removed + REMOVED_SUFFIX.length);
+      const ids: unknown = JSON.parse(data.slice(removed + REMOVED_SUFFIX.length, end === -1 ? -1 : end + 1));
       if (!Array.isArray(ids)) return null;
       for (const id of ids) {
         if (typeof id === "string" && known.delete(id)) invalidateDetail(id);
@@ -113,7 +114,7 @@ export function skipPausedFrame(data: string): number | null {
       `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
     if (data.includes(`{"id":${wireID},`)) invalidateDetail(id);
   }
-  return Number(match[1]);
+  return count;
 }
 
 // hydrateEntries swaps every compact row for its full entry, paging

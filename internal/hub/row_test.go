@@ -97,7 +97,7 @@ func TestCompactEntryClassifiesEveryField(t *testing.T) {
 	}
 	assertProjection(t, *full, *row,
 		[]string{"ID", "Protocol", "Timestamp", "ElapsedMs", "Node", "Source", "Destination", "Status",
-			"StatusCode", "Pairing", "PairingReason", "Seq", "TraceID", "AppSec", "Crossings", "IngressAmbiguous",
+			"StatusCode", "Pairing", "PairingReason", "Seq", "Rev", "TraceID", "AppSec", "Crossings", "IngressAmbiguous",
 			"HTTPStreamRevision"},
 		[]string{"Request", "Response", "Policy", "Compact"},
 		[]string{"NodeIP", "L4", "HTTPStreamFinal"})
@@ -300,13 +300,13 @@ func TestCompactRowsAreCachedAndShared(t *testing.T) {
 	if again := s.store.rowJSON(e); &again[0] != &cached[0] {
 		t.Error("row was marshaled twice")
 	}
-	if replay := s.store.recentRows(10, nil); len(replay) != 1 || &replay[0][0] != &cached[0] {
+	if replay := s.store.recentRows(10, nil); len(replay) != 1 || &replay[0].b[0] != &cached[0] {
 		t.Error("replay did not reuse the cached row")
 	}
 }
 
 // Every correction swaps the stored entry, so its row must follow: here through
-// the AppSec verdict path and through a bare store.replace.
+// the AppSec verdict path and through a bare store.update.
 func TestCorrectionsRefreshTheRow(t *testing.T) {
 	s := New(discardLogger(), Options{})
 	c := registerFront(t, s, "", true)
@@ -321,8 +321,8 @@ func TestCorrectionsRefreshTheRow(t *testing.T) {
 	if frame := string(<-c.send); !strings.Contains(frame, `"action":"ban"`) {
 		t.Fatalf("live correction row lacks the verdict: %s", frame)
 	}
-	if replay := s.store.recentRows(10, nil); len(replay) != 1 || !strings.Contains(string(replay[0]), `"action":"ban"`) {
-		t.Fatalf("replayed row is stale: %s", replay)
+	if replay := s.store.recentRows(10, nil); len(replay) != 1 || !strings.Contains(string(replay[0].b), `"action":"ban"`) {
+		t.Fatalf("replayed row is stale: %+v", replay)
 	}
 	if strings.Contains(string(before), `"ban"`) {
 		t.Fatal("previously served row bytes were mutated")
@@ -330,22 +330,24 @@ func TestCorrectionsRefreshTheRow(t *testing.T) {
 
 	// In-place completion (status, latency, response) with no dedicated path.
 	old := s.store.get("e1")
-	updated := *old
-	updated.ElapsedMs, updated.Status, updated.StatusCode = 999, "error", 502
-	updated.Response = api.Payload{StatusCode: 502, Summary: "502 Bad Gateway", Body: "done"}
-	if _, err := s.store.replace(old, &updated); err != nil {
-		t.Fatal(err)
+	_, updated, _, err := s.store.update(old.ID, old.Seq, func(e *api.Entry) bool {
+		e.ElapsedMs, e.Status, e.StatusCode = 999, "error", 502
+		e.Response = api.Payload{StatusCode: 502, Summary: "502 Bad Gateway", Body: "done"}
+		return true
+	})
+	if err != nil || updated == nil {
+		t.Fatalf("update did not replace the entry: %v", err)
 	}
 	if s.store.rows[0].b != nil {
 		t.Fatal("replace kept the superseded row")
 	}
-	row := string(s.store.rowJSON(&updated))
+	row := string(s.store.rowJSON(updated))
 	if !strings.Contains(row, `"elapsedMs":999`) || !strings.Contains(row, "502 Bad Gateway") || strings.Contains(row, "done") {
 		t.Fatalf("row after replace = %s", row)
 	}
 	// A late row request for the superseded entry must not poison the cache.
 	s.store.rowJSON(old)
-	if got := s.store.rowJSON(&updated); string(got) != row || s.store.rows[0].e != &updated {
+	if got := s.store.rowJSON(updated); string(got) != row || s.store.rows[0].e != updated {
 		t.Fatal("stale entry overwrote the cached row")
 	}
 }
@@ -356,20 +358,22 @@ func TestCompactFilterReentryAfterHTTPCompletionAndAppSec(t *testing.T) {
 	open := httpEntry("stream")
 	open.StatusCode = 200
 	open.Response.HTTP = &api.HTTPDetail{BodyState: api.HTTPBodyOpen}
+	s.ingest(open)
+	s.flushBroadcast()
+	<-c.send
 	final := *open
-	final.HTTPStreamRevision = true
 	final.Response.HTTP = &api.HTTPDetail{BodyState: api.HTTPBodyComplete}
-	annotated := final
-	annotated.AppSec = &api.AppSecVerdict{Action: "ban"}
-	s.pending = []pendingEntry{{entry: &final, old: open}, {entry: &annotated, old: &final}}
+	s.completeHTTPStream(&final)
+	s.applyAppSecVerdict(open, &api.AppSecVerdict{Action: "ban"})
 	s.flushBroadcast()
 
 	var batch api.Envelope
 	if err := json.Unmarshal(<-c.send, &batch); err != nil {
 		t.Fatal(err)
 	}
-	if len(batch.RemovedIDs) != 0 || len(batch.Entries) != 1 || batch.Entries[0].AppSec == nil ||
-		batch.Entries[0].AppSec.Action != "ban" || !batch.Entries[0].HTTPStreamRevision {
+	if len(batch.RemovedIDs) != 0 || len(batch.Retracted) != 0 || len(batch.Entries) != 1 ||
+		batch.Entries[0].AppSec == nil || batch.Entries[0].AppSec.Action != "ban" ||
+		!batch.Entries[0].HTTPStreamRevision || batch.Entries[0].Rev != 2 {
 		t.Fatalf("the later AppSec verdict should bring the completed entry back into the filter: %+v", batch)
 	}
 }
@@ -418,9 +422,10 @@ func TestRowCacheConcurrentAccess(t *testing.T) {
 			for i := range 200 {
 				e := bodyEntry(strconv.Itoa(w) + "-" + strconv.Itoa(i))
 				st.add(e)
-				updated := *e
-				updated.AppSec = &api.AppSecVerdict{Action: "ban"}
-				if _, err := st.replace(e, &updated); err != nil {
+				if _, _, _, err := st.update(e.ID, e.Seq, func(cp *api.Entry) bool {
+					cp.AppSec = &api.AppSecVerdict{Action: "ban"}
+					return true
+				}); err != nil {
 					t.Error(err)
 				}
 				st.rowJSON(e)

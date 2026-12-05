@@ -193,27 +193,68 @@ func (s *store) enforceByteBudget() {
 	}
 }
 
-// replace publishes a corrected copy of an entry without counting it as a new
-// capture. A late result must not overwrite an evicted or newer same-ID entry.
-func (s *store) replace(old, updated *api.Entry) ([]byte, error) {
-	raw, err := json.Marshal(updated)
-	if err != nil {
-		return nil, err
+// lookup returns the entry currently stored as (id, seq), or nil once it was
+// evicted or a newer entry took over its ID.
+func (s *store) lookup(id string, seq int64) *api.Entry {
+	if e := s.get(id); e != nil && e.Seq == seq {
+		return e
 	}
+	return nil
+}
+
+// update applies a late, field-specific correction to the latest copy of the
+// entry stored as (id, seq), without counting it as a new capture. apply gets a
+// shallow copy (copy-on-write): it may assign fields, but must not mutate the
+// maps, slices or structs they point to, which readers share. It returns false
+// when it has nothing to change.
+//
+// The copy is marshaled outside the lock; if another correction swapped the
+// slot meanwhile, apply runs again on that newer copy, so independent
+// corrections compose in either order. An entry that was evicted, or whose ID
+// now belongs to a newer entry, is left alone: updated is then nil.
+func (s *store) update(id string, seq int64, apply func(*api.Entry) bool) (prev, updated *api.Entry, raw []byte, err error) {
+	for {
+		prev = s.lookup(id, seq)
+		if prev == nil {
+			return nil, nil, nil, nil
+		}
+		cp := *prev
+		if !apply(&cp) {
+			return nil, nil, nil, nil
+		}
+		cp.Rev = prev.Rev + 1
+		raw, err = json.Marshal(&cp)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		swapped, retry := s.swap(prev, &cp, raw)
+		if retry {
+			continue
+		}
+		if !swapped {
+			return nil, nil, nil, nil
+		}
+		return prev, &cp, raw, nil
+	}
+}
+
+// swap replaces prev by updated in its slot. retry reports that a concurrent
+// correction of the same entry got there first.
+func (s *store) swap(prev, updated *api.Entry, raw []byte) (swapped, retry bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	idx, ok := s.byID[old.ID]
-	if !ok || s.buf[idx] != old || int64(len(raw)) > s.byteBudget {
-		return nil, nil
+	idx, ok := s.byID[prev.ID]
+	if !ok || s.buf[idx].Seq != prev.Seq || int64(len(raw)) > s.byteBudget {
+		return false, false
+	}
+	if s.buf[idx] != prev {
+		return false, true
 	}
 	s.retainedBytes += int64(len(raw) - len(s.raw[idx]))
 	s.buf[idx], s.raw[idx] = updated, raw
 	s.dropRow(idx)
 	s.enforceByteBudget()
-	if s.buf[idx] != updated {
-		return nil, nil
-	}
-	return raw, nil
+	return s.buf[idx] == updated, false
 }
 
 // observeRate folds e into the per-second buckets. Caller holds the lock.

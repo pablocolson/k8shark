@@ -294,3 +294,74 @@ func TestGraphNodeFilterAndExactFocus(t *testing.T) {
 		}
 	}
 }
+
+func TestGraphDirectionExamplesAndCandidates(t *testing.T) {
+	now := time.Now()
+	web := api.Endpoint{IP: "10.0.0.1", Namespace: "shop", Workload: "web"}
+	api1 := api.Endpoint{IP: "10.0.0.2", Namespace: "shop", Workload: "api"}
+	api2 := api.Endpoint{IP: "10.0.1.2", Namespace: "billing", Workload: "api"}
+	pg := api.Endpoint{IP: "10.0.0.3", Namespace: "data", Workload: "pg"}
+	s := New(discardLogger(), Options{})
+	for i, e := range []*api.Entry{
+		mkEntry(now, api.ProtocolHTTP, "success", 10, web, api1),
+		mkEntry(now, api.ProtocolHTTP, "error", 10, web, api1),
+		mkEntry(now, api.ProtocolHTTP, "success", 10, web, api1),
+		mkEntry(now, api.ProtocolPostgres, "success", 3, api1, pg),
+		mkEntry(now, api.ProtocolHTTP, "success", 3, api1, pg),
+		mkEntry(now, api.ProtocolHTTP, "success", 3, web, api2),
+	} {
+		e.ID = fmt.Sprintf("e%d", i)
+		s.store.add(e)
+	}
+	ts := httptest.NewServer(s.handler())
+	defer ts.Close()
+	get := func(q string) (graphResponse, int) {
+		res, err := http.Get(ts.URL + "/api/graph?" + q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		var g graphResponse
+		if res.StatusCode == 200 {
+			_ = json.NewDecoder(res.Body).Decode(&g)
+		}
+		return g, res.StatusCode
+	}
+	pairs := func(g graphResponse) string {
+		var out []string
+		for _, e := range g.Edges {
+			out = append(out, e.Src+">"+e.Dst)
+		}
+		return strings.Join(out, ",")
+	}
+
+	g, _ := get("focus=shop/api&direction=outbound&examples=true")
+	if pairs(g) != "shop/api>data/pg" || g.Edges[0].Protocols[api.ProtocolPostgres] != 1 || g.Edges[0].Protocols[api.ProtocolHTTP] != 1 {
+		t.Errorf("outbound = %+v", g.Edges)
+	}
+	if g.Edges[0].ExampleID != "e4" {
+		t.Errorf("outbound example = %q, want newest e4", g.Edges[0].ExampleID)
+	}
+	g, _ = get("focus=shop/api&direction=inbound&examples=true")
+	if pairs(g) != "shop/web>shop/api" || g.Edges[0].ExampleID != "e1" {
+		t.Errorf("inbound = %+v, want web→api with the error e1 as example", g.Edges)
+	}
+	if g, _ = get("focus=shop/api"); pairs(g) != "shop/web>shop/api,shop/api>data/pg" || g.Edges[0].ExampleID != "" || g.FocusCandidates != nil {
+		t.Errorf("both = %s %+v", pairs(g), g)
+	}
+	g, _ = get("focus=api")
+	if len(g.FocusCandidates) != 2 || g.FocusCandidates[0].Label != "shop/api" || g.FocusCandidates[0].Count != 5 || g.FocusCandidates[1].Label != "billing/api" {
+		t.Errorf("ambiguous focus candidates = %+v", g.FocusCandidates)
+	}
+	if g, _ = get("focus=api&exactFocus=true"); len(g.Edges) != 0 || g.FocusCandidates != nil {
+		t.Errorf("exact unqualified focus = %+v", g)
+	}
+	if g, _ = get("focus=api&direction=outbound"); len(g.FocusCandidates) != 0 || pairs(g) != "shop/api>data/pg" {
+		t.Errorf("outbound only matches one api node: %+v", g)
+	}
+	for _, q := range []string{"direction=inbound", "direction=sideways&focus=x", "examples=maybe", "rank=latency"} {
+		if _, status := get(q); status != http.StatusBadRequest {
+			t.Errorf("%s: status %d, want 400", q, status)
+		}
+	}
+}
