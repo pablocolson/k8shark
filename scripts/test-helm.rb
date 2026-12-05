@@ -42,3 +42,13 @@ check(hub.fetch("volumes").any? { |volume| volume == { "name" => "export", "empt
 
 _, errors, status = render("--set-string", "hub.export.file=/entries.jsonl")
 check(!status.success? && errors.include?("hub.export.file must be a file directly under"), "unsafe export path should fail rendering")
+
+worker = pod(defaults, "k8shark-worker")
+check(!worker.key?("priorityClassName") && worker["terminationGracePeriodSeconds"] == 10, "unexpected worker scheduling defaults")
+hub_priority = chart("--set", "priorityClassName=hub-priority")
+check(pod(hub_priority, "k8shark-hub")["priorityClassName"] == "hub-priority", "missing hub priority class")
+check(!pod(hub_priority, "k8shark-worker").key?("priorityClassName"), "hub priority class must not affect workers")
+custom = chart("--set", "worker.priorityClassName=system-node-critical,worker.terminationGracePeriodSeconds=0")
+worker = pod(custom, "k8shark-worker")
+check(worker["priorityClassName"] == "system-node-critical" && worker["terminationGracePeriodSeconds"] == 0, "missing worker overrides")
+check(!pod(custom, "k8shark-hub").key?("priorityClassName"), "worker priority class must not affect the hub")

@@ -160,6 +160,8 @@ spec:
       hostNetwork: true
       hostPID: true
       dnsPolicy: ClusterFirstWithHostNet
+      # This standalone example opts into worker.priorityClassName; the
+      # Helm chart leaves it unset unless requested.
       priorityClassName: system-node-critical
       terminationGracePeriodSeconds: 10
       tolerations:

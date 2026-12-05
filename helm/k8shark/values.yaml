@@ -19,7 +19,8 @@ image:
 # e.g. [{name: my-registry-secret}]; create the Secret itself out-of-band.
 imagePullSecrets: []
 
-# priorityClassName is applied to the hub pods when set (empty = cluster default).
+# priorityClassName applies only to hub pods (empty = cluster default). Set
+# worker.priorityClassName independently for the capture DaemonSet.
 priorityClassName: ""
 
 # pdb: PodDisruptionBudget for the hub. minAvailable: 1 protects the
@@ -214,6 +215,10 @@ capture:
     idleTimeout: 10m
 
 worker:
+  # Empty uses the cluster default. Set to system-node-critical to match
+  # deploy/k8shark.yaml, or choose another existing PriorityClass.
+  priorityClassName: ""
+  terminationGracePeriodSeconds: 10
   # demo: generate synthetic traffic instead of capturing real packets.
   # Handy for a first look on clusters where privileged capture is disallowed.
   demo: false
