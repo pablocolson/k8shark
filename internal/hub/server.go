@@ -1500,10 +1500,18 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 	body, err := s.cachedAgg(key, func() ([]byte, error) {
 		entries := s.store.recent(s.store.capacity, pred)
 		groups := summarize(entries, groupBy)
-		if len(groups) > limit {
-			groups = groups[:limit]
+		mode := "fieldValue"
+		if groupBy == "workload" || groupBy == "namespace" {
+			mode = "distinctEndpoints"
 		}
-		return json.Marshal(map[string]any{"groupBy": groupBy, "total": len(entries), "groups": groups})
+		var contributions int64
+		for _, group := range groups {
+			contributions += group.Count
+		}
+		return json.Marshal(summaryResponse{
+			GroupBy: groupBy, Total: len(entries), TotalContributions: contributions,
+			GroupCountMode: mode, Groups: groups[:min(len(groups), limit)],
+		})
 	})
 	if err != nil {
 		http.Error(w, "encode summary: "+err.Error(), http.StatusInternalServerError)

@@ -22,6 +22,14 @@ type GroupSummary struct {
 	LastSeen  time.Time `json:"lastSeen"`
 }
 
+type summaryResponse struct {
+	GroupBy            string         `json:"groupBy"`
+	Total              int            `json:"total"`
+	TotalContributions int64          `json:"totalContributions"`
+	GroupCountMode     string         `json:"groupCountMode"`
+	Groups             []GroupSummary `json:"groups"`
+}
+
 // TimelineBucket is one fixed-width slice of /api/timeline.
 type TimelineBucket struct {
 	Start    time.Time `json:"start"`

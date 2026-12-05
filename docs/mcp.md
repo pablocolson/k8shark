@@ -74,7 +74,7 @@ generates one by default), pass it with `--hub-token` or the
 | Tool | Answers |
 |------|---------|
 | `get_stats` | Current totals: entries/sec, per-protocol and per-status counts, workers. |
-| `get_traffic_summary` | Aggregates per workload/namespace/field: volume, error rate, p50/p95/max latency. |
+| `get_traffic_summary` | Aggregates per workload/namespace/field: volume, error rate, p50/p95/max latency. See how group counts work below. |
 | `get_service_graph` | Directed service dependencies, busiest first. `/api/graph` and the tool default to 50 edges (`limit` clamped to 1–500) and return `totalEdges` before the limit and `truncated` when edges were omitted. |
 | `get_timeline` | Bucketed entries/errors/warnings over a time window. |
 | `diff_traffic` | What changed between two time windows (volume, error-rate, p95 deltas per group). |
@@ -91,6 +91,15 @@ that understand annotations can auto-approve them. Oversized JSON results
 return a structured tool error rather than partial JSON. Plain-text payloads
 over 100 KB get a truncation notice; `list_entries` pages with `before_seq`
 when a page is full.
+
+For `/api/summary` and `get_traffic_summary`, `total` counts each matching
+entry once. With `groupCountMode: "distinctEndpoints"` (workload or namespace),
+traffic between different known groups counts once in each; traffic within the
+same group counts once, and unknown groups are omitted. `groupCountMode:
+"fieldValue"` counts an entry only if the selected field has a value. Use
+`groups[].count / totalContributions` for shares of grouped traffic when the
+denominator is nonzero: `totalContributions` sums all group counts before the
+group limit, so it can differ from `total`.
 
 ## Notes
 

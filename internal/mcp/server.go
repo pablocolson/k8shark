@@ -415,7 +415,10 @@ func (s *Server) registerTools() {
 		{
 			name: "get_traffic_summary",
 			description: "Aggregate the buffered traffic per group: entry count, error/warning counts, protocols and " +
-				"latency percentiles (p50/p95/max) per workload, namespace, or any filter field. The fastest way to answer " +
+				"latency percentiles (p50/p95/max) per workload, namespace, or any filter field. total counts matching " +
+				"entries once. For workload and namespace, an entry contributes once to each distinct known endpoint " +
+				"group, so cross-group traffic counts in both groups. Use totalContributions (sum of group counts before " +
+				"the limit) as the denominator for shares of grouped traffic. The fastest way to answer " +
 				"\"which service is failing/slow?\" — prefer this over pulling raw entries.",
 			inputSchema: map[string]any{
 				"type": "object",
