@@ -78,6 +78,22 @@ budgets = worker_args.call(chart("--set", "worker.budgets.pendingBytes=16777216,
 check(budgets.include?("--pending-budget-bytes=16777216") && budgets.include?("--queue-budget-bytes=67108864"),
       "worker budgets must render as plain integers")
 
+capture_args = lambda do |*overrides|
+  worker_args.call(chart(*overrides)).grep(/\A--(capture-|raw-bytes|body-bytes)/)
+end
+check(capture_args.call == ["--raw-bytes=512"], "default capture must stay full with 512 raw bytes")
+check(capture_args.call("--set", "worker.capture.captureBodies=true,worker.capture.rawBytes=0").empty?,
+      "full profile leaves the binary defaults alone")
+check(capture_args.call("--set", "worker.capture.captureBodies=false,worker.capture.rawBytes=-1") == ["--capture-bodies=false", "--raw-bytes=-1"],
+      "full profile keeps explicit capture options")
+check(capture_args.call("--set", "worker.capture.profile=metadata") == ["--capture-profile=metadata"],
+      "metadata profile must not be overridden by chart defaults")
+overrides = capture_args.call("--set", "worker.capture.profile=metadata,worker.capture.captureBodies=true,worker.capture.rawBytes=256,worker.capture.headers=all")
+check(overrides == ["--capture-profile=metadata", "--capture-bodies=true", "--capture-headers=all", "--raw-bytes=256"],
+      "explicit options must override the metadata profile")
+_, errors, status = render("--set", "worker.capture.profile=tiny")
+check(!status.success? && errors.include?("worker.capture.profile must be full or metadata"), "unknown profile should fail rendering")
+
 json = chart("--set", "logFormat=json")
 %w[k8shark-hub k8shark-worker].each do |name|
   default_args = pod(defaults, name).fetch("containers").first.fetch("args")

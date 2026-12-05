@@ -101,6 +101,9 @@ type pipeline struct {
 	// Postgres traffic. Opt in when queries in your cluster do carry
 	// unparameterized secrets in bind values.
 	redactPGParams bool
+
+	// essentialHeadersOnly drops other headers at the source (see profile.go).
+	essentialHeadersOnly bool
 }
 
 func newPipeline(s *sink, node, nodeIP string, log *slog.Logger) *pipeline {
@@ -138,6 +141,10 @@ func (p *pipeline) applyCaptureOpts(opts Options) {
 	}
 	if opts.PendingBudgetBytes > 0 {
 		p.pendingBudget = opts.PendingBudgetBytes
+	}
+	p.essentialHeadersOnly = opts.CaptureHeaders == HeadersEssential
+	if opts.entryTrim().raw {
+		p.headerHexCap = 0
 	}
 	switch {
 	case opts.RawBytes < 0:
@@ -1996,6 +2003,9 @@ func (p *pipeline) flattenHeaders(h http.Header) map[string]string {
 	out := make(map[string]string, len(h))
 	for k, v := range h {
 		lk := strings.ToLower(k)
+		if p.essentialHeadersOnly && !essentialHeaders[lk] {
+			continue
+		}
 		if p.redactHeaders && sensitiveHeaders[lk] {
 			out[lk] = redactedValue
 			continue

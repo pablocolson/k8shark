@@ -106,6 +106,8 @@ type sink struct {
 	tlsLagDrops    atomic.Uint64
 	tlsBudgetDrops atomic.Uint64
 
+	trim entryTrim // applied to every entry queued (capture profile); set before use
+
 	// queuedBytes is the entryBytes sum of what s.ch holds; queueBudget bounds
 	// it (see budget.go). pendingHighWater/pendingBudgetDrops are the same
 	// report for the pipeline's pairing maps, set from there.
@@ -163,17 +165,27 @@ func (s *sink) paused() bool {
 	return s.capturePaused.Load()
 }
 
-// emit queues an entry, dropping the incoming (newest) entry if the buffer is
-// full — by count or by bytes — so capture never blocks. Drops are counted and
-// logged every 1000 so they aren't completely invisible.
+// emit applies the capture profile before queuing a new entry.
 func (s *sink) emit(e *api.Entry) {
+	s.trim.apply(e)
+	s.enqueue(e)
+}
+
+// enqueue drops the newest entry if the buffer is full by count or by bytes.
+func (s *sink) enqueue(e *api.Entry) {
 	size := entryBytes(e)
-	queued := s.queuedBytes.Add(size)
-	if queued > s.queueBudget {
-		s.queuedBytes.Add(-size)
-		s.queueBudgetDrops.Add(1)
-		s.countDrop("byte budget")
-		return
+	var queued int64
+	for {
+		current := s.queuedBytes.Load()
+		if size > s.queueBudget-current {
+			s.queueBudgetDrops.Add(1)
+			s.countDrop("byte budget")
+			return
+		}
+		queued = current + size
+		if s.queuedBytes.CompareAndSwap(current, queued) {
+			break
+		}
 	}
 	select {
 	case s.ch <- e:
@@ -456,9 +468,9 @@ func (s *sink) writeEntries(conn *websocket.Conn, first *api.Entry, deadline tim
 	_ = conn.SetWriteDeadline(deadline)
 	if err := conn.WriteMessage(websocket.TextMessage, frame); err != nil {
 		// Requeue exactly the in-flight entries so a reconnect can retry.
-		// emit keeps the buffer bounded if fresh capture has filled it.
+		// The capture profile was already applied when they were first emitted.
 		for _, e := range batched {
-			s.emit(e)
+			s.enqueue(e)
 		}
 		return err
 	}

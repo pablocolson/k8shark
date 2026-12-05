@@ -56,6 +56,11 @@ type Options struct {
 	BodyBytes     int  // per-direction body cap (0 => DefaultBodyCaptureBytes)
 	RawBytes      int  // per-direction raw hex cap (0 => DefaultRawCaptureBytes; <0 disables raw)
 
+	// CaptureProfile ("" = full) and CaptureHeaders ("" = the profile's) are
+	// resolved by ApplyCaptureProfile, see profile.go.
+	CaptureProfile string
+	CaptureHeaders string
+
 	// Byte budgets (0 => the config defaults), see budget.go.
 	PendingBudgetBytes int64 // request data held while awaiting replies
 	QueueBudgetBytes   int64 // entries queued for the hub
@@ -85,12 +90,22 @@ type Options struct {
 
 // Run starts the worker and blocks until ctx is cancelled or live capture fails.
 func Run(ctx context.Context, log *slog.Logger, opts Options) error {
+	if opts.PendingBudgetBytes < 0 {
+		return fmt.Errorf("--pending-budget-bytes must be non-negative")
+	}
+	if opts.QueueBudgetBytes < 0 {
+		return fmt.Errorf("--queue-budget-bytes must be non-negative")
+	}
 	if opts.DemoRPS <= 0 {
 		opts.DemoRPS = 25
 	}
 	s := newSink(opts.HubURL, opts.HubToken, opts.Node, log)
 	if opts.QueueBudgetBytes > 0 {
 		s.queueBudget = opts.QueueBudgetBytes
+	}
+	s.trim = opts.entryTrim()
+	if opts.CaptureProfile == ProfileMetadata {
+		log.Info("metadata capture profile", "bodies", opts.CaptureBodies, "raw", opts.RawBytes >= 0, "headers", opts.CaptureHeaders)
 	}
 	if opts.HubCA != "" {
 		if err := s.setHubCA(opts.HubCA); err != nil {

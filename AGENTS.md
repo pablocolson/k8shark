@@ -65,6 +65,11 @@ user-visible capability.
 - **Redaction**: credential headers, sensitive query params, Redis `AUTH`/`HELLO`/`CONFIG SET requirepass`,
   optional Postgres bind params (`--redact-pg-params`); the **raw hex view is scrubbed too** (HTTP, RESP,
   Postgres password/bind, MySQL auth, AMQP SASL, Kafka SASL, Mongo SASL), length-preserving.
+- **Capture profiles** (`--capture-profile=full|metadata`, Helm `worker.capture.profile`; default `full`):
+  `metadata` drops bodies, raw samples, the L2-L4 header dump, non-essential headers (`--capture-headers`) and
+  payload values (Redis values, WS/AMQP payloads, PG params/columns), keeping what filters, pairing, timing and
+  namespaces need; explicit capture flags override it. Loses body filters, PCAP payloads, cURL bodies and most
+  AppSec detection.
 - Capture tuning: `--body-bytes`, `--raw-bytes` (<0 disables raw), `--capture-bodies`, `--iface`, custom ports
   (`--http-ports`, `--redis-ports`, `--valkey-ports`, `--amqp-ports`, `--memcached-ports`).
 - **Byte budgets** (`--pending-budget-bytes`, `--queue-budget-bytes`; Helm `worker.budgets.*`; 32 MiB each):
