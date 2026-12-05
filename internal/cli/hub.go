@@ -27,7 +27,7 @@ func hubCmd() *cobra.Command {
 	var exportWebhookInterval time.Duration
 	var onDemandCapture bool
 	var captureNamespace, captureDaemonSet string
-	var captureDefaultDuration, captureMaxDuration time.Duration
+	var captureDefaultDuration, captureMaxDuration, captureIdleTimeout time.Duration
 	cmd := &cobra.Command{
 		Use:   "hub",
 		Short: "Run the hub server (aggregates worker traffic, serves the API)",
@@ -71,6 +71,7 @@ func hubCmd() *cobra.Command {
 				CaptureDaemonSet:       captureDaemonSet,
 				CaptureDefaultDuration: captureDefaultDuration,
 				CaptureMaxDuration:     captureMaxDuration,
+				CaptureIdleTimeout:     captureIdleTimeout,
 			})
 			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
@@ -96,5 +97,6 @@ func hubCmd() *cobra.Command {
 	cmd.Flags().StringVar(&captureDaemonSet, "capture-daemonset", "k8shark-worker", "worker DaemonSet to manage when on-demand capture is enabled")
 	cmd.Flags().DurationVar(&captureDefaultDuration, "capture-default-duration", 15*time.Minute, "default on-demand capture session duration")
 	cmd.Flags().DurationVar(&captureMaxDuration, "capture-max-duration", time.Hour, "maximum on-demand capture session duration")
+	cmd.Flags().DurationVar(&captureIdleTimeout, "capture-idle-timeout", 10*time.Minute, "stop a running on-demand session after this long with no dashboard/API/MCP activity (0 = only at expiry)")
 	return cmd
 }

@@ -102,10 +102,25 @@ type resolver struct {
 	// resolvedLate counts endpoints the catch-up re-resolved after their
 	// pod/service became known post-ingest (see retryPending).
 	resolvedLate atomic.Int64
+
+	// active, when set, gates the periodic re-list: while it reports false
+	// (on-demand capture stopped, nothing being captured) the hub stops
+	// listing every pod and service in the cluster. wake triggers an
+	// immediate refresh when capture resumes. Nil active = always refresh.
+	active func() bool
+	wake   chan struct{}
+}
+
+// kick asks run for an immediate refresh (non-blocking, coalesced).
+func (r *resolver) kick() {
+	select {
+	case r.wake <- struct{}{}:
+	default:
+	}
 }
 
 func newResolver(log *slog.Logger) *resolver {
-	r := &resolver{log: log, pending: map[string]*pendingResolve{}}
+	r := &resolver{log: log, pending: map[string]*pendingResolve{}, wake: make(chan struct{}, 1)}
 	r.setByIP(map[string]ref{})
 	host, port := os.Getenv("KUBERNETES_SERVICE_HOST"), os.Getenv("KUBERNETES_SERVICE_PORT")
 	token, err := os.ReadFile(saTokenPath)
@@ -146,7 +161,10 @@ func (r *resolver) run(ctx context.Context) {
 		return
 	}
 	r.log.Info("k8s endpoint enrichment enabled")
-	r.refresh(ctx)
+	isActive := func() bool { return r.active == nil || r.active() }
+	if isActive() {
+		r.refresh(ctx)
+	}
 	t := time.NewTicker(enrichInterval)
 	defer t.Stop()
 	for {
@@ -154,7 +172,13 @@ func (r *resolver) run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			r.refresh(ctx)
+			if isActive() {
+				r.refresh(ctx)
+			}
+		case <-r.wake:
+			if isActive() {
+				r.refresh(ctx)
+			}
 		}
 	}
 }

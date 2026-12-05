@@ -78,6 +78,10 @@ type Options struct {
 	CaptureDaemonSet       string
 	CaptureDefaultDuration time.Duration
 	CaptureMaxDuration     time.Duration
+	// CaptureIdleTimeout stops a running on-demand session once nobody has
+	// used the dashboard, REST API or MCP for this long (0 disables), so a
+	// forgotten session doesn't keep a privileged pod on every node.
+	CaptureIdleTimeout time.Duration
 }
 
 // Server is the hub. Construct with New and start with Run.
@@ -103,6 +107,14 @@ type Server struct {
 	// anyone listening?" without taking mu. See broadcast for why reading it
 	// lock-free is safe.
 	frontCount atomic.Int32
+
+	// lastViewer is when a viewer (dashboard, REST or MCP client — never a
+	// worker, a probe or a metrics scrape) last reached the hub, unix nanos.
+	// captureStopped mirrors the last observed on-demand session state; while
+	// true the hub idles (no k8s enrichment re-list). See captureLoop.
+	lastViewer     atomic.Int64
+	captureStopped atomic.Bool
+	idleTimeout    time.Duration
 
 	// wmu guards workers (the per-node registry behind /api/workers) and
 	// workerConns (live connections' send channels, used to deliver
@@ -259,7 +271,14 @@ func New(log *slog.Logger, opts Options) *Server {
 	if opts.OnDemandCapture {
 		s.capture = newCaptureManager(opts.CaptureNamespace, opts.CaptureDaemonSet, opts.CaptureDefaultDuration, opts.CaptureMaxDuration)
 		s.capture.logf = func(format string, args ...any) { log.Warn(fmt.Sprintf(format, args...)) }
+		s.idleTimeout = opts.CaptureIdleTimeout
+		s.capture.idleTimeout = opts.CaptureIdleTimeout
+		// Until the first reconcile says otherwise, assume capture is stopped:
+		// the fresh-install default, and the cheap side to err on.
+		s.captureStopped.Store(true)
+		s.resolver.active = func() bool { return !s.captureStopped.Load() }
 	}
+	s.lastViewer.Store(time.Now().UnixNano())
 	// Same-origin by default (plus the --allow-origin list): during a
 	// port-forward without a token — the default — an allow-any policy would
 	// let any web page open in the operator's browser open the WS and exfiltrate
@@ -300,7 +319,20 @@ func (s *Server) handler() http.Handler {
 	if s.uiDir != "" {
 		mux.Handle("/", http.FileServer(http.Dir(s.uiDir)))
 	}
-	return s.withCORS(s.withAuth(mux))
+	return s.withCORS(s.withAuth(s.trackViewers(mux)))
+}
+
+// trackViewers records viewer activity for the idle auto-stop: the dashboard
+// (which polls /api/capture/session every 2s while open), REST and MCP
+// clients all go through /api or the front /ws. Workers (/ws/worker),
+// probes and metrics scrapes don't count as someone watching.
+func (s *Server) trackViewers(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if p := r.URL.Path; strings.HasPrefix(p, "/api/") || p == "/ws" {
+			s.lastViewer.Store(time.Now().UnixNano())
+		}
+		h.ServeHTTP(w, r)
+	})
 }
 
 // Run serves until ctx is cancelled (e.g. SIGINT/SIGTERM), then drains
@@ -676,6 +708,9 @@ func (s *Server) handleCaptureStart(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	if s.captureStopped.Swap(false) {
+		s.resolver.kick() // enrich the first entries without waiting for a tick
+	}
 	writeJSON(w, session)
 }
 
@@ -697,16 +732,41 @@ func (s *Server) handleCaptureStop(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) captureLoop(ctx context.Context) {
-	s.capture.reconcile(ctx)
+	s.captureTick(ctx, time.Now())
 	t := time.NewTicker(5 * time.Second)
 	defer t.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-t.C:
-			s.capture.reconcile(ctx)
+		case now := <-t.C:
+			s.captureTick(ctx, now)
 		}
+	}
+}
+
+// captureTick reconciles the session, records whether capture is stopped (the
+// hub idles its k8s enrichment while it is), and ends a session nobody is
+// watching once idleTimeout has passed with no viewer activity.
+func (s *Server) captureTick(ctx context.Context, now time.Time) {
+	sess, ok := s.capture.reconcile(ctx)
+	if !ok {
+		return
+	}
+	stopped := sess.State == "stopped"
+	if s.captureStopped.Swap(stopped) && !stopped {
+		s.resolver.kick() // capture just resumed: re-list now, not in up to 20s
+	}
+	if stopped || sess.State == "stopping" || s.idleTimeout <= 0 || s.frontCount.Load() > 0 {
+		return
+	}
+	idle := now.Sub(time.Unix(0, s.lastViewer.Load()))
+	if idle < s.idleTimeout {
+		return
+	}
+	s.log.Info("stopping capture session: no viewer", "idle", idle.Round(time.Second), "idleTimeout", s.idleTimeout)
+	if _, err := s.capture.stop(ctx); err != nil {
+		s.log.Warn("idle capture stop failed", "err", err)
 	}
 }
 
