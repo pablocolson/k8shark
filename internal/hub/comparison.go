@@ -34,8 +34,8 @@ type httpExample struct {
 }
 
 type comparisonDifferences struct {
-	Query       []string `json:"query,omitempty"` // [failure, success] when the query strings differ
-	Caller      []string `json:"caller,omitempty"`
+	Query       []string `json:"query,omitempty"`  // [failure, success] when the query strings differ
+	Caller      []string `json:"caller,omitempty"` // source workloads, when they differ (ports ignored)
 	StatusCode  []int    `json:"statusCode"`
 	ElapsedMs   []int64  `json:"elapsedMs"`
 	RequestSize []int    `json:"requestSize,omitempty"`
@@ -47,9 +47,9 @@ type comparisonDifferences struct {
 }
 
 type comparisonCoverage struct {
-	Window        queryWindow `json:"window"`
-	RetainedSince *time.Time  `json:"retainedSince"`
-	RetainedUntil *time.Time  `json:"retainedUntil"`
+	Window        windowJSON `json:"window"`
+	RetainedSince *time.Time `json:"retainedSince"`
+	RetainedUntil *time.Time `json:"retainedUntil"`
 	// SameRoute counts retained entries in the window with the failure's
 	// destination, host, method and path (and caller with sameCaller),
 	// excluding the failure itself.
@@ -117,7 +117,7 @@ func compareHTTP(entries []*api.Entry, failure *api.Entry, window queryWindow, s
 	if sameCaller {
 		res.MatchedOn = append(res.MatchedOn, "src")
 	}
-	res.Coverage.Window = window
+	res.Coverage.Window = windowOut(window)
 	dst, src := nodeLabel(&failure.Destination), nodeLabel(&failure.Source)
 	path := pathWithoutQuery(failure.Request.Path)
 	var retained retainedRange
@@ -167,8 +167,8 @@ func compareHTTP(entries []*api.Entry, failure *api.Entry, window queryWindow, s
 	if fq, sq := queryOf(failure.Request.Path), queryOf(best.Request.Path); fq != sq {
 		diff.Query = []string{fq, sq}
 	}
-	if success.Src != res.Failure.Src {
-		diff.Caller = []string{res.Failure.Src, success.Src}
+	if bestSrc := nodeLabel(&best.Source); bestSrc != src {
+		diff.Caller = []string{src, bestSrc}
 	}
 	if failure.Request.Size != best.Request.Size {
 		diff.RequestSize = []int{failure.Request.Size, best.Request.Size}

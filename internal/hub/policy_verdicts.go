@@ -54,12 +54,12 @@ type policyVerdictCoverage struct {
 	// retained verdicts cover the window, yet nothing matched) or
 	// "coverage_unknown" (Hubble disabled, disconnected or idle, or the window
 	// predates the retained verdicts).
-	Result        string      `json:"result"`
-	Reason        string      `json:"reason,omitempty"`
-	Window        queryWindow `json:"window"`
-	RetainedSince *time.Time  `json:"retainedVerdictsSince"`
-	RetainedUntil *time.Time  `json:"retainedVerdictsUntil"`
-	RetainedCount int         `json:"retainedVerdicts"`
+	Result        string     `json:"result"`
+	Reason        string     `json:"reason,omitempty"`
+	Window        windowJSON `json:"window"`
+	RetainedSince *time.Time `json:"retainedVerdictsSince"`
+	RetainedUntil *time.Time `json:"retainedVerdictsUntil"`
+	RetainedCount int        `json:"retainedVerdicts"`
 	// CollectedSince is the start of the span verdicts are known to be
 	// complete for: the later of the current Hubble connection and the
 	// oldest entry still in the ring (null while not streaming).
@@ -69,6 +69,7 @@ type policyVerdictCoverage struct {
 	WindowCoverage  string `json:"windowCoverage"`
 	ScannedVerdicts int    `json:"scannedVerdicts"`
 	ringOldest      *time.Time
+	window          queryWindow
 }
 
 type policyVerdictsResponse struct {
@@ -167,7 +168,8 @@ func findPolicyVerdicts(entries []*api.Entry, anchor *api.Entry, pred Predicate,
 		return cmp.Or(b.Timestamp.Compare(a.Timestamp), cmp.Compare(a.ID, b.ID))
 	})
 	res.TotalMatches = len(res.Matches)
-	res.Coverage.Window = window
+	res.Coverage.Window = windowOut(window)
+	res.Coverage.window = window
 	res.Coverage.RetainedSince, res.Coverage.RetainedUntil = retained.Oldest, retained.Newest
 	res.Coverage.ringOldest = ring.Oldest
 	if anchor != nil {
@@ -287,7 +289,7 @@ func verdictCoverageResult(res *policyVerdictsResponse, now time.Time) (string, 
 			since = *o
 		}
 		res.Coverage.CollectedSince = &since
-		w := res.Coverage.Window
+		w := res.Coverage.window
 		if w.Since.IsZero() {
 			w.Since = since
 		}
@@ -318,4 +320,22 @@ func verdictCoverageResult(res *policyVerdictsResponse, now time.Time) (string, 
 	}
 	return "no_observed_match", "Hubble was streaming and retained verdicts cover the window, but none matched. " +
 		"Cilium emits verdicts per new flow and for drops, so long-lived allowed connections may have no verdict"
+}
+
+// windowJSON renders a query window with unset (open) bounds omitted rather
+// than as the zero time.
+type windowJSON struct {
+	Since *time.Time `json:"since,omitempty"`
+	Until *time.Time `json:"until,omitempty"`
+}
+
+func windowOut(w queryWindow) windowJSON {
+	var out windowJSON
+	if !w.Since.IsZero() {
+		out.Since = &w.Since
+	}
+	if !w.Until.IsZero() {
+		out.Until = &w.Until
+	}
+	return out
 }

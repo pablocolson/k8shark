@@ -128,3 +128,22 @@ func TestEntryComparison(t *testing.T) {
 		t.Errorf("/api/entry/fail = %d", res.StatusCode)
 	}
 }
+
+// Two calls from the same workload on different ephemeral ports are the same
+// caller, and open window bounds are omitted rather than zero times.
+func TestCompareHTTPIgnoresCallerPort(t *testing.T) {
+	now := time.Now()
+	a := api.Endpoint{IP: "10.0.0.1", Port: 45953, Namespace: "shop", Workload: "web"}
+	b := a
+	b.Port = 31137
+	dst := api.Endpoint{IP: "10.0.0.2", Port: 8080, Namespace: "shop", Workload: "api"}
+	fail := routeEntry("f", now, a, dst, "GET", "api", "/x", 500)
+	ok := routeEntry("s", now.Add(-time.Second), b, dst, "GET", "api", "/x", 200)
+	res := compareHTTP([]*api.Entry{ok, fail}, fail, queryWindow{}, true)
+	if res.Success == nil || res.Differences.Caller != nil {
+		t.Fatalf("same-workload caller treated as different: %+v", res)
+	}
+	if body, _ := json.Marshal(res.Coverage.Window); string(body) != "{}" {
+		t.Errorf("open window = %s, want {}", body)
+	}
+}
