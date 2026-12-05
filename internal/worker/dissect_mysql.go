@@ -126,7 +126,7 @@ func discardN(br *bufio.Reader, n int) error {
 	return err
 }
 
-func (p *pipeline) mysqlRequests(br *bufio.Reader, cr *capReader, key string, src, dst api.Endpoint) {
+func (p *pipeline) mysqlRequests(br *bufio.Reader, cr *capReader, key connTuple, src, dst api.Endpoint) {
 	for {
 		length, seq, err := readMySQLHeader(br)
 		if err != nil {
@@ -274,7 +274,7 @@ func (p *pipeline) mysqlResponses(br *bufio.Reader, cr *capReader, flow response
 // optional metadata_follows byte — 12 or 13 bytes. A plain OK can take that
 // shape too, so the pending request decides when it's known; the layout alone
 // only decides when the request hasn't been enqueued yet.
-func (p *pipeline) mysqlPrepareOK(key string, payload []byte) (nparams, ncols int, ok bool) {
+func (p *pipeline) mysqlPrepareOK(key connTuple, payload []byte) (nparams, ncols int, ok bool) {
 	if len(payload) < 12 || len(payload) > 13 || payload[9] != 0 {
 		return 0, 0, false
 	}

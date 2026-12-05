@@ -121,7 +121,7 @@ func readKafkaFrame(br *bufio.Reader) ([]byte, error) {
 	return buf, nil
 }
 
-func (p *pipeline) kafkaRequests(br *bufio.Reader, cr *capReader, key string, src, dst api.Endpoint) {
+func (p *pipeline) kafkaRequests(br *bufio.Reader, cr *capReader, key connTuple, src, dst api.Endpoint) {
 	marked := false
 	for {
 		payload, err := readKafkaFrame(br)
@@ -157,7 +157,7 @@ func (p *pipeline) kafkaRequests(br *bufio.Reader, cr *capReader, key string, sr
 	}
 }
 
-func (p *pipeline) kafkaResponses(br *bufio.Reader, cr *capReader, key string) {
+func (p *pipeline) kafkaResponses(br *bufio.Reader, cr *capReader, key connTuple) {
 	for {
 		payload, err := readKafkaFrame(br)
 		if err != nil {
@@ -171,15 +171,15 @@ func (p *pipeline) kafkaResponses(br *bufio.Reader, cr *capReader, key string) {
 	}
 }
 
-func (p *pipeline) kafkaStore(key string, corrID int32, pend *kafkaPending) {
+func (p *pipeline) kafkaStore(key connTuple, corrID int32, pend *kafkaPending) {
 	p.mu.Lock()
-	p.kafka[kafkaKey(key, corrID)] = pend
+	p.kafka[reqKey{key, corrID}] = pend
 	evictOverCapLocked(p.kafka, p.maxPending, nil)
 	p.mu.Unlock()
 }
 
-func (p *pipeline) kafkaComplete(key string, corrID int32, body []byte, raw *api.RawView) {
-	mk := kafkaKey(key, corrID)
+func (p *pipeline) kafkaComplete(key connTuple, corrID int32, body []byte, raw *api.RawView) {
+	mk := reqKey{key, corrID}
 	p.mu.Lock()
 	pend := p.kafka[mk]
 	delete(p.kafka, mk)
@@ -227,10 +227,6 @@ func (p *pipeline) kafkaComplete(key string, corrID int32, body []byte, raw *api
 		},
 		Status: status,
 	})
-}
-
-func kafkaKey(connKey string, corrID int32) string {
-	return connKey + "/" + strconv.FormatInt(int64(corrID), 10)
 }
 
 // kafkaSummary renders the human one-line description, e.g.

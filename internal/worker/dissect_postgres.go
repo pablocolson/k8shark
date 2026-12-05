@@ -62,7 +62,7 @@ func (p *pipeline) consumePostgresID(c connID, r io.Reader, isRequest bool) {
 	p.pgResponses(br, cr, c.responseFlow(api.ProtocolPostgres))
 }
 
-func (p *pipeline) pgRequests(br *bufio.Reader, cr *capReader, key string, src, dst api.Endpoint) {
+func (p *pipeline) pgRequests(br *bufio.Reader, cr *capReader, key connTuple, src, dst api.Endpoint) {
 	// Drain leading untyped messages. These have no type byte: StartupMessage,
 	// SSLRequest, CancelRequest — and with sslmode=prefer (libpq's default)
 	// against a non-TLS server the client sends an SSLRequest AND then a

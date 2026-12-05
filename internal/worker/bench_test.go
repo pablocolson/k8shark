@@ -61,7 +61,8 @@ func BenchmarkFlagSetString(b *testing.B) {
 // done for every single captured TCP packet, dissected or not. It is driven
 // with a real serialised packet so extractL4Meta sees genuine decoded layers,
 // and the flow is established before the timer starts so the benchmark
-// measures the steady state (header metadata already captured once).
+// measures the steady state (header metadata already captured once). The
+// segment is reused across iterations so only the worker's own allocations show.
 func BenchmarkTrackTCPPacket(b *testing.B) {
 	s := newSink("", "", "n", discardLogger())
 	p := newPipeline(s, "n", "1.2.3.4", discardLogger())
@@ -71,6 +72,7 @@ func BenchmarkTrackTCPPacket(b *testing.B) {
 	base := time.Unix(1_700_000_000, 0)
 
 	p.trackTCP(reqNet, reqTr, mkTCP(1, true, false, false, 64240, 0), 60, base, meta)
+	seg := mkTCP(2, false, true, false, 64240, 100)
 
 	b.ReportAllocs()
 	b.ResetTimer()
@@ -78,8 +80,38 @@ func BenchmarkTrackTCPPacket(b *testing.B) {
 		m := extractL4Meta(pkt)
 		// Distinct seq per iteration so the CAP-8 dedup gate doesn't short-
 		// circuit the accounting we are trying to measure.
-		p.trackTCP(reqNet, reqTr, mkTCP(uint32(i)*100+2, false, true, false, 64240, 100), 154,
-			base.Add(time.Duration(i)*time.Second), m)
+		seg.Seq = uint32(i)*100 + 2
+		p.trackTCP(reqNet, reqTr, seg, 154, base.Add(time.Duration(i)*time.Second), m)
+	}
+}
+
+// BenchmarkHTTPExchange is one keep-alive request/response as the worker sees
+// it: three TCP packets through L4 accounting, then both directions through
+// the HTTP dissector, pairing and emission.
+func BenchmarkHTTPExchange(b *testing.B) {
+	s := newSink("", "", "n", discardLogger())
+	p := newPipeline(s, "n", "1.2.3.4", discardLogger())
+	rNet, rTr, sNet, sTr := flows(40011, 80)
+	_, meta := mkPacketMeta(b, "02:00:00:00:00:41", "02:00:00:00:00:42", 64, true)
+	const req = "GET /api/v1/users?page=2 HTTP/1.1\r\nHost: api\r\nUser-Agent: bench\r\n\r\n"
+	const resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"ok\":true}"
+	base := time.Unix(1_700_000_000, 0)
+	reqSeg := mkTCP(1, false, true, false, 64240, len(req))
+	respSeg := mkTCP(1, false, true, false, 64240, len(resp))
+	ack := mkTCP(1, false, true, false, 64240, 0)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		ts := base.Add(time.Duration(i) * time.Second)
+		reqSeg.Seq = uint32(i)*uint32(len(req)) + 1
+		respSeg.Seq = uint32(i)*uint32(len(resp)) + 1
+		p.trackTCP(rNet, rTr, reqSeg, len(req)+54, ts, meta)
+		p.consumeHTTP(rNet, rTr, strings.NewReader(req))
+		p.trackTCP(sNet, sTr, respSeg, len(resp)+54, ts, meta)
+		p.consumeHTTP(sNet, sTr, strings.NewReader(resp))
+		p.trackTCP(rNet, rTr, ack, 54, ts, meta)
+		drain(s)
 	}
 }
 

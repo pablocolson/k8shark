@@ -128,7 +128,7 @@ func readMongoBody(br *bufio.Reader, length, cap int) ([]byte, error) {
 }
 
 // mongoOpMsg handles an OP_MSG in either direction, pairing on responseTo.
-func (p *pipeline) mongoOpMsg(key string, src, dst api.Endpoint, requestID, responseTo int32, body []byte, raw *api.RawView) {
+func (p *pipeline) mongoOpMsg(key connTuple, src, dst api.Endpoint, requestID, responseTo int32, body []byte, raw *api.RawView) {
 	doc := opMsgBodyDoc(body)
 	if doc == nil {
 		return
@@ -153,7 +153,7 @@ func (p *pipeline) mongoOpMsg(key string, src, dst api.Endpoint, requestID, resp
 // + query(BSON). For a command query on "<db>.$cmd" the command name is the
 // query document's first key; otherwise it's a plain find on the named
 // collection.
-func (p *pipeline) mongoOpQuery(key string, src, dst api.Endpoint, requestID int32, body []byte, raw *api.RawView) {
+func (p *pipeline) mongoOpQuery(key connTuple, src, dst api.Endpoint, requestID int32, body []byte, raw *api.RawView) {
 	if len(body) < 4 {
 		return
 	}
@@ -192,7 +192,7 @@ func (p *pipeline) mongoOpQuery(key string, src, dst api.Endpoint, requestID int
 // responseFlags(4) + cursorID(8) + startingFrom(4) + numberReturned(4) + docs.
 // The first document, for a command query, carries ok/errmsg; a plain query
 // result has neither, so it defaults to success.
-func (p *pipeline) mongoOpReply(key string, responseTo int32, body []byte, raw *api.RawView) {
+func (p *pipeline) mongoOpReply(key connTuple, responseTo int32, body []byte, raw *api.RawView) {
 	ok, errmsg := true, ""
 	if len(body) >= 20 {
 		if doc := body[20:]; len(doc) >= 5 {
@@ -215,15 +215,15 @@ func mongoPendingFor(command, collection, database string, src, dst api.Endpoint
 	}
 }
 
-func (p *pipeline) mongoStore(key string, id int32, pend *mongoPending) {
+func (p *pipeline) mongoStore(key connTuple, id int32, pend *mongoPending) {
 	p.mu.Lock()
-	p.mongo[mongoKey(key, id)] = pend
+	p.mongo[reqKey{key, id}] = pend
 	evictOverCapLocked(p.mongo, p.maxPending, nil)
 	p.mu.Unlock()
 }
 
-func (p *pipeline) mongoComplete(key string, respTo int32, ok bool, errmsg string, raw *api.RawView) {
-	mk := mongoKey(key, respTo)
+func (p *pipeline) mongoComplete(key connTuple, respTo int32, ok bool, errmsg string, raw *api.RawView) {
+	mk := reqKey{key, respTo}
 	p.mu.Lock()
 	pend := p.mongo[mk]
 	delete(p.mongo, mk)
@@ -262,10 +262,6 @@ func (p *pipeline) mongoComplete(key string, respTo int32, ok bool, errmsg strin
 		},
 		Status: status,
 	})
-}
-
-func mongoKey(connKey string, id int32) string {
-	return connKey + "/" + strconv.FormatInt(int64(id), 10)
 }
 
 // opMsgBodyDoc returns the section-0 (body) BSON document of an OP_MSG body
