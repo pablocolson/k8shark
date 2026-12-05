@@ -137,6 +137,10 @@ type Server struct {
 	// drains it into one MsgEntryBatch frame per client (see broadcast).
 	bmu     sync.Mutex
 	pending []pendingEntry
+	// flushMu keeps one flush's frames from overtaking the previous one's, and
+	// correctMu keeps corrections queued in revision order.
+	flushMu   sync.Mutex
+	correctMu sync.Mutex
 
 	resolver *resolver // k8s IP -> pod/service name enrichment (no-op off-cluster)
 
@@ -293,6 +297,8 @@ func New(log *slog.Logger, opts Options) *Server {
 		s.resolver.active = func() bool { return !s.captureStopped.Load() }
 	}
 	s.lastViewer.Store(time.Now().UnixNano())
+	s.resolver.onResolved = s.applyLateEnrichment
+	s.resolver.retained = func(id string, seq int64) bool { return s.store.lookup(id, seq) != nil }
 	s.policies = newPolicyStats(s.resolver)
 	s.isolation = newIsolation(s.resolver, opts.Isolation)
 	if opts.Hubble.Relay != "" {
@@ -528,16 +534,51 @@ func (we *workerEntry) lastSeenTime() time.Time {
 // Shared by the MsgEntry and MsgEntryBatch branches so a batched entry can
 // never take a different path from an unbatched one.
 func (s *Server) ingest(e *api.Entry) {
-	e.AppSec = nil // only the hub can annotate a verdict
+	e.AppSec, e.Rev = nil, 0 // only the hub annotates verdicts and revisions
 	s.resolver.enrichEndpoints(e)
 	s.isolation.annotate(e)
 	raw := s.store.add(e)
+	s.broadcast(e, raw)
+	// Tracked only after the original is queued, so no correction can precede it.
 	if s.resolver.enabled() {
 		s.resolver.trackPending(e)
 	}
-	s.broadcast(e, raw)
 	s.exporter.export(raw) // nil-safe; no-op when export unconfigured
 	s.appSec.enqueue(e)
+}
+
+// correct applies a late field-specific correction to the buffered entry
+// (id, seq) and republishes it. It returns nil when there was nothing to do:
+// no change, or the entry already left the ring.
+func (s *Server) correct(id string, seq int64, apply func(*api.Entry) bool) (*api.Entry, error) {
+	s.correctMu.Lock()
+	defer s.correctMu.Unlock()
+	prev, updated, raw, err := s.store.update(id, seq, apply)
+	if updated != nil {
+		s.queueBroadcast(pendingEntry{entry: updated, raw: raw, prev: prev})
+	}
+	return updated, err
+}
+
+// applyLateEnrichment names the endpoints of a buffered entry whose IP the
+// resolver learned after ingest, and re-derives its namespace crossings.
+func (s *Server) applyLateEnrichment(id string, seq int64) {
+	var uncounted []api.NamespaceCrossing
+	updated, err := s.correct(id, seq, func(e *api.Entry) bool {
+		src, dst := e.Source, e.Destination
+		s.resolver.enrichEndpoints(e)
+		if e.Source == src && e.Destination == dst {
+			return false
+		}
+		uncounted = s.isolation.reannotate(e)
+		return true
+	})
+	if err != nil {
+		s.log.Error("cache late k8s enrichment", "err", err)
+	}
+	if updated != nil {
+		s.isolation.observe(uncounted)
+	}
 }
 
 // recordWorkerEntries credits n entries to a worker's registry row. Lock-free:
@@ -1162,6 +1203,8 @@ func (c *frontClient) snapshotFilter() (Predicate, string) {
 type pendingEntry struct {
 	entry *api.Entry
 	raw   []byte
+	// prev is the version a correction replaced (nil for a new capture).
+	prev *api.Entry
 }
 
 // broadcastFlushInterval is how long live entries coalesce before fan-out.
@@ -1175,7 +1218,11 @@ const broadcastFlushInterval = 30 * time.Millisecond
 // first entry of a window arms a one-shot flush timer, so an idle hub runs no
 // ticker and tests exercising the handler need no background loop.
 func (s *Server) broadcast(e *api.Entry, raw []byte) {
-	if raw == nil {
+	s.queueBroadcast(pendingEntry{entry: e, raw: raw})
+}
+
+func (s *Server) queueBroadcast(p pendingEntry) {
+	if p.raw == nil {
 		return
 	}
 	// Fast path: with no front clients, don't even queue.
@@ -1198,7 +1245,7 @@ func (s *Server) broadcast(e *api.Entry, raw []byte) {
 		}
 	}
 	s.bmu.Lock()
-	s.pending = append(s.pending, pendingEntry{entry: e, raw: raw})
+	s.pending = append(s.pending, p)
 	first := len(s.pending) == 1
 	s.bmu.Unlock()
 	if first {
@@ -1225,7 +1272,14 @@ func (s *Server) broadcast(e *api.Entry, raw []byte) {
 // WARNING: re-verify this if permessage-deflate is ever enabled on the
 // upgrader — gorilla's compressing writer mutates the payload buffer, and
 // sharing one frame across clients would then corrupt it.
+//
+// A corrected entry is filtered like any other, on its corrected fields: one
+// that now matches is sent (the front inserts or replaces the row by id+seq),
+// and one that matched before but no longer does is named in a following
+// MsgEntryRetract frame, so a live view keeps agreeing with REST.
 func (s *Server) flushBroadcast() {
+	s.flushMu.Lock()
+	defer s.flushMu.Unlock()
 	s.bmu.Lock()
 	batch := s.pending
 	s.pending = nil
@@ -1264,19 +1318,31 @@ func (s *Server) flushBroadcast() {
 	raws := make([][]byte, 0, len(batch))
 	for _, g := range groups {
 		raws = raws[:0]
+		var retracted []api.EntryRef
 		for _, p := range batch {
 			if g.pred == nil || g.pred(p.entry) {
 				raws = append(raws, p.raw)
+			} else if p.prev != nil && g.pred(p.prev) {
+				retracted = append(retracted, api.EntryRef{ID: p.entry.ID, Seq: p.entry.Seq, Rev: p.entry.Rev})
 			}
 		}
-		if len(raws) == 0 {
-			continue
+		if len(raws) > 0 {
+			s.sendGroup(g.clients, assembleBatch(raws), len(raws))
 		}
-		frame := assembleBatch(raws)
-		for _, c := range g.clients {
-			if !c.trySend(frame) {
-				atomic.AddInt64(&s.broadcastDropped, int64(len(raws)))
+		if len(retracted) > 0 {
+			b, err := json.Marshal(api.Envelope{Type: api.MsgEntryRetract, Retracted: retracted})
+			if err == nil {
+				s.sendGroup(g.clients, b, len(retracted))
 			}
+		}
+	}
+}
+
+// sendGroup queues one frame carrying n entries for each client.
+func (s *Server) sendGroup(clients []*frontClient, frame []byte, n int) {
+	for _, c := range clients {
+		if !c.trySend(frame) {
+			atomic.AddInt64(&s.broadcastDropped, int64(n))
 		}
 	}
 }

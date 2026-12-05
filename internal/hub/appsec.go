@@ -367,12 +367,10 @@ func (s *Server) handleAppSec(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) applyAppSecVerdict(e *api.Entry, verdict *api.AppSecVerdict) {
-	updated := *e
-	updated.AppSec = verdict
-	raw, err := s.store.replace(e, &updated)
-	if err != nil {
+	if _, err := s.correct(e.ID, e.Seq, func(latest *api.Entry) bool {
+		latest.AppSec = verdict
+		return true
+	}); err != nil {
 		s.log.Error("cache AppSec verdict", "err", err)
-		return
 	}
-	s.broadcast(&updated, raw)
 }

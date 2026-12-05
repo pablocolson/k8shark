@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -202,6 +203,38 @@ func (x *isolation) annotate(e *api.Entry) {
 	if x == nil {
 		return
 	}
+	x.classify(e)
+	x.observe(e.Crossings)
+}
+
+// reannotate classifies again an entry whose endpoints were identified late. It
+// returns the crossings the entry did not carry yet, the only ones still to be
+// counted. A crossing already recorded stands: it was judged on the evidence of
+// its time and counted then, and there is at most one per via.
+func (x *isolation) reannotate(e *api.Entry) (added []api.NamespaceCrossing) {
+	if x == nil {
+		return nil
+	}
+	old := e.Crossings
+	e.Crossings, e.IngressAmbiguous = nil, false
+	x.classify(e)
+	merged := slices.Clone(old) // never write into the replaced entry's array
+	for _, c := range e.Crossings {
+		if !slices.ContainsFunc(old, func(o api.NamespaceCrossing) bool { return o.Via == c.Via }) {
+			merged, added = append(merged, c), append(added, c)
+		}
+	}
+	// direct first, as at ingest: crossing.* filters read Crossings[0].
+	slices.SortStableFunc(merged, func(a, b api.NamespaceCrossing) int { return strings.Compare(a.Via, b.Via) })
+	e.Crossings = merged
+	if slices.ContainsFunc(merged, func(c api.NamespaceCrossing) bool { return c.Via == crossingIngress }) {
+		e.IngressAmbiguous = false
+	}
+	return added
+}
+
+// classify appends e's crossings, without counting them.
+func (x *isolation) classify(e *api.Entry) {
 	src, dst := e.Source.Namespace, e.Destination.Namespace
 	if validNamespace(src) && validNamespace(dst) && src != dst {
 		e.Crossings = append(e.Crossings, x.crossing(src, dst, crossingDirect, signalNamespaces))
@@ -213,7 +246,6 @@ func (x *isolation) annotate(e *api.Entry) {
 			e.IngressAmbiguous = ambiguous
 		}
 	}
-	x.observe(e.Crossings)
 }
 
 func (x *isolation) ingressCrossing(e *api.Entry) (api.NamespaceCrossing, bool) {

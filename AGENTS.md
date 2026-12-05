@@ -98,13 +98,17 @@ user-visible capability.
 
 ### Hub
 - **Ring buffer** bounded by entry count and serialized-byte budget; immutable entries, late corrections by
-  copy-and-swap.
+  copy-and-swap: each applies its own fields to the latest copy of `(id, seq)` and bumps `rev`, so independent
+  corrections compose in any order; evicted entries are never brought back. Exports carry the entry as
+  captured, without later corrections.
 - **IFL filter language** (`internal/hub/filter.go`, reference in `docs/ifl.md`): `== != contains matches
   startswith in > < >= <=`, `and/or/not`, parentheses, CIDR containment on IP fields, typed numeric
   comparisons, unknown field = compile error. ~90 fields (catalog in `internal/hub/facets.go`, values for
   autocomplete via `/api/fields`).
 - **k8s enrichment**: IP → pod/Service name, namespace, workload (ReplicaSet → Deployment), late re-enrichment
-  of entries seen before their pod; paused while on-demand capture is stopped.
+  of entries seen before their pod (published to the ring, REST and live views, namespace crossings re-derived
+  and counted once; waits up to 2 min for at most 8,192 entries, newest kept, without holding the entries);
+  paused while on-demand capture is stopped.
 - **REST API**: `/api/entries` (filter, `since`/`until` half-open, cursor pagination, `sort=elapsedMs`),
   `/api/entry/{id}`, `/api/stats`, `/api/stats/history`, `/api/summary` (group by workload/namespace/
   `http_route`/any field, ranked by `count|errors|errorRate|p95|p50` before `limit`, `minCount`),
@@ -113,7 +117,8 @@ user-visible capability.
   `/api/pcap` (synthesized pcap), `/api/workers`, `/api/fields`, `/api/policies`, `/api/appsec`,
   `/api/namespaces/flows`, capture session endpoints.
 - **WebSocket fan-out** to dashboards with live server-side filters (`MsgFilter`), shared batch bytes per
-  distinct filter, slow-client drop accounting.
+  distinct filter, slow-client drop accounting. A corrected entry is filtered on its corrected fields: sent
+  again if it matches, named in an `entryRetract` frame if it matched before and no longer does.
 - **Auth**: separate API (read), worker (ingest) and admin (mutations) bearer tokens; WebSocket bearer via
   `Sec-WebSocket-Protocol`; same-origin CORS + `--allow-origin`; **cross-site mutation guard** (Origin /
   Sec-Fetch-Site); loud WARN + Helm NOTES when running unauthenticated; optional TLS (`--tls-cert/--tls-key`).
@@ -139,6 +144,9 @@ user-visible capability.
   `docs/namespace-isolation.md`.
 
 ### Dashboard (`ui/`)
+- **Live corrections** are merged by `(id, seq)`, keeping the highest `rev`: rows update in place, newly
+  matching entries are inserted by `seq`, entries that stopped matching are removed. Paused and cleared views
+  stay as they are.
 - **List**: virtualized live table, pause/resume, protocol pills and status chips, entry detail (overview,
   request/response, headers, bodies with JSON rendering, raw hex, L4 metadata, Cilium verdict panel), copy as
   cURL, pin + **Compare** two entries (body diff), and a previewable plain-text finding with an entry permalink.
