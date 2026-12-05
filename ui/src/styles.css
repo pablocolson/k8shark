@@ -330,6 +330,7 @@ table.compare-meta .diff-row .kv-v { color: var(--warn); }
   text-transform: uppercase; padding: 2px 7px; border-radius: 4px; letter-spacing: 0.4px;
 }
 .proto-badge.big { font-size: 12px; padding: 4px 10px; }
+.appsec-badge { color: var(--warn); }
 .code { font-family: var(--mono); font-weight: 600; font-size: 12px; }
 .st-success .code, .code.st-success { color: var(--ok); }
 .st-warning .code, .code.st-warning { color: var(--warn); }

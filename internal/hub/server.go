@@ -86,6 +86,7 @@ type Options struct {
 	// Hubble, when Relay is set, streams Cilium policy verdicts from
 	// hubble-relay into the entry stream (see hubble.go).
 	Hubble HubbleOptions
+	AppSec AppSecOptions
 }
 
 // Server is the hub. Construct with New and start with Run.
@@ -138,8 +139,10 @@ type Server struct {
 
 	resolver *resolver // k8s IP -> pod/service name enrichment (no-op off-cluster)
 
-	exporter *exporter // optional EXT-4 export sink (nil when unconfigured)
-	capture  *captureManager
+	exporter  *exporter // optional EXT-4 export sink (nil when unconfigured)
+	appSec    *appSecMirror
+	appSecErr error
+	capture   *captureManager
 	// hubble streams Cilium policy verdicts (nil unless --hubble-relay);
 	// policies counts them per policy for /api/policies.
 	hubble   *hubbleClient
@@ -276,6 +279,7 @@ func New(log *slog.Logger, opts Options) *Server {
 		Webhook:         opts.ExportWebhook,
 		WebhookInterval: opts.ExportWebhookInterval,
 	})
+	s.appSec, s.appSecErr = newAppSecMirror(log, opts.AppSec, s.applyAppSecVerdict)
 	if opts.OnDemandCapture {
 		s.capture = newCaptureManager(opts.CaptureNamespace, opts.CaptureDaemonSet, opts.CaptureDefaultDuration, opts.CaptureMaxDuration)
 		s.capture.logf = func(format string, args ...any) { log.Warn(fmt.Sprintf(format, args...)) }
@@ -334,6 +338,7 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("/api/capture/session/start", s.handleCaptureStart)
 	mux.HandleFunc("/api/capture/session/stop", s.handleCaptureStop)
 	mux.HandleFunc("/api/policies", s.handlePolicies)
+	mux.HandleFunc("/api/appsec", s.handleAppSec)
 	mux.HandleFunc("/api/fields", s.handleFields)
 	mux.HandleFunc("/api/fields/", s.handleFieldValues)
 	mux.HandleFunc("/metrics", s.handleMetrics)
@@ -374,6 +379,14 @@ func (s *Server) trackViewers(h http.Handler) http.Handler {
 // Run serves until ctx is cancelled (e.g. SIGINT/SIGTERM), then drains
 // in-flight requests via a bounded graceful shutdown.
 func (s *Server) Run(ctx context.Context, addr string) error {
+	if s.appSecErr != nil {
+		return s.appSecErr
+	}
+	if s.appSec != nil {
+		mirrorCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		go s.appSec.run(mirrorCtx)
+	}
 	go s.statsLoop(ctx)
 	go s.resolver.run(ctx)
 	if s.capture != nil {
@@ -503,10 +516,12 @@ func (we *workerEntry) lastSeenTime() time.Time {
 // Shared by the MsgEntry and MsgEntryBatch branches so a batched entry can
 // never take a different path from an unbatched one.
 func (s *Server) ingest(e *api.Entry) {
+	e.AppSec = nil // only the hub can annotate a verdict
 	s.resolver.enrich(e)
 	raw := s.store.add(e)
 	s.broadcast(e, raw)
 	s.exporter.export(raw) // nil-safe; no-op when export unconfigured
+	s.appSec.enqueue(e)
 }
 
 // recordWorkerEntries credits n entries to a worker's registry row. Lock-free:
@@ -1729,6 +1744,7 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 				"Whether an error disabled the configured file export backend.", disabled)
 		}
 	}
+	s.appSec.writeMetrics(&b)
 	metric("k8shark_hub_entries_per_sec", "gauge",
 		"Entries ingested per second, trailing 5s window.", strconv.FormatFloat(st.EntriesPerSec, 'f', -1, 64))
 	metric("k8shark_hub_buffer_entries", "gauge",

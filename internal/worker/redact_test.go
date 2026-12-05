@@ -14,16 +14,17 @@ import (
 // (so their presence stays observable) and leaving everything else intact.
 func TestFlattenHeadersRedaction(t *testing.T) {
 	h := http.Header{
-		"Authorization": {"Bearer abc123"},
-		"Cookie":        {"session=deadbeef"},
-		"X-Api-Key":     {"k-42"},
-		"Content-Type":  {"application/json"},
+		"Authorization":             {"Bearer abc123"},
+		"Cookie":                    {"session=deadbeef"},
+		"X-Api-Key":                 {"k-42"},
+		"X-Crowdsec-Appsec-Api-Key": {"mirror-key"},
+		"Content-Type":              {"application/json"},
 	}
 
 	p := newPipeline(newSink("", "", "n", discardLogger()), "n", "1.2.3.4", discardLogger())
 	p.redactHeaders = true
 	out := p.flattenHeaders(h)
-	for _, k := range []string{"authorization", "cookie", "x-api-key"} {
+	for _, k := range []string{"authorization", "cookie", "x-api-key", "x-crowdsec-appsec-api-key"} {
 		if out[k] != redactedValue {
 			t.Errorf("%s = %q, want %q", k, out[k], redactedValue)
 		}

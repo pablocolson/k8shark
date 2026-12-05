@@ -232,6 +232,13 @@ export interface Entry {
   traceId?: string;
   // Cilium policy verdict, on protocol "cilium" entries streamed from Hubble.
   policy?: PolicyVerdict;
+  appsec?: AppSecVerdict;
+}
+
+export interface AppSecVerdict {
+  action: "allow" | "ban" | "captcha" | "challenge" | "other" | "error";
+  httpStatus?: number;
+  checkedAt: string;
 }
 
 export interface PolicyRef {

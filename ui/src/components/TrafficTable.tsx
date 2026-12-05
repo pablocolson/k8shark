@@ -112,6 +112,16 @@ function cellContent(key: string, e: Entry): ReactNode {
     case "status":
       return <StatusBadge entry={e} />;
     case "summary":
+      if (e.appsec && e.appsec.action !== "allow") {
+        return (
+          <>
+            <span className="proto-badge appsec-badge" title="CrowdSec AppSec verdict (not enforced)">
+              AppSec: {e.appsec.action}
+            </span>{" "}
+            {e.request.summary || "—"}
+          </>
+        );
+      }
       return e.request.summary || "—";
     case "source":
       return endpoint(e.src);

@@ -68,8 +68,33 @@ function errorMessage(error: unknown): string {
 // (This used to end up doing `batch.reverse().concat(prev)`, which silently
 // re-ordered the batch oldest-first on the second call.)
 export function flushUpdater(batch: Entry[], cap: number): (prev: Entry[]) => Entry[] {
+  const corrections = new Map<string, Entry>();
+  for (const e of batch) {
+    if (e.appsec && !corrections.has(e.id)) corrections.set(e.id, e);
+  }
   return (prev) => {
-    const next = batch.concat(prev);
+    let next: Entry[];
+    if (corrections.size === 0 && !prev.some((e) => e.appsec)) {
+      next = batch.concat(prev);
+    } else {
+      // The hub publishes a verdict as a second copy, not a second capture.
+      // Keep rows already on screen in place; a verdict can also be the
+      // first copy to match the viewer's filter.
+      const placed = new Set<string>();
+      const updated = prev.map((e) => {
+        const correction = corrections.get(e.id);
+        if (correction || e.appsec) placed.add(e.id);
+        return correction ?? e;
+      });
+      next = [];
+      for (const e of batch) {
+        if (placed.has(e.id)) continue;
+        const correction = corrections.get(e.id);
+        if (correction) placed.add(e.id);
+        next.push(correction ?? e);
+      }
+      next = next.concat(updated);
+    }
     if (next.length > cap) next.length = cap;
     return next;
   };

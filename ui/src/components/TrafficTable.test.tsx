@@ -64,6 +64,17 @@ describe("TrafficTable", () => {
     expect(screen.queryByText("ok")).not.toBeInTheDocument();
   });
 
+  it("badges non-allow AppSec checks without replacing the captured HTTP status", () => {
+    const checkedAt = "2026-01-01T00:00:00.000Z";
+    render(<TrafficTable {...baseProps} entries={[
+      entry({ id: "ban", appsec: { action: "ban", httpStatus: 403, checkedAt } }),
+      entry({ id: "allow", appsec: { action: "allow", httpStatus: 200, checkedAt } }),
+    ]} />);
+    expect(screen.getByText("AppSec: ban")).toBeInTheDocument();
+    expect(screen.queryByText("AppSec: allow")).not.toBeInTheDocument();
+    expect(screen.getAllByText("200")).toHaveLength(2);
+  });
+
   it("renders a row per entry and calls onSelect on click", async () => {
     const user = userEvent.setup();
     const onSelect = vi.fn();

@@ -789,6 +789,13 @@ func fieldGetter(field string) func(*api.Entry) string {
 		return func(e *api.Entry) string { return e.Request.Flags }
 	case "summary":
 		return func(e *api.Entry) string { return e.Request.Summary + " " + e.Response.Summary }
+	case "appsec.action":
+		return func(e *api.Entry) string {
+			if e.AppSec != nil {
+				return e.AppSec.Action
+			}
+			return ""
+		}
 	case "policy.verdict", "verdict":
 		return func(e *api.Entry) string {
 			if e.Policy != nil {
