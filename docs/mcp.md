@@ -125,3 +125,21 @@ bounds (null for an empty ring), the number of entries scanned before
 filtering, and up to three example IDs per cluster. `baselineStatus` is
 `unknown` when the entire baseline is outside or only partly within the
 retained span, or when no baseline was supplied.
+
+`diff_traffic` calls `GET /api/traffic/diff`. Use `lookback` (for example
+`10m`) for adjacent windows of equal duration ending now, or give all four
+bounds (`baseline_since`, `baseline_until`, `current_since`, `current_until`;
+REST uses camelCase). Each window includes its start and excludes its end.
+`rank_by` (REST `rank`) sorts signed changes descending by `errorRateDelta`
+(default), `p95Delta`, or `volumeDelta`. `min_samples` (REST `minCount`)
+keeps groups meeting the threshold in either window. For `group_by=http_route`
+(REST `groupBy`), the key is `namespace/workload METHOD /path`, without the
+query string. The destination label falls back to the pod or service name,
+then the IP, when the workload is missing. The baseline, current, and delta objects report `count`,
+`errors`, `errorRate` (a fraction), `p50` and `p95` (milliseconds).
+
+Window coverage is `full` within the retained timestamp span, `partial`
+where the spans overlap, or `none` where they do not. It uses all retained
+traffic, independent of filters. `novelty` is `unknown` when either window has
+no coverage. A label of `appeared` or `disappeared` with partial coverage
+describes the retained data only.

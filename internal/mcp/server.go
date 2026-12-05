@@ -367,7 +367,7 @@ func (s *Server) registerTools() {
 	// groupByDesc documents the group_by grouping key once for both
 	// get_traffic_summary and diff_traffic.
 	const groupByDesc = "Grouping key: \"workload\" (default; namespace/workload across both endpoints), " +
-		"\"namespace\", or any IFL field (e.g. dst.name, protocol, node, http.method)."
+		"\"namespace\", \"http_route\" (destination workload, method and path without query), or any IFL field."
 	s.tools = []*tool{
 		{
 			name: "get_stats",
@@ -469,12 +469,9 @@ func (s *Server) registerTools() {
 		},
 		{
 			name: "diff_traffic",
-			description: "Compare traffic between two time windows per group (e.g. a baseline \"before\" period vs " +
-				"a \"during/after\" period around an incident): volume, error-rate and p95 latency deltas, sorted by " +
-				"the strongest error-rate regression first. Flags groups that appeared (new traffic/errors, absent " +
-				"from the baseline) or disappeared (traffic stopped, absent from the current window). Calls " +
-				"get_traffic_summary's underlying endpoint twice and diffs the results — the fastest way to answer " +
-				"\"what changed since the incident started?\" without doing that comparison yourself.",
+			description: "Compare two traffic windows over one retained snapshot. Returns per-group counts, errors, " +
+				"error rates and latency percentiles with deltas, window coverage and whether a group appeared, disappeared or exists in both. " +
+				"Use lookback for adjacent windows of equal length or provide all four explicit bounds.",
 			inputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -484,12 +481,14 @@ func (s *Server) registerTools() {
 					"current_until":  map[string]any{"type": "string", "description": "End of the current window (same formats as current_since)."},
 					"group_by":       map[string]any{"type": "string", "description": groupByDesc},
 					"filter":         map[string]any{"type": "string", "description": filterDesc},
+					"lookback":       map[string]any{"type": "string", "description": "Length of each adjacent window, e.g. 10m. Omit the four explicit bounds when using this."},
+					"rank_by":        map[string]any{"type": "string", "enum": []string{"errorRateDelta", "p95Delta", "volumeDelta"}, "description": "Metric for ranking signed increases (default errorRateDelta)."},
+					"min_samples":    map[string]any{"type": "integer", "description": "Minimum count in either window (default 1)."},
 					"limit": map[string]any{
 						"type":        "number",
 						"description": "Maximum groups to return (default 20, strongest regressions first).",
 					},
 				},
-				"required": []string{"baseline_since", "baseline_until", "current_since", "current_until"},
 			},
 			handler: s.handleDiffTraffic,
 		},

@@ -324,6 +324,7 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("/api/stats/history", s.handleStatsHistory)
 	mux.HandleFunc("/api/summary", s.handleSummary)
 	mux.HandleFunc("/api/error-clusters", s.handleErrorClusters)
+	mux.HandleFunc("/api/traffic/diff", s.handleTrafficDiff)
 	mux.HandleFunc("/api/timeline", s.handleTimeline)
 	mux.HandleFunc("/api/graph", s.handleGraph)
 	mux.HandleFunc("/api/pcap", s.handlePcap)

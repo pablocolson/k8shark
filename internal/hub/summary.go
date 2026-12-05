@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"slices"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/pablocolson/k8shark/pkg/api"
@@ -47,9 +48,9 @@ type TimelineBucket struct {
 const maxTimelineBuckets = 1000
 
 // validGroupBy reports whether key is usable with summarize: one of the
-// endpoint-union pseudo-fields, or any real IFL field.
+// built-in grouping keys, or any real IFL field.
 func validGroupBy(key string) bool {
-	if key == "workload" || key == "namespace" {
+	if key == "workload" || key == "namespace" || key == "http_route" {
 		return true
 	}
 	return fieldGetter(key) != nil
@@ -61,13 +62,21 @@ func validGroupBy(key string) bool {
 // self-call counts once): "namespace" groups by the k8s namespaces the entry
 // touches, and "workload" by the graph node label (see nodeLabel, graph.go):
 // "namespace/workload" with a workload -> pod/svc name -> IP fallback so it
-// degrades gracefully outside a cluster. Everything else is a plain IFL field.
+// degrades gracefully outside a cluster. "http_route" uses the same destination
+// label and the HTTP request target without its query string.
 func groupKeys(e *api.Entry, groupBy string) []string {
 	switch groupBy {
 	case "namespace":
 		return endpointUnion(e, func(ep *api.Endpoint) string { return ep.Namespace })
 	case "workload":
 		return endpointUnion(e, nodeLabel)
+	case "http_route":
+		path, _, _ := strings.Cut(e.Request.Path, "?")
+		dst := nodeLabel(&e.Destination)
+		if e.Protocol != api.ProtocolHTTP || dst == "" || e.Request.Method == "" || path == "" {
+			return nil
+		}
+		return []string{dst + " " + e.Request.Method + " " + path}
 	default:
 		get := fieldGetter(groupBy)
 		if get == nil {
