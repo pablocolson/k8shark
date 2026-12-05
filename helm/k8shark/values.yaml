@@ -218,6 +218,9 @@ worker:
   # Empty uses the cluster default. Set to system-node-critical to match
   # deploy/k8shark.yaml, or choose another existing PriorityClass.
   priorityClassName: ""
+  # Must leave room for the worker's bounded shutdown drain: an open hub
+  # connection gets up to two seconds to send queued entries and a
+  # WebSocket close frame.
   terminationGracePeriodSeconds: 10
   # demo: generate synthetic traffic instead of capturing real packets.
   # Handy for a first look on clusters where privileged capture is disallowed.

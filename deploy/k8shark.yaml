@@ -165,6 +165,7 @@ spec:
       # This standalone example opts into worker.priorityClassName; the
       # Helm chart leaves it unset unless requested.
       priorityClassName: system-node-critical
+      # Includes the worker's bounded WebSocket drain on shutdown.
       terminationGracePeriodSeconds: 10
       tolerations:
         - operator: Exists

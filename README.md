@@ -52,6 +52,8 @@ A single Go binary provides three roles, selected by sub-command:
   last reported an active packet source (reports arrive every 10 seconds). Paused
   AF_PACKET capture, demo mode, and TLS-only capture all report 0. If an active
   AF_PACKET source fails, the worker exits so Kubernetes can restart the pod.
+- **Worker shutdown** — If the hub connection is open, the worker has up to two
+  seconds to send queued entries and a normal WebSocket close frame.
 - **Demo mode** — synthetic traffic generator (`--demo`, opt-in only) so the dashboard is populated for a first look, without privileged capture. A broken real capture never silently falls back to demo traffic — it logs an error and stays idle instead.
 
 ## Quick start

@@ -89,7 +89,18 @@ func Run(ctx context.Context, log *slog.Logger, opts Options) error {
 			return fmt.Errorf("loading --hub-ca: %w", err)
 		}
 	}
-	go s.run(ctx)
+	ctx, stopCapture := context.WithCancel(ctx)
+	sinkCtx, stopSink := context.WithCancel(context.WithoutCancel(ctx))
+	sinkDone := make(chan struct{})
+	go func() {
+		defer close(sinkDone)
+		s.run(sinkCtx)
+	}()
+	defer func() {
+		stopCapture()
+		stopSink()
+		<-sinkDone
+	}()
 
 	stop := ctx.Done()
 
