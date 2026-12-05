@@ -135,6 +135,11 @@ stringData:
 {{- fail (printf "hub.export.file must be a file directly under %s (e.g. %s/entries.jsonl); the hub root filesystem is read-only." $exportDir $exportDir) }}
 {{- end }}
 {{- $appsec := .Values.crowdsec.appsec }}
+{{- $appsecCA := and $appsec.enabled $appsec.caSecretName }}
+{{- $appsecAllowHTTP := eq (toString $appsec.allowInsecureHTTP) "true" }}
+{{- if and $appsec.enabled (hasPrefix "http://" $appsec.url) (not $appsecAllowHTTP) }}
+{{- fail "crowdsec.appsec.url requires HTTPS unless crowdsec.appsec.allowInsecureHTTP=true" }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -264,7 +269,14 @@ spec:
             {{- end }}
             {{- if $appsec.enabled }}
             - {{ printf "--appsec-url=%s" (required "crowdsec.appsec.url is required when the mirror is enabled" $appsec.url | replace "$" "$$") | quote }}
+            {{- if $appsecAllowHTTP }}
+            - --appsec-allow-insecure-http
+            {{- end }}
+            {{- if $appsecCA }}
+            - --appsec-ca-file=/etc/k8shark/appsec-ca/ca.crt
+            {{- end }}
             - {{ printf "--appsec-filter=%s" ($appsec.filter | replace "$" "$$") | quote }}
+            - {{ printf "--appsec-header-allowlist=%s" ($appsec.headerAllowlist | join "," | replace "$" "$$") | quote }}
             - "--appsec-rate-per-second={{ $appsec.ratePerSecond }}"
             - "--appsec-max-concurrency={{ $appsec.maxConcurrency }}"
             - "--appsec-max-body-bytes={{ $appsec.maxBodyBytes }}"
@@ -340,7 +352,7 @@ spec:
             capabilities: { drop: ["ALL"] }
             seccompProfile: { type: RuntimeDefault }
           {{- $hubbleTLS := and .Values.cilium.hubble.enabled .Values.cilium.hubble.tls.enabled .Values.cilium.hubble.tls.secretName }}
-          {{- if or .Values.hub.tls.enabled $hubbleTLS $exportFile }}
+          {{- if or .Values.hub.tls.enabled $hubbleTLS $exportFile $appsecCA }}
           volumeMounts:
             {{- if $exportFile }}
             - { name: export, mountPath: {{ $exportDir }} }
@@ -351,10 +363,13 @@ spec:
             {{- if $hubbleTLS }}
             - { name: hubble-tls, mountPath: /etc/k8shark/hubble-tls, readOnly: true }
             {{- end }}
+            {{- if $appsecCA }}
+            - { name: appsec-ca, mountPath: /etc/k8shark/appsec-ca, readOnly: true }
+            {{- end }}
           {{- end }}
           resources:
             {{- toYaml .Values.hub.resources | nindent 12 }}
-      {{- if or .Values.hub.tls.enabled $hubbleTLS $exportFile }}
+      {{- if or .Values.hub.tls.enabled $hubbleTLS $exportFile $appsecCA }}
       volumes:
         {{- if $exportFile }}
         - name: export
@@ -369,6 +384,13 @@ spec:
         - name: hubble-tls
           secret:
             secretName: {{ .Values.cilium.hubble.tls.secretName }}
+        {{- end }}
+        {{- if $appsecCA }}
+        - name: appsec-ca
+          secret:
+            secretName: {{ $appsecCA | quote }}
+            items:
+              - { key: ca.crt, path: ca.crt }
         {{- end }}
       {{- end }}
 ---

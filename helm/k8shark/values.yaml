@@ -209,14 +209,20 @@ cilium:
 crowdsec:
   appsec:
     enabled: false
-    url: http://crowdsec-appsec-service.crowdsec:7422
+    url: https://crowdsec-appsec-service.crowdsec:7422
+    # Plaintext exposes the bouncer key and captured data; opt in only if needed.
+    allowInsecureHTTP: false
+    # Optional release-namespace Secret containing a private CA's ca.crt.
+    caSecretName: ""
     apiKeySecret:
       name: ""
       key: api-key
     filter: protocol == http
     ratePerSecond: 10
     maxConcurrency: 4
-    maxBodyBytes: 4096
+    # Explicitly approve any additional captured headers; [] sends no originals.
+    headerAllowlist: [Accept, Content-Type, User-Agent]
+    maxBodyBytes: 0 # opt in to forwarding body previews
     timeout: 2s
 
 isolation:

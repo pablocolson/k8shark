@@ -78,17 +78,25 @@ check(hub.fetch("volumes", []).none? { |volume| volume["name"] == "export" }, "d
 check(container.fetch("args").none? { |arg| arg.start_with?("--appsec-") }, "AppSec must be off by default")
 check(container.fetch("env", []).none? { |var| var["name"] == "K8SHARK_APPSEC_API_KEY" }, "disabled AppSec must not read a Secret")
 appsec = chart("--set", "crowdsec.appsec.enabled=true,crowdsec.appsec.apiKeySecret.name=mirror-key,crowdsec.appsec.apiKeySecret.key=value",
-               "--set", "crowdsec.appsec.ratePerSecond=7,crowdsec.appsec.maxConcurrency=3,crowdsec.appsec.maxBodyBytes=0,crowdsec.appsec.timeout=750ms",
-               "--set-string", 'crowdsec.appsec.url=http://appsec.crowdsec:7422/check,crowdsec.appsec.filter=dst.namespace == shop')
+               "--set", "crowdsec.appsec.ratePerSecond=7,crowdsec.appsec.maxConcurrency=3,crowdsec.appsec.timeout=750ms,crowdsec.appsec.caSecretName=mirror-ca",
+               "--set-string", 'crowdsec.appsec.url=https://appsec.crowdsec:7422/check,crowdsec.appsec.filter=dst.namespace == shop')
 container = pod(appsec, "k8shark-hub").fetch("containers").first
-args = ["--appsec-url=http://appsec.crowdsec:7422/check", "--appsec-filter=dst.namespace == shop",
+args = ["--appsec-url=https://appsec.crowdsec:7422/check", "--appsec-ca-file=/etc/k8shark/appsec-ca/ca.crt",
+        "--appsec-filter=dst.namespace == shop", "--appsec-header-allowlist=Accept,Content-Type,User-Agent",
         "--appsec-rate-per-second=7", "--appsec-max-concurrency=3", "--appsec-max-body-bytes=0", "--appsec-timeout=750ms"]
 check(container.fetch("args").grep(/\A--appsec-/) == args, "AppSec arguments must preserve overrides without a key literal")
+check(pod(appsec, "k8shark-hub").fetch("volumes").any? { |vol| vol.dig("secret", "secretName") == "mirror-ca" },
+      "AppSec must mount the configured CA")
 env = container.fetch("env").find { |var| var["name"] == "K8SHARK_APPSEC_API_KEY" }
 check(env == { "name" => "K8SHARK_APPSEC_API_KEY", "valueFrom" => { "secretKeyRef" => { "name" => "mirror-key", "key" => "value" } } },
       "AppSec must use the existing Secret through a hub environment variable")
 _, errors, status = render("--set", "crowdsec.appsec.enabled=true")
 check(!status.success? && errors.include?("crowdsec.appsec.apiKeySecret.name is required"), "enabled AppSec without a key Secret should fail rendering")
+insecure_appsec = "crowdsec.appsec.enabled=true,crowdsec.appsec.apiKeySecret.name=mirror-key,crowdsec.appsec.url=http://appsec:7422"
+_, errors, status = render("--set", insecure_appsec)
+check(!status.success? && errors.include?("requires HTTPS"), "AppSec must reject plaintext by default")
+insecure_args = pod(chart("--set", "#{insecure_appsec},crowdsec.appsec.allowInsecureHTTP=true"), "k8shark-hub").dig("containers", 0, "args")
+check(insecure_args.include?("--appsec-allow-insecure-http"), "explicit insecure AppSec opt-in must reach the hub")
 
 path = "/var/lib/k8shark/export/entries.jsonl"
 hub = pod(chart("--set-string", "hub.export.file=#{path}",
