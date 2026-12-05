@@ -72,6 +72,18 @@ automatically by any pod using it).
 chart's top-level `imagePullSecrets` value — it wires the reference into all
 three pod specs for you.)
 
+## Optional hub file export
+
+The hub runs as non-root with a read-only root filesystem. To use
+`--export-file=/var/lib/k8shark/export/entries.jsonl`, add `fsGroup: 65532`
+to the hub's pod `securityContext`, an `emptyDir: {}` volume to the pod, and
+mount it read-write at `/var/lib/k8shark/export` in the hub container. The
+files are lost when the pod is replaced. `/metrics` reports
+`k8shark_hub_export_file_disabled 1` if an error disables file export.
+
+For JSON logs, add `--log-format=json` to the hub and worker container
+arguments. The default is text; both formats go to stderr.
+
 ## Verification checklist
 
 1. Pods are up, and the worker DaemonSet has one pod per node — including

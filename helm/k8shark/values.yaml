@@ -19,7 +19,8 @@ image:
 # e.g. [{name: my-registry-secret}]; create the Secret itself out-of-band.
 imagePullSecrets: []
 
-# priorityClassName is applied to the hub pods when set (empty = cluster default).
+# priorityClassName applies only to hub pods (empty = cluster default). Set
+# worker.priorityClassName independently for the capture DaemonSet.
 priorityClassName: ""
 
 # pdb: PodDisruptionBudget for the hub. minAvailable: 1 protects the
@@ -139,7 +140,11 @@ hub:
   # counts them (k8shark_hub_export_dropped_total) rather than slowing capture.
   # (OTLP is not implemented yet.)
   export:
-    # file: append each entry as JSONL to this path (rotates by size).
+    # file: append each entry as JSONL (rotates by size). Use an absolute
+    # path directly under /var/lib/k8shark/export, e.g.
+    # /var/lib/k8shark/export/entries.jsonl. The chart mounts a writable
+    # emptyDir there; files are lost when the hub pod is replaced.
+    # k8shark_hub_export_file_disabled is 1 if an error disables file export.
     file: ""
     # webhook: POST batches of entries (a JSON array) to this URL.
     webhook: ""
@@ -210,6 +215,10 @@ capture:
     idleTimeout: 10m
 
 worker:
+  # Empty uses the cluster default. Set to system-node-critical to match
+  # deploy/k8shark.yaml, or choose another existing PriorityClass.
+  priorityClassName: ""
+  terminationGracePeriodSeconds: 10
   # demo: generate synthetic traffic instead of capturing real packets.
   # Handy for a first look on clusters where privileged capture is disallowed.
   demo: false
@@ -347,3 +356,6 @@ metrics:
     additionalLabels: {}
 
 logLevel: info
+# logFormat: structured logs on stderr for the hub and worker (text or json).
+# text uses the binary's default and needs no flag, including on older images.
+logFormat: text

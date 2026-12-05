@@ -4,19 +4,17 @@
 package cli
 
 import (
+	"fmt"
+	"io"
 	"log/slog"
-	"os"
 
 	"github.com/pablocolson/k8shark/internal/config"
 	"github.com/spf13/cobra"
 )
 
-var (
-	logLevel string
-	log      *slog.Logger
-)
+var log *slog.Logger
 
-func newLogger(level string) *slog.Logger {
+func newLogger(w io.Writer, level, format string) (*slog.Logger, error) {
 	var l slog.Level
 	switch level {
 	case "debug":
@@ -28,10 +26,19 @@ func newLogger(level string) *slog.Logger {
 	default:
 		l = slog.LevelInfo
 	}
-	return slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: l}))
+	opts := &slog.HandlerOptions{Level: l}
+	switch format {
+	case "text":
+		return slog.New(slog.NewTextHandler(w, opts)), nil
+	case "json":
+		return slog.New(slog.NewJSONHandler(w, opts)), nil
+	default:
+		return nil, fmt.Errorf("invalid --log-format %q: want text or json", format)
+	}
 }
 
 func rootCmd() *cobra.Command {
+	var logLevel, logFormat string
 	cmd := &cobra.Command{
 		Use:   "k8shark",
 		Short: "k8shark — cluster-wide network observability for Kubernetes",
@@ -40,13 +47,20 @@ func rootCmd() *cobra.Command {
 			"Quick start:  k8shark tap",
 		SilenceUsage:  true,
 		SilenceErrors: true,
-		PersistentPreRun: func(cmd *cobra.Command, args []string) {
-			log = newLogger(logLevel)
+		PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
+			logger, err := newLogger(cmd.ErrOrStderr(), logLevel, logFormat)
+			if err != nil {
+				cmd.PrintErrln(err)
+				return err
+			}
+			log = logger
 			slog.SetDefault(log)
+			return nil
 		},
 		Version: config.Ver(),
 	}
 	cmd.PersistentFlags().StringVar(&logLevel, "log-level", "info", "log level: debug|info|warn|error")
+	cmd.PersistentFlags().StringVar(&logFormat, "log-format", "text", "log format on stderr: text|json")
 
 	cmd.AddCommand(
 		tapCmd(),

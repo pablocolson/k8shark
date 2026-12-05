@@ -108,6 +108,8 @@ spec:
         - name: hub
           image: __REGISTRY__/k8shark:__TAG__
           imagePullPolicy: IfNotPresent
+          # File export is off by default. See deploy/README.md for the
+          # writable mount required if you add --export-file.
           args: ["hub", "--port=8898", "--log-level=info"]
           ports:
             - { name: hub, containerPort: 8898 }
@@ -158,6 +160,8 @@ spec:
       hostNetwork: true
       hostPID: true
       dnsPolicy: ClusterFirstWithHostNet
+      # This standalone example opts into worker.priorityClassName; the
+      # Helm chart leaves it unset unless requested.
       priorityClassName: system-node-critical
       terminationGracePeriodSeconds: 10
       tolerations:

@@ -52,6 +52,12 @@ jobs:
       - name: go test
         run: go test -race ./...
 
+      # TST-14: report hot-path timing and allocations without gating merges.
+      - name: Benchmarks (informational)
+        continue-on-error: true
+        timeout-minutes: 2
+        run: go test -run='^$' -bench=. -benchmem -benchtime=100ms ./internal/hub ./internal/worker
+
       # Short fuzz smoke over the dissectors and the IFL parser. `go test`
       # above already runs each target's seed corpus; this explores a little
       # further to catch panics on hostile input on every PR. Kept brief so it
@@ -99,6 +105,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: azure/setup-helm@v5
       - run: helm lint helm/k8shark
+      - run: ruby scripts/test-helm.rb
 
       # Anti-drift guard (OPS-6): fail if the hand-maintained deploy/k8shark.yaml
       # ClusterRole grants more than the canonical chart's (helm/k8shark). Uses
@@ -239,7 +246,7 @@ jobs:
   # OPS-10: first-pass image scanning. continue-on-error on the scan steps
   # (not the whole job) so a finding shows up as a clearly visible failed
   # step without blocking merges yet — there's no triaged baseline for
-  # pre-existing base-image CVEs. Same rollout as TST-7's benchmarks
+  # pre-existing base-image CVEs. Same rollout as the TST-14 benchmarks
   # (informative first, thresholds once there's a baseline): once findings
   # are fixed or allow-listed via .trivyignore, drop continue-on-error so
   # new CRITICAL/HIGH vulnerabilities actually gate the build.

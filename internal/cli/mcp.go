@@ -23,10 +23,6 @@ func mcpCmd() *cobra.Command {
 			"timelines, workers, namespaces, workloads). stdout carries the JSON-RPC\n" +
 			"protocol; all logs go to stderr.",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			// stdout is the MCP protocol channel, so keep a dedicated stderr
-			// logger rather than risk anything writing to stdout.
-			logger := newLogger(logLevel)
-
 			if hubToken == "" {
 				hubToken = os.Getenv("K8SHARK_API_TOKEN")
 			}
@@ -49,7 +45,7 @@ func mcpCmd() *cobra.Command {
 			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
 
-			return mcp.New(hubURL, hubToken, allowCapture, logger).ServeStdio(ctx)
+			return mcp.New(hubURL, hubToken, allowCapture, log).ServeStdio(ctx)
 		},
 	}
 	cmd.Flags().StringVar(&hubURL, "hub", "http://localhost:8898", "hub base URL")

@@ -48,6 +48,10 @@ spec:
       hostPID: true
       {{- end }}
       dnsPolicy: ClusterFirstWithHostNet
+      {{- with .Values.worker.priorityClassName }}
+      priorityClassName: {{ . | quote }}
+      {{- end }}
+      terminationGracePeriodSeconds: {{ dig "terminationGracePeriodSeconds" 10 .Values.worker }}
       containers:
         - name: worker
           image: {{ include "k8shark.binaryImage" . }}
@@ -62,6 +66,9 @@ spec:
             - --node-ip=$(NODE_IP)
             - --iface={{ .Values.worker.iface }}
             - --log-level={{ .Values.logLevel }}
+            {{- with include "k8shark.logFormatArg" . }}
+            - {{ . }}
+            {{- end }}
             {{- if .Values.worker.demo }}
             - --demo
             {{- end }}
