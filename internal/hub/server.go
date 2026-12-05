@@ -329,6 +329,10 @@ func New(log *slog.Logger, opts Options) *Server {
 // hub serves. Split out of Run so tests can mount the real route tree — WS
 // endpoints included — on an httptest.Server without binding a port.
 func (s *Server) handler() http.Handler {
+	return s.handlerWithContext(context.Background())
+}
+
+func (s *Server) handlerWithContext(ctx context.Context) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/ws/worker", s.handleWorker)
 	mux.HandleFunc("/ws", s.handleFront)
@@ -347,7 +351,9 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("/api/capture/session", s.handleCaptureSession)
 	mux.HandleFunc("/api/capture/session/start", s.handleCaptureStart)
 	mux.HandleFunc("/api/capture/session/stop", s.handleCaptureStop)
-	mux.HandleFunc("/api/policies", s.handlePolicies)
+	mux.HandleFunc("/api/policies", func(w http.ResponseWriter, r *http.Request) {
+		s.handlePolicies(ctx, w, r)
+	})
 	mux.HandleFunc("/api/appsec", s.handleAppSec)
 	mux.HandleFunc("GET /api/namespaces/flows", s.handleNamespaceFlows)
 	mux.HandleFunc("/api/fields", s.handleFields)
@@ -421,7 +427,7 @@ func (s *Server) Run(ctx context.Context, addr string) error {
 	s.warnIfUnauthenticated()
 	srv := &http.Server{
 		Addr:              addr,
-		Handler:           s.handler(),
+		Handler:           s.handlerWithContext(ctx),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
@@ -1589,7 +1595,12 @@ func parseTimeParamAt(v string, now time.Time) (time.Time, error) {
 		return t, nil
 	}
 	if secs, err := strconv.ParseInt(v, 10, 64); err == nil {
-		return time.Unix(secs, 0), nil
+		const minUnixSecond = -62167219200 // 0000-01-01 UTC
+		const maxUnixSecond = 253402300799 // 9999-12-31 UTC
+		if secs < minUnixSecond || secs > maxUnixSecond {
+			return time.Time{}, fmt.Errorf("unix timestamp out of range (years 0000–9999)")
+		}
+		return time.Unix(secs, 0).UTC(), nil
 	}
 	if d, err := time.ParseDuration(v); err == nil && d > 0 {
 		return now.Add(-d), nil

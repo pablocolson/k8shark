@@ -24,8 +24,9 @@ const (
 	maxPolicyCounterBytes = 1 << 20
 	// defaultDenyKey collects POLICY_DENIED drops that no named policy owns:
 	// the endpoint is selected by some policy, and none of them allows this.
-	defaultDenyKey     = "(default deny)"
-	policyInventoryTTL = 30 * time.Second
+	defaultDenyKey         = "(default deny)"
+	policyInventoryTTL     = 30 * time.Second
+	policyInventoryTimeout = 5 * time.Second
 )
 
 type policyCounter struct {
@@ -179,6 +180,8 @@ func (p *policyStats) inventory(ctx context.Context) ([]PolicyRow, string) {
 	if p.resolve == nil || !p.resolve.enabled() {
 		return nil, "kubernetes access is unavailable (not running in-cluster): policy inventory disabled"
 	}
+	ctx, cancel := context.WithTimeout(ctx, policyInventoryTimeout)
+	defer cancel()
 	var rows []PolicyRow
 	var errs []string
 	for _, src := range []struct{ kind, path string }{
@@ -192,7 +195,13 @@ func (p *policyStats) inventory(ctx context.Context) ([]PolicyRow, string) {
 			if cont != "" {
 				q.Set("continue", cont)
 			}
-			if !p.resolve.get(ctx, src.path+"?"+q.Encode(), "", &l) {
+			path := src.path + "?" + q.Encode()
+			status, err := p.resolve.getJSON(ctx, path, "", &l)
+			if status == http.StatusNotFound && cont == "" {
+				break // Optional Cilium CRD is not installed.
+			}
+			if err != nil {
+				p.resolve.log.Warn("policy inventory GET failed", "path", src.path, "err", err)
 				errs = append(errs, "cannot list "+src.kind+" (Cilium CRDs missing or RBAC)")
 				break
 			}
@@ -245,7 +254,10 @@ func (p *policyStats) inventory(ctx context.Context) ([]PolicyRow, string) {
 			break
 		}
 	}
-	p.inv, p.invErr, p.invAt = rows, strings.Join(errs, "; "), time.Now()
+	if len(errs) == 0 {
+		p.inv = rows
+	}
+	p.invErr, p.invAt = strings.Join(errs, "; "), time.Now()
 	return p.inv, p.invErr
 }
 
@@ -291,13 +303,13 @@ func (p *policyStats) rows(ctx context.Context) ([]PolicyRow, string) {
 	return out, invErr
 }
 
-func (s *Server) handlePolicies(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handlePolicies(ctx context.Context, w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		w.Header().Set("Allow", http.MethodGet)
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	rows, invErr := s.policies.rows(r.Context())
+	rows, invErr := s.policies.rows(ctx)
 	writeJSON(w, struct {
 		Hubble         hubbleStatus `json:"hubble"`
 		InventoryError string       `json:"inventoryError,omitempty"`

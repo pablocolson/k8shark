@@ -124,6 +124,13 @@ func (s *Server) ServeStdio(ctx context.Context) error {
 	return s.serve(ctx, os.Stdin, os.Stdout)
 }
 
+const (
+	maxStdinLineBytes   = 1 << 20
+	maxHubResponseBytes = 16 << 20
+	maxPcapResponse     = 64 << 20
+	maxHubErrorBytes    = 64 << 10
+)
+
 // serve is ServeStdio over injectable streams (tested with in-memory pipes).
 // Each request is dispatched on its own goroutine, so a slow tools/call (the
 // hub HTTP timeout is 10s) can't block a concurrent ping or another call —
@@ -133,7 +140,8 @@ func (s *Server) ServeStdio(ctx context.Context) error {
 func (s *Server) serve(ctx context.Context, in io.Reader, out io.Writer) error {
 	s.log.Info("mcp server starting", "hub", s.hubURL, "allowCapture", s.allowCapture, "tools", len(s.tools))
 
-	reader := bufio.NewReader(in)
+	scanner := bufio.NewScanner(in)
+	scanner.Buffer(make([]byte, 4096), maxStdinLineBytes)
 	enc := json.NewEncoder(out)
 	var wmu sync.Mutex
 	write := func(resp rpcResponse) {
@@ -147,24 +155,17 @@ func (s *Server) serve(ctx context.Context, in io.Reader, out io.Writer) error {
 	// Read input on a goroutine so the loop can still observe ctx cancellation
 	// while a read is blocked.
 	lines := make(chan string)
+	readErr := make(chan error, 1)
 	go func() {
 		defer close(lines)
-		for {
-			line, err := reader.ReadString('\n')
-			if line != "" {
-				select {
-				case lines <- line:
-				case <-ctx.Done():
-					return
-				}
-			}
-			if err != nil {
-				if err != io.EOF {
-					s.log.Error("reading stdin", "err", err)
-				}
+		for scanner.Scan() {
+			select {
+			case lines <- scanner.Text():
+			case <-ctx.Done():
 				return
 			}
 		}
+		readErr <- scanner.Err()
 	}()
 
 	var wg sync.WaitGroup
@@ -176,6 +177,9 @@ func (s *Server) serve(ctx context.Context, in io.Reader, out io.Writer) error {
 			return nil
 		case line, ok := <-lines:
 			if !ok {
+				if err := <-readErr; err != nil {
+					return fmt.Errorf("reading MCP stdin (max line %d bytes): %w", maxStdinLineBytes, err)
+				}
 				s.log.Info("stdin closed, exiting")
 				return nil
 			}
@@ -624,6 +628,7 @@ func (s *Server) registerTools() {
 					"until":  untilProp,
 					"limit": map[string]any{
 						"type":        "integer",
+						"minimum":     1,
 						"description": "Maximum entries to include (default: the whole buffer, newest kept).",
 					},
 				},
@@ -879,9 +884,22 @@ func (s *Server) get(ctx context.Context, path string) ([]byte, int, error) {
 		return nil, 0, fmt.Errorf("cannot reach hub at %s: %w — is it running / port-forwarded?", s.hubURL, err)
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
+	limit := int64(maxHubResponseBytes)
+	switch {
+	case resp.StatusCode != http.StatusOK:
+		limit = maxHubErrorBytes
+	case req.URL.Path == "/api/pcap":
+		limit = maxPcapResponse
+	}
+	if resp.ContentLength > limit {
+		return nil, resp.StatusCode, fmt.Errorf("hub response exceeds %d bytes; narrow the request", limit)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
 		return nil, resp.StatusCode, fmt.Errorf("reading hub response: %w", err)
+	}
+	if int64(len(body)) > limit {
+		return nil, resp.StatusCode, fmt.Errorf("hub response exceeds %d bytes; narrow the request", limit)
 	}
 	return body, resp.StatusCode, nil
 }

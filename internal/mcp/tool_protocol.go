@@ -43,8 +43,12 @@ func validateToolArgs(schema, args map[string]any) error {
 			if !ok {
 				return fmt.Errorf("argument %q must be an integer", key)
 			}
-			if _, err := n.Int64(); err != nil {
+			i, err := n.Int64()
+			if err != nil {
 				return fmt.Errorf("argument %q must be a signed 64-bit integer", key)
+			}
+			if minimum, ok := prop["minimum"].(int); ok && i < int64(minimum) {
+				return fmt.Errorf("argument %q must be at least %d", key, minimum)
 			}
 		}
 	}
