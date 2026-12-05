@@ -506,12 +506,12 @@ func buildFieldPredicate(field string, match func(actual string) bool) (Predicat
 // compare they'd otherwise fall to — no *.ip field's real value is ever itself
 // a CIDR literal, so this can't misfire against a legitimate exact-match use.
 // Ordering comparisons need a numeric want; anything else is a compile error
-// (see below). Entry IDs compare literally.
+// (see below). Entry IDs and HTTP route keys compare literally.
 func valueMatcher(field, op, want string) (func(actual string) bool, error) {
 	switch op {
 	case "==", "!=":
 		switch strings.ToLower(field) {
-		case "entry.id":
+		case "entry.id", "http_route":
 			return func(actual string) bool { return (actual == want) == (op == "==") }, nil
 		}
 		if _, ipnet, err := net.ParseCIDR(want); err == nil {
@@ -812,6 +812,8 @@ func fieldGetter(field string) func(*api.Entry) string {
 		return func(e *api.Entry) string { return e.Destination.Namespace }
 	case "dst.workload":
 		return func(e *api.Entry) string { return e.Destination.Workload }
+	case "http_route":
+		return httpRouteKey
 	case "http.method", "request.method", "method":
 		return func(e *api.Entry) string { return e.Request.Method }
 	case "http.path", "request.path", "path":

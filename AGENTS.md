@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Guidance for Codex (and any AI agent) working in this repository.
+Guidance for AI agents working in this repository.
 
 ## What this is
 
@@ -146,6 +146,8 @@ user-visible capability.
 - **Timeline** with brush-to-range; **Top** (server-ranked groups by calls/errors/error %/p50/p95 with
   min-samples, "slowest requests"); **Map** (service graph); **Policies** (Cilium); **Namespaces** (crossing
   matrix, ingress hairpins, policy readiness).
+- **Compare windows**: server-ranked volume, error-rate, and p95 changes by workload, namespace, or HTTP
+  route, with retained coverage and one-click switching between windows in List drill-downs.
 - **Failures**: ranked error/warning signatures, baseline status and retained coverage, and scoped examples.
 - Badges for unpaired entries and non-allow AppSec verdicts; DNS, Kafka (decode state, error partition, group)
   and AMQP (direction, channel, ack scope) details in entry detail.

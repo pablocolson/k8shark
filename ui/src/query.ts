@@ -29,7 +29,9 @@ export function readRange(params: URLSearchParams): HistoricalRange | null {
   const since = params.get("since");
   const until = params.get("until");
   if (!since || !until || !(Date.parse(since) < Date.parse(until))) return null;
-  return { since: new Date(since).toISOString(), until: new Date(until).toISOString() };
+  // The hub returns rolling window bounds with sub-millisecond precision.
+  const utc = (value: string) => /\.\d{4,9}Z$/.test(value) ? value : new Date(value).toISOString();
+  return { since: utc(since), until: utc(until) };
 }
 
 export function setRangeParams(params: URLSearchParams, range: HistoricalRange | null) {

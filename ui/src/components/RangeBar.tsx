@@ -3,9 +3,10 @@ import { localInput, rangeLabel, trailingRange, type HistoricalRange } from "../
 
 const PRESETS = [[5, "5m"], [15, "15m"], [60, "1h"]] as const;
 
-export const RangeBar = memo(function RangeBar({ range, onChange }: {
+export const RangeBar = memo(function RangeBar({ range, onChange, comparisonSwitch }: {
   range: HistoricalRange | null;
   onChange: (range: HistoricalRange | null) => void;
+  comparisonSwitch?: { label: string; onClick: () => void };
 }) {
   const [custom, setCustom] = useState(false);
   const [error, setError] = useState("");
@@ -28,6 +29,7 @@ export const RangeBar = memo(function RangeBar({ range, onChange }: {
           onClick={() => { setError(""); setCustom(!custom); }}>Custom</button>
       </div>
       <span className="label" aria-live="polite">{range ? rangeLabel(range) : "Live traffic"}</span>
+      {comparisonSwitch && <button type="button" className="toggle" onClick={comparisonSwitch.onClick}>{comparisonSwitch.label}</button>}
       {custom && (
         <form id="custom-range" key={range ? since + until : "live"} onSubmit={(event) => {
           event.preventDefault();

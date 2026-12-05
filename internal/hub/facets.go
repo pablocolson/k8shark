@@ -73,6 +73,7 @@ var fieldCatalog = []FieldSpec{
 	{Name: "dst.ip", Type: FieldTypeString, Operators: opsString, TrackValues: true},
 	{Name: "src.port", Type: FieldTypeNumber, Operators: opsNumber, TrackValues: false},
 	{Name: "dst.port", Type: FieldTypeNumber, Operators: opsNumber, TrackValues: true},
+	{Name: "http_route", Type: FieldTypeString, Operators: []string{"==", "!="}},
 	{Name: "http.method", Type: FieldTypeEnum, Operators: opsEnum, TrackValues: true},
 	{Name: "response.status", Type: FieldTypeNumber, Operators: opsNumber, TrackValues: true},
 	{Name: "request.host", Type: FieldTypeString, Operators: opsString, TrackValues: true},
