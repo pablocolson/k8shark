@@ -277,6 +277,9 @@ var facetGates = []facetGate{
 	{func(e *api.Entry) bool { return e.Response.MySQL != nil }, []string{"mysql.error"}},
 	{func(e *api.Entry) bool { return e.Request.Mongo != nil }, []string{"mongo.collection", "mongo.command"}},
 	{func(e *api.Entry) bool { return e.Request.Kafka != nil }, []string{"kafka.topic", "kafka.apikey"}},
+	{func(e *api.Entry) bool { return e.Policy != nil }, []string{
+		"policy.verdict", "policy.name", "policy.direction", "policy.dropReason", "policy.matchType",
+	}},
 	{func(e *api.Entry) bool { return e.L4 != nil }, []string{
 		"l4.ttl", "l4.mss", "l4.ipversion", "l4.ipflags", "l4.clienttcpflags", "l4.servertcpflags", "tls.sni",
 	}},
@@ -292,7 +295,7 @@ type facetGroup struct {
 // facetIndex tracks observed values per field, for IFL autocomplete. It owns
 // its own mutex, fully decoupled from store.mu.
 type facetIndex struct {
-	mu     sync.Mutex
+	mu     sync.RWMutex
 	fields map[string]*fieldCounter // canonical field name -> counter (TrackValues fields only)
 
 	// ungated/groups are the ingest-path view of fields: a flat slice (ranging
@@ -406,10 +409,10 @@ func (f *facetIndex) observe(e *api.Entry) {
 // autocomplete can offer them, even though they aren't in the static
 // fieldCatalog.
 func (f *facetIndex) headerFieldNames() (req, resp []string) {
-	f.mu.Lock()
+	f.mu.RLock()
 	reqVals := countsToFieldValues(f.requestHeaderNames.counts)
 	respVals := countsToFieldValues(f.responseHeaderNames.counts)
-	f.mu.Unlock()
+	f.mu.RUnlock()
 
 	sortFieldValues(reqVals)
 	sortFieldValues(respVals)
@@ -440,20 +443,19 @@ func fieldValueNames(vals []FieldValue) []string {
 // tiebreak, truncated to limit. The second return is whether field is
 // tracked at all (false for freetext/untracked/unknown fields).
 func (f *facetIndex) values(field, prefix string, limit int) ([]FieldValue, bool) {
-	f.mu.Lock()
 	fc, ok := f.fields[field]
 	if !ok {
-		f.mu.Unlock()
 		return nil, false
 	}
 	lowerPrefix := strings.ToLower(prefix)
+	f.mu.RLock()
 	out := make([]FieldValue, 0, len(fc.counts))
 	for v, c := range fc.counts {
 		if prefix == "" || strings.HasPrefix(strings.ToLower(v), lowerPrefix) {
 			out = append(out, FieldValue{Value: v, Count: c})
 		}
 	}
-	f.mu.Unlock()
+	f.mu.RUnlock()
 
 	sortFieldValues(out)
 	if limit > 0 && len(out) > limit {
@@ -465,16 +467,12 @@ func (f *facetIndex) values(field, prefix string, limit int) ([]FieldValue, bool
 // snapshot returns the top facetTopN values (count desc, value asc tiebreak)
 // for every tracked field. Used to build the /api/fields bulk response.
 func (f *facetIndex) snapshot() map[string][]FieldValue {
-	f.mu.Lock()
+	f.mu.RLock()
 	raw := make(map[string][]FieldValue, len(f.fields))
 	for name, fc := range f.fields {
-		vals := make([]FieldValue, 0, len(fc.counts))
-		for v, c := range fc.counts {
-			vals = append(vals, FieldValue{Value: v, Count: c})
-		}
-		raw[name] = vals
+		raw[name] = countsToFieldValues(fc.counts)
 	}
-	f.mu.Unlock()
+	f.mu.RUnlock()
 
 	out := make(map[string][]FieldValue, len(raw))
 	for name, vals := range raw {
