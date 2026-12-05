@@ -67,6 +67,10 @@ user-visible capability.
   Postgres password/bind, MySQL auth, AMQP SASL, Kafka SASL, Mongo SASL), length-preserving.
 - Capture tuning: `--body-bytes`, `--raw-bytes` (<0 disables raw), `--capture-bodies`, `--iface`, custom ports
   (`--http-ports`, `--redis-ports`, `--valkey-ports`, `--amqp-ports`, `--memcached-ports`).
+- **Byte budgets** (`--pending-budget-bytes`, `--queue-budget-bytes`; Helm `worker.budgets.*`; 32 MiB each):
+  requests awaiting a reply and entries queued for the hub are capped in bytes, not only in count. A request
+  that does not fit is emitted unpaired (FIFO protocols quarantine the connection); the queue drops newest.
+  High-water marks and drops are in the worker self-report.
 
 ### Protocols dissected (`pkg/api` `Protocol*`)
 - **HTTP/1.x** (methods, status, headers, bodies with bounded gzip/deflate decoding, HEAD and 1xx handling,
@@ -127,7 +131,7 @@ user-visible capability.
   Drop events while someone is watching; `/api/policies` joins CNP/CCNP/NetworkPolicy inventory with live
   allowed/denied/audit counters (incl. implicit default-deny).
 - **Self-observability**: `/metrics` (Prometheus text: ingest, buffer, fan-out drops, export, per-worker
-  connected/capture_live/drops, enrichment failures), `/healthz`.
+  connected/capture_live/drops and byte-budget high-water marks/drops, enrichment failures), `/healthz`.
 - **CrowdSec AppSec mirror** (`crowdsec.appsec.*`, off by default): asynchronous, bounded, detection-only
   mirroring of captured HTTP to an AppSec endpoint using the remediation-component protocol; verdict attached
   to the entry as `appsec.action` (late copy-and-swap update), `/api/appsec` status, metrics; requires a

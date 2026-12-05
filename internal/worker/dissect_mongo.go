@@ -60,6 +60,7 @@ type mongoPending struct {
 	src, dst                      api.Endpoint
 	ts                            time.Time
 	raw                           *api.RawView
+	charge                        int // see pendingReq.charge
 }
 
 // consumeMongoID dissects one direction of a MongoDB connection. Direction
@@ -216,10 +217,52 @@ func mongoPendingFor(command, collection, database string, src, dst api.Endpoint
 }
 
 func (p *pipeline) mongoStore(key connTuple, id int32, pend *mongoPending) {
+	charge := pendingOverhead + len(pend.command) + len(pend.collection) +
+		len(pend.database) + len(pend.summary) + rawBytes(pend.raw)
+	rk := reqKey{key, id}
 	p.mu.Lock()
-	p.mongo[reqKey{key, id}] = pend
-	evictOverCapLocked(p.mongo, p.maxPending, nil)
+	// A reused id must never leave the older request there to take the reply.
+	if previous := p.mongo[rk]; previous != nil {
+		delete(p.mongo, rk)
+		p.releasePendingLocked(&previous.charge)
+	}
+	if !p.reservePendingLocked(charge) {
+		p.mu.Unlock()
+		p.sink.emit(p.mongoEntry(pend, api.PairingUnpairedRequest, pairingBudget))
+		return
+	}
+	pend.charge = charge
+	p.mongo[rk] = pend
+	if evicted := evictOverCapLocked(p.mongo, p.maxPending, nil); evicted != nil {
+		p.releasePendingLocked(&evicted.charge)
+	}
 	p.mu.Unlock()
+}
+
+// mongoEntry builds the request half of an entry. With a pairing set it is a
+// complete one-sided observation.
+func (p *pipeline) mongoEntry(pend *mongoPending, pairing, reason string) *api.Entry {
+	e := &api.Entry{
+		ID:          p.node + "-mongo-" + strconv.FormatUint(p.seq.Add(1), 36),
+		Protocol:    api.ProtocolMongo,
+		Timestamp:   pend.ts,
+		Node:        p.node,
+		NodeIP:      p.nodeIP,
+		Source:      pend.src,
+		Destination: pend.dst,
+		Request: api.Payload{
+			Query:   pend.summary,
+			Summary: pend.summary,
+			Raw:     pend.raw,
+			Mongo:   &api.MongoDetail{Command: pend.command, Collection: pend.collection, Database: pend.database},
+		},
+		Pairing:       pairing,
+		PairingReason: reason,
+	}
+	if pairing != "" {
+		e.Status = "warning"
+	}
+	return e
 }
 
 func (p *pipeline) mongoComplete(key connTuple, respTo int32, ok bool, errmsg string, raw *api.RawView) {
@@ -227,6 +270,9 @@ func (p *pipeline) mongoComplete(key connTuple, respTo int32, ok bool, errmsg st
 	p.mu.Lock()
 	pend := p.mongo[mk]
 	delete(p.mongo, mk)
+	if pend != nil {
+		p.releasePendingLocked(&pend.charge)
+	}
 	p.mu.Unlock()
 	if pend == nil {
 		return // no matching request (capture started mid-connection)
@@ -239,29 +285,15 @@ func (p *pipeline) mongoComplete(key connTuple, respTo int32, ok bool, errmsg st
 			summary = "error"
 		}
 	}
-	now := time.Now()
-	p.sink.emit(&api.Entry{
-		ID:          p.node + "-mongo-" + strconv.FormatUint(p.seq.Add(1), 36),
-		Protocol:    api.ProtocolMongo,
-		Timestamp:   pend.ts,
-		ElapsedMs:   now.Sub(pend.ts).Milliseconds(),
-		Node:        p.node,
-		NodeIP:      p.nodeIP,
-		Source:      pend.src,
-		Destination: pend.dst,
-		Request: api.Payload{
-			Query:   pend.summary,
-			Summary: pend.summary,
-			Raw:     pend.raw,
-			Mongo:   &api.MongoDetail{Command: pend.command, Collection: pend.collection, Database: pend.database},
-		},
-		Response: api.Payload{
-			Summary: summary,
-			Raw:     raw,
-			Mongo:   &api.MongoDetail{OK: ok, ErrMsg: errmsg},
-		},
-		Status: status,
-	})
+	e := p.mongoEntry(pend, "", "")
+	e.ElapsedMs = time.Since(pend.ts).Milliseconds()
+	e.Response = api.Payload{
+		Summary: summary,
+		Raw:     raw,
+		Mongo:   &api.MongoDetail{OK: ok, ErrMsg: errmsg},
+	}
+	e.Status = status
+	p.sink.emit(e)
 }
 
 // opMsgBodyDoc returns the section-0 (body) BSON document of an OP_MSG body

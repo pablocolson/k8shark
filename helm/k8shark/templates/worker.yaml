@@ -99,6 +99,12 @@ spec:
             {{- if .Values.worker.capture.rawBytes }}
             - --raw-bytes={{ .Values.worker.capture.rawBytes }}
             {{- end }}
+            {{- with dig "budgets" "pendingBytes" 0 .Values.worker | int64 }}
+            - --pending-budget-bytes={{ . }}
+            {{- end }}
+            {{- with dig "budgets" "queueBytes" 0 .Values.worker | int64 }}
+            - --queue-budget-bytes={{ . }}
+            {{- end }}
             {{- if .Values.worker.tls.enabled }}
             - --enable-tls
             - --proc-root=/host/proc

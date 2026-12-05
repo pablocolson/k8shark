@@ -57,6 +57,12 @@ type pipeline struct {
 	kafka      map[reqKey]*kafkaPending // Kafka pairing, keyed by conn+correlationID (see dissect_kafka.go)
 	maxPending int                      // per-map cap, set before capture starts
 
+	// Bytes retained by the four maps above and their cap (see budget.go).
+	pendingBytes, pendingBudget int64
+	// While set in the future, new DNS queries only pair with a reply echoing
+	// their question: a refused query may share their transaction ID.
+	dnsStrictUntil time.Time
+
 	// Live dissectors keep a pairing quarantine even if the bounded pending
 	// map evicts the connection. AF_PACKET directions also suppress TLS retries.
 	pairingStreams map[connTuple]*pairingStream
@@ -108,6 +114,7 @@ func newPipeline(s *sink, node, nodeIP string, log *slog.Logger) *pipeline {
 		mongo:          map[reqKey]*mongoPending{},
 		kafka:          map[reqKey]*kafkaPending{},
 		maxPending:     defaultMaxPending,
+		pendingBudget:  config.DefaultPendingBudgetBytes,
 		flows:          map[connTuple]*flowState{},
 		pairingStreams: map[connTuple]*pairingStream{},
 		respPorts:      map[int]api.Protocol{redisPort: api.ProtocolRedis},
@@ -128,6 +135,9 @@ func (p *pipeline) applyCaptureOpts(opts Options) {
 	p.redactPGParams = opts.RedactPGParams
 	if opts.BodyBytes > 0 {
 		p.bodyCap = opts.BodyBytes
+	}
+	if opts.PendingBudgetBytes > 0 {
+		p.pendingBudget = opts.PendingBudgetBytes
 	}
 	switch {
 	case opts.RawBytes < 0:
@@ -168,6 +178,7 @@ type pendingReq struct {
 	filled         bool
 	resp           *pendingResp
 	unpairedReason string
+	charge         int // bytes counted against the pending budget while queued
 }
 
 // pendingResp is a response that reached completeResponse before its own
@@ -256,16 +267,27 @@ func (p *pipeline) fillRequest(key connTuple, pr *pendingReq, body httpBody, tra
 	resp := pr.resp
 	pr.resp = nil
 	reason := pr.unpairedReason
+	// A charged slot is still queued, so its body now counts too.
+	var retired []*pendingReq
+	if pr.charge > 0 {
+		if n := len(body.preview) + rawBytes(raw) + mapBytes(pr.req.HTTP.Trailers); p.reservePendingLocked(n) {
+			pr.charge += n
+		} else if cs := p.conns[key]; cs != nil {
+			retired = p.invalidatePairingLocked(key, cs, pairingBudget)
+		}
+	}
 	p.mu.Unlock()
 	if reason != "" {
 		p.emitUnpairedRequest(pr, reason, p.snapshotL4(key))
 	}
+	p.emitUnpairedRequests(key, retired, pairingBudget)
 	return resp
 }
 
 // appendPending queues pr on its connection, bounding both the per-connection
 // backlog and the map itself.
 func (p *pipeline) appendPending(key connTuple, pr *pendingReq) {
+	charge := pendingOverhead + payloadBytes(&pr.req) // pr is not shared yet
 	p.mu.Lock()
 	if reason := p.unsyncedLocked(key); reason != "" {
 		p.mu.Unlock()
@@ -277,6 +299,15 @@ func (p *pipeline) appendPending(key connTuple, pr *pendingReq) {
 		cs = &connState{}
 		p.conns[key] = cs
 	}
+	// No room for this request: its reply could no longer be told apart from
+	// the replies to the queued ones, so the whole connection stops pairing.
+	if !p.reservePendingLocked(charge) {
+		retired := append(p.invalidatePairingLocked(key, cs, pairingBudget), pr)
+		p.mu.Unlock()
+		p.emitUnpairedRequests(key, retired, pairingBudget)
+		return
+	}
+	pr.charge = charge
 	// PipelineDepth = requests already outstanding ahead of this one. Set through
 	// the shared *RedisDetail pointer under the lock (before the pending request
 	// becomes visible to the response goroutine) so it is race-free.
@@ -317,6 +348,9 @@ func (p *pipeline) unsyncedLocked(key connTuple) string {
 func (p *pipeline) invalidatePairingLocked(key connTuple, cs *connState, reason string) []*pendingReq {
 	retired := cs.reqs
 	cs.reqs = nil
+	for _, pr := range retired {
+		p.releasePendingLocked(&pr.charge)
+	}
 	if stream := p.pairingStreams[key]; stream != nil {
 		stream.unsynced = reason
 		delete(p.conns, key)
@@ -453,6 +487,7 @@ func (p *pipeline) completeTimedResponse(flow responseFlow, resp pendingResp) {
 			pr = cs.reqs[0]
 			cs.reqs[0] = nil
 			cs.reqs = cs.reqs[1:]
+			p.releasePendingLocked(&pr.charge)
 			if !pr.filled {
 				// The request goroutine reserved this slot but is still reading
 				// the body (see reserveRequest), so pr.req isn't complete and
@@ -712,6 +747,11 @@ func (l *lossReader) Read(p []byte) (int, error) {
 // the wrong message.
 func (p *pipeline) purgePending(key connTuple) {
 	p.mu.Lock()
+	if cs := p.conns[key]; cs != nil {
+		for _, pr := range cs.reqs {
+			p.releasePendingLocked(&pr.charge)
+		}
+	}
 	delete(p.conns, key)
 	p.mu.Unlock()
 }
@@ -1188,6 +1228,7 @@ type dnsPending struct {
 	src, dst        api.Endpoint
 	ts              time.Time
 	requireQuestion bool
+	charge          int // see pendingReq.charge
 }
 
 type dnsQuestion struct {
@@ -1265,15 +1306,33 @@ func (p *pipeline) dnsQuery(client, server api.Endpoint, transport string, dns *
 		req.Question, req.Summary = q.Name, q.Type+"? "+q.Name
 	}
 	pend := &dnsPending{req: req, questions: dnsWireQuestions(dns.Questions), src: client, dst: server, ts: time.Now()}
+	charge := pendingOverhead + payloadBytes(&req)
 	p.mu.Lock()
 	previous := p.dns[key]
 	if previous != nil && dnsQuestionsMatch(previous.questions, dns.Questions) {
 		p.mu.Unlock()
 		return // retransmission of the same transaction
 	}
-	pend.requireQuestion = previous != nil
+	pend.requireQuestion = previous != nil || pend.ts.Before(p.dnsStrictUntil)
+	if previous != nil {
+		delete(p.dns, key)
+		p.releasePendingLocked(&previous.charge)
+	}
+	if !p.reservePendingLocked(charge) {
+		p.dnsStrictUntil = pend.ts.Add(unansweredTimeout)
+		p.mu.Unlock()
+		if previous != nil {
+			p.emitDNSNoReply(previous, "transaction ID reused; no reply observed")
+		}
+		p.emitDNSQueryOnly(pend, pairingBudget) // not "no-reply": we stop looking
+		return
+	}
+	pend.charge = charge
 	p.dns[key] = pend
 	evicted := evictOverCapLocked(p.dns, p.maxPending, nil)
+	if evicted != nil {
+		p.releasePendingLocked(&evicted.charge)
+	}
 	p.mu.Unlock()
 	if previous != nil {
 		p.emitDNSNoReply(previous, "transaction ID reused; no reply observed")
@@ -1298,6 +1357,7 @@ func (p *pipeline) dnsResponse(client, server api.Endpoint, transport string, dn
 			pend = nil
 		default:
 			delete(p.dns, key)
+			p.releasePendingLocked(&pend.charge)
 		}
 	}
 	p.mu.Unlock()
@@ -1359,6 +1419,10 @@ func (p *pipeline) emitDNSNoReply(pend *dnsPending, reason string) {
 	if pend.req.DNS != nil {
 		pend.req.DNS.Outcome = "no-reply"
 	}
+	p.emitDNSQueryOnly(pend, reason)
+}
+
+func (p *pipeline) emitDNSQueryOnly(pend *dnsPending, reason string) {
 	p.sink.emit(&api.Entry{
 		ID: p.node + "-dns-" + strconv.FormatUint(p.seq.Add(1), 36), Protocol: api.ProtocolDNS,
 		Timestamp: pend.ts, Node: p.node, NodeIP: p.nodeIP,
@@ -1492,11 +1556,16 @@ func sweepStale[K comparable, V any](mu *sync.Mutex, m map[K]V, expired func(V) 
 
 // gc drops stale pending state so a lossy capture can't leak memory.
 func (p *pipeline) gc() {
-	cutoff := time.Now().Add(-30 * time.Second)
+	cutoff := time.Now().Add(-unansweredTimeout)
 	sweepStale(&p.mu, p.dns, func(d *dnsPending) bool { return d.ts.Before(cutoff) },
-		func(d *dnsPending) { p.emitDNSNoReply(d, "no reply observed") })
-	sweepStale(&p.mu, p.mongo, func(m *mongoPending) bool { return m.ts.Before(cutoff) }, nil)
-	sweepStale(&p.mu, p.kafka, func(m *kafkaPending) bool { return m.ts.Before(cutoff) }, nil)
+		func(d *dnsPending) {
+			p.releasePending(&d.charge)
+			p.emitDNSNoReply(d, "no reply observed")
+		})
+	sweepStale(&p.mu, p.mongo, func(m *mongoPending) bool { return m.ts.Before(cutoff) },
+		func(m *mongoPending) { p.releasePending(&m.charge) })
+	sweepStale(&p.mu, p.kafka, func(m *kafkaPending) bool { return m.ts.Before(cutoff) },
+		func(m *kafkaPending) { p.releasePending(&m.charge) })
 
 	// Requests are append-ordered: once the oldest expires there is a hole,
 	// so even the newer requests on that connection are no longer pairable.
@@ -1550,6 +1619,9 @@ func (p *pipeline) gc() {
 		}
 	}
 }
+
+// unansweredTimeout is how long gc waits for a reply before giving up on it.
+const unansweredTimeout = 30 * time.Second
 
 // livePendingTimeout is how long a request may wait for its response on a
 // connection whose capture stream is still open before gc treats it as a hole.

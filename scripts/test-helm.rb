@@ -62,6 +62,7 @@ check(hub.fetch("volumes").any? { |volume| volume == { "name" => "export", "empt
 _, errors, status = render("--set-string", "hub.export.file=/entries.jsonl")
 check(!status.success? && errors.include?("hub.export.file must be a file directly under"), "unsafe export path should fail rendering")
 
+worker_args = ->(documents) { pod(documents, "k8shark-worker").fetch("containers").first.fetch("args") }
 worker = pod(defaults, "k8shark-worker")
 check(!worker.key?("priorityClassName") && worker["terminationGracePeriodSeconds"] == 10, "unexpected worker scheduling defaults")
 hub_priority = chart("--set", "priorityClassName=hub-priority")
@@ -71,6 +72,11 @@ custom = chart("--set", "worker.priorityClassName=system-node-critical,worker.te
 worker = pod(custom, "k8shark-worker")
 check(worker["priorityClassName"] == "system-node-critical" && worker["terminationGracePeriodSeconds"] == 0, "missing worker overrides")
 check(!pod(custom, "k8shark-hub").key?("priorityClassName"), "worker priority class must not affect the hub")
+
+check(worker_args.call(defaults).none? { |arg| arg.include?("-budget-bytes") }, "default budgets belong to the binary")
+budgets = worker_args.call(chart("--set", "worker.budgets.pendingBytes=16777216,worker.budgets.queueBytes=67108864"))
+check(budgets.include?("--pending-budget-bytes=16777216") && budgets.include?("--queue-budget-bytes=67108864"),
+      "worker budgets must render as plain integers")
 
 json = chart("--set", "logFormat=json")
 %w[k8shark-hub k8shark-worker].each do |name|

@@ -56,6 +56,10 @@ type Options struct {
 	BodyBytes     int  // per-direction body cap (0 => DefaultBodyCaptureBytes)
 	RawBytes      int  // per-direction raw hex cap (0 => DefaultRawCaptureBytes; <0 disables raw)
 
+	// Byte budgets (0 => the config defaults), see budget.go.
+	PendingBudgetBytes int64 // request data held while awaiting replies
+	QueueBudgetBytes   int64 // entries queued for the hub
+
 	// RedactHeaders scrubs the values of well-known credential-bearing HTTP
 	// headers (authorization, cookie, ...), sensitive HTTP query params
 	// (token, api_key, ...) and RESP auth command arguments (AUTH, HELLO's
@@ -85,6 +89,9 @@ func Run(ctx context.Context, log *slog.Logger, opts Options) error {
 		opts.DemoRPS = 25
 	}
 	s := newSink(opts.HubURL, opts.HubToken, opts.Node, log)
+	if opts.QueueBudgetBytes > 0 {
+		s.queueBudget = opts.QueueBudgetBytes
+	}
 	if opts.HubCA != "" {
 		if err := s.setHubCA(opts.HubCA); err != nil {
 			return fmt.Errorf("loading --hub-ca: %w", err)

@@ -320,6 +320,21 @@ worker:
     # query-value visibility. Turn on if queries in your cluster do carry
     # unparameterized secrets in bind values.
     redactPGParams: false
+  # budgets: bytes of captured data the worker may retain, on top of the entry
+  # and connection counts it already bounds. The 0 = 32 MiB defaults are sized
+  # for the 512Mi limit below (48 MiB AF_PACKET ring + ~95 MB of reassembly
+  # pages + 64 MiB TLS queue when tls.enabled, then these two, which Go's
+  # garbage collector can transiently double). Lower the limit and these should
+  # follow; raise them only with the limit.
+  budgets:
+    # Request data held while awaiting replies. A request that does not fit is
+    # reported unpaired, and its HTTP/Redis/SQL connection stops pairing rather
+    # than risk matching a reply to the wrong request
+    # (k8shark_worker_pending_budget_drops_total on the hub's /metrics).
+    pendingBytes: 0
+    # Entries queued for the hub. Newer entries are dropped beyond it
+    # (k8shark_worker_queue_budget_drops_total).
+    queueBytes: 0
   # tls: eBPF uprobe TLS capture (hybrid layer — keeps AF_PACKET for plaintext,
   # adds OpenSSL/boringssl uprobes for HTTPS). Off by default and fully
   # additive: AF_PACKET behavior is identical either way.

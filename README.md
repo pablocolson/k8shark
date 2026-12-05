@@ -145,6 +145,24 @@ Each worker caps its connection, DNS, MongoDB and Kafka request-pairing maps
 at 100,000 keys each. When a map fills, adding a new key evicts an arbitrary
 pending entry, so some requests may go unpaired during a burst.
 
+Captured data is also bounded in bytes, 32 MiB each by default, to fit under
+the chart's 512 MiB worker limit:
+
+- `--pending-budget-bytes` (`worker.budgets.pendingBytes`) caps the request
+  data held while awaiting replies. A request that does not fit is reported as
+  `unpaired-request` with the reason `pending memory budget exhausted`. For
+  order-paired protocols (HTTP, Redis, Postgres, MySQL) the whole connection
+  stops pairing, so that a reply is never matched to the wrong request.
+- `--queue-budget-bytes` (`worker.budgets.queueBytes`) caps entries waiting for
+  the hub. Like a full queue, it drops the newest entry.
+
+The hub's `/metrics` reports each worker's high-water marks and refusals:
+`k8shark_worker_pending_bytes_high_water`,
+`k8shark_worker_pending_budget_drops_total`,
+`k8shark_worker_queue_bytes_high_water` and
+`k8shark_worker_queue_budget_drops_total` (the byte-budget share of
+`k8shark_worker_dropped_total`). `/api/workers` carries the same values.
+
 Hub flags of note: `--buffer` (in-memory entry ring size), `--buffer-bytes` (serialized JSON history budget; not RSS), `--api-token`
 (require a bearer token on `/api` and the WebSocket endpoints; also read from
 `$K8SHARK_API_TOKEN`), `--worker-token` / `--admin-token` (distinct
@@ -180,6 +198,7 @@ verify a private-CA cert on its `wss://` hub connection).
 | `worker.privileged` | `true` | AF_PACKET needs elevated privileges + host network. |
 | `worker.valkeyPorts` / `worker.amqpPorts` | `[]` | Extra RESP/AMQP ports beyond the 6379/5672 defaults. |
 | `worker.memcachedPorts` | `[]` | Extra Memcached text ports beyond the 11211 default (`--memcached-ports`). |
+| `worker.budgets.pendingBytes` / `worker.budgets.queueBytes` | `0` (32 MiB each) | Byte caps on requests awaiting a reply and on entries queued for the hub. |
 | `worker.capture.*` | see values.yaml | Per-direction body/raw capture-depth bounds + header redaction (`redactHeaders`, default on). |
 | `worker.tls.enabled` | `false` | Attach eBPF uprobes to OpenSSL/boringssl to decrypt TLS traffic. Needs `hostPID` + `BPF`/`PERFMON`/`SYS_ADMIN`/`SYS_RESOURCE`/`SYS_PTRACE` and a node with BTF. |
 | `worker.tls.goTLS` | `false` | Go `crypto/tls` uprobes — not implemented yet. |

@@ -212,6 +212,7 @@ func (p *pipeline) takeRedisPending(key connTuple, pr *pendingReq) string {
 	}
 	cs.reqs[0] = nil
 	cs.reqs = cs.reqs[1:]
+	p.releasePendingLocked(&pr.charge)
 	return ""
 }
 

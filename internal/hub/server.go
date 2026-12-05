@@ -483,6 +483,12 @@ type workerInfo struct {
 	TLSLagDrops    uint64    `json:"tlsLagDrops"`   // eBPF TLS streams truncated after a backpressure drop
 	TCPLossEvents  uint64    `json:"tcpLossEvents"` // AF_PACKET TCP directions truncated after a lost segment (FIFO desync guard)
 	TLSBudgetDrops uint64    `json:"tlsBudgetDrops,omitempty"`
+
+	// Byte budgets, see api.WorkerStats.
+	PendingBytesHighWater uint64 `json:"pendingBytesHighWater,omitempty"`
+	PendingBudgetDrops    uint64 `json:"pendingBudgetDrops,omitempty"`
+	QueueBytesHighWater   uint64 `json:"queueBytesHighWater,omitempty"`
+	QueueBudgetDrops      uint64 `json:"queueBudgetDrops,omitempty"`
 }
 
 // workerEntry is the registry's internal row. The cold fields live in info,
@@ -692,6 +698,10 @@ func (s *Server) handleWorker(w http.ResponseWriter, r *http.Request) {
 					wi.TLSLagDrops = ws.TLSLagDrops
 					wi.TLSBudgetDrops = ws.TLSBudgetDrops
 					wi.TCPLossEvents = ws.TCPLossEvents
+					wi.PendingBytesHighWater = ws.PendingBytesHighWater
+					wi.PendingBudgetDrops = ws.PendingBudgetDrops
+					wi.QueueBytesHighWater = ws.QueueBytesHighWater
+					wi.QueueBudgetDrops = ws.QueueBudgetDrops
 					wi.LastSeen = time.Now()
 				})
 			}
@@ -1916,6 +1926,24 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(&b, "# TYPE k8shark_worker_tcp_loss_events_total counter\n")
 		for _, wi := range workers {
 			fmt.Fprintf(&b, "k8shark_worker_tcp_loss_events_total{node=%q} %d\n", wi.Node, wi.TCPLossEvents)
+		}
+		for _, m := range []struct {
+			name, kind, help string
+			value            func(workerInfo) uint64
+		}{
+			{"k8shark_worker_pending_bytes_high_water", "gauge", "Most bytes of requests awaiting a reply held since the worker started.",
+				func(wi workerInfo) uint64 { return wi.PendingBytesHighWater }},
+			{"k8shark_worker_pending_budget_drops_total", "counter", "Requests refused by the pairing byte budget and reported unpaired.",
+				func(wi workerInfo) uint64 { return wi.PendingBudgetDrops }},
+			{"k8shark_worker_queue_bytes_high_water", "gauge", "Most bytes of entries queued for the hub since the worker started.",
+				func(wi workerInfo) uint64 { return wi.QueueBytesHighWater }},
+			{"k8shark_worker_queue_budget_drops_total", "counter", "Entries dropped by the sink queue byte budget (included in k8shark_worker_dropped_total).",
+				func(wi workerInfo) uint64 { return wi.QueueBudgetDrops }},
+		} {
+			fmt.Fprintf(&b, "# HELP %s %s\n# TYPE %s %s\n", m.name, m.help, m.name, m.kind)
+			for _, wi := range workers {
+				fmt.Fprintf(&b, "%s{node=%q} %d\n", m.name, wi.Node, m.value(wi))
+			}
 		}
 	}
 

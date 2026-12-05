@@ -527,6 +527,16 @@ type WorkerStats struct {
 	// rather than misparsing — and mispairing — across the hole. See
 	// internal/worker/pipeline.go lossReader.
 	TCPLossEvents uint64 `json:"tcpLossEvents,omitempty"`
+
+	// Byte budgets: the largest amounts held since the worker started, and
+	// what was refused at the cap. PendingBudgetDrops counts requests that did
+	// not fit the pairing state (each one also unpairs what its FIFO
+	// connection had queued); QueueBudgetDrops counts the part of Dropped due
+	// to the sink queue's byte budget rather than its entry count.
+	PendingBytesHighWater uint64 `json:"pendingBytesHighWater,omitempty"`
+	PendingBudgetDrops    uint64 `json:"pendingBudgetDrops,omitempty"`
+	QueueBytesHighWater   uint64 `json:"queueBytesHighWater,omitempty"`
+	QueueBudgetDrops      uint64 `json:"queueBudgetDrops,omitempty"`
 }
 
 // WindowStats is a trailing-window slice of traffic, for "current" rates as

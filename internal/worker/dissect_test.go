@@ -43,6 +43,7 @@ func drain(s *sink) []*api.Entry {
 	for {
 		select {
 		case e := <-s.ch:
+			s.dequeued(e)
 			out = append(out, e)
 		default:
 			return out

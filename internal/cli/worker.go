@@ -47,6 +47,8 @@ func workerCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&opts.RedactPGParams, "redact-pg-params", false, "replace all Postgres Bind parameter values with [REDACTED], and mask them in the raw view (all-or-nothing: bind params carry no name to redact selectively)")
 	cmd.Flags().IntVar(&opts.BodyBytes, "body-bytes", 0, "max body bytes per direction (0=default 4096)")
 	cmd.Flags().IntVar(&opts.RawBytes, "raw-bytes", 0, "max raw bytes hex-dumped per direction (0=default 2048, <0 disables)")
+	cmd.Flags().Int64Var(&opts.PendingBudgetBytes, "pending-budget-bytes", 0, "max bytes of request data held while awaiting replies; a connection that exceeds it is reported unpaired (0=default 32 MiB)")
+	cmd.Flags().Int64Var(&opts.QueueBudgetBytes, "queue-budget-bytes", 0, "max bytes of entries queued for the hub; newer entries are dropped beyond it (0=default 32 MiB)")
 	cmd.Flags().BoolVar(&opts.EnableTLS, "enable-tls", false, "attach eBPF uprobes to OpenSSL/boringssl to capture decrypted TLS traffic (linux only)")
 	cmd.Flags().BoolVar(&opts.EnableGoTLS, "enable-go-tls", false, "attach eBPF uprobes to Go crypto/tls (not yet implemented)")
 	cmd.Flags().StringVar(&opts.ProcRoot, "proc-root", "/proc", "proc filesystem root for eBPF TLS target discovery (e.g. /host/proc when bind-mounted)")

@@ -9,10 +9,13 @@ package worker
 import (
 	"bytes"
 	"compress/gzip"
+	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/pablocolson/k8shark/internal/config"
 	"github.com/pablocolson/k8shark/pkg/api"
 )
 
@@ -197,5 +200,39 @@ func BenchmarkConsumePostgres(b *testing.B) {
 		p.consumePostgres(rNet, rTr, strings.NewReader(req), true)
 		p.consumePostgres(sNet, sTr, strings.NewReader(resp), false)
 		drain(s)
+	}
+}
+
+// BenchmarkPendingWorstCase is the case the pairing byte budget exists for:
+// 100,000 connections each waiting on a request with a full 4 KiB body. It
+// reports the heap still retained by the pairing state, with the default budget
+// and with none to speak of.
+func BenchmarkPendingWorstCase(b *testing.B) {
+	for _, tc := range []struct {
+		name   string
+		budget int64
+	}{{"default-budget", config.DefaultPendingBudgetBytes}, {"unbounded", 1 << 62}} {
+		b.Run(tc.name, func(b *testing.B) {
+			var retained float64
+			for i := 0; i < b.N; i++ {
+				var before, after runtime.MemStats
+				runtime.GC()
+				runtime.ReadMemStats(&before)
+				s := newSink("", "", "n", discardLogger())
+				p := newPipeline(s, "n", "", discardLogger())
+				p.pendingBudget = tc.budget
+				for c := range 100_000 {
+					key := connTuple{synthetic: strconv.Itoa(c)}
+					p.addPairingStream(key, true)
+					p.appendPending(key, &pendingReq{req: api.Payload{Body: strings.Repeat("x", 4096)}, filled: true})
+					drain(s)
+				}
+				runtime.GC()
+				runtime.ReadMemStats(&after)
+				retained = float64(after.HeapAlloc-before.HeapAlloc) / (1 << 20)
+				runtime.KeepAlive(p)
+			}
+			b.ReportMetric(retained, "retained-MiB")
+		})
 	}
 }
