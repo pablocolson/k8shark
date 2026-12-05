@@ -611,7 +611,8 @@ func TestConsumeHTTPPairsResponseOvertakingRequestBody(t *testing.T) {
 func TestGCSweepsStaleAndKeepsFresh(t *testing.T) {
 	s := newSink("", "", "n", discardLogger())
 	p := newPipeline(s, "n", "1.2.3.4", discardLogger())
-	old := time.Now().Add(-time.Hour)
+	fresh := time.Now()
+	old := fresh.Add(-time.Hour)
 
 	// Enough entries to span several gcDeleteBatch batches.
 	const n = 3 * gcDeleteBatch
@@ -620,14 +621,16 @@ func TestGCSweepsStaleAndKeepsFresh(t *testing.T) {
 		k := "stale-" + strconv.Itoa(i)
 		p.dns[k] = &dnsPending{ts: old}
 		p.conns[k] = &connState{reqs: []*pendingReq{{ts: old}}}
+		p.mongo[k] = &mongoPending{ts: old}
 		p.kafka[k] = &kafkaPending{ts: old}
 	}
-	p.dns["fresh"] = &dnsPending{ts: time.Now()}
-	p.conns["fresh"] = &connState{reqs: []*pendingReq{{ts: time.Now()}}}
-	p.kafka["fresh"] = &kafkaPending{ts: time.Now()}
+	p.dns["fresh"] = &dnsPending{ts: fresh}
+	p.conns["fresh"] = &connState{reqs: []*pendingReq{{ts: fresh}}}
+	p.mongo["fresh"] = &mongoPending{ts: fresh}
+	p.kafka["fresh"] = &kafkaPending{ts: fresh}
 	// A connection whose oldest request is stale but which also holds a fresh
 	// one must be pruned, not deleted.
-	p.conns["mixed"] = &connState{reqs: []*pendingReq{{ts: old}, {ts: time.Now()}}}
+	p.conns["mixed"] = &connState{reqs: []*pendingReq{{ts: old}, {ts: fresh}}}
 	p.mu.Unlock()
 
 	p.gc()
@@ -637,49 +640,17 @@ func TestGCSweepsStaleAndKeepsFresh(t *testing.T) {
 	if len(p.dns) != 1 || p.dns["fresh"] == nil {
 		t.Errorf("p.dns = %d entries, want just the fresh one", len(p.dns))
 	}
+	if len(p.mongo) != 1 || p.mongo["fresh"] == nil {
+		t.Errorf("p.mongo = %d entries, want just the fresh one", len(p.mongo))
+	}
 	if len(p.kafka) != 1 || p.kafka["fresh"] == nil {
 		t.Errorf("p.kafka = %d entries, want just the fresh one", len(p.kafka))
 	}
 	if len(p.conns) != 2 || p.conns["fresh"] == nil {
 		t.Errorf("p.conns = %d entries, want fresh + mixed", len(p.conns))
 	}
-	if cs := p.conns["mixed"]; cs == nil || len(cs.reqs) != 1 {
+	if cs := p.conns["mixed"]; cs == nil || len(cs.reqs) != 1 || cs.reqs[0].ts != fresh {
 		t.Errorf("mixed conn = %+v, want its one fresh request kept", cs)
-	}
-}
-
-// TestMaxPendingCapEvicts is the p.conns/p.dns analogue of
-// TestMaxFlowsCapEvicts: a capture that only ever sees requests (or queries)
-// must not grow the pairing maps without bound between gc cycles.
-func TestMaxPendingCapEvicts(t *testing.T) {
-	orig := maxPending
-	maxPending = 4
-	defer func() { maxPending = orig }()
-
-	s := newSink("", "", "n", discardLogger())
-	p := newPipeline(s, "n", "1.2.3.4", discardLogger())
-	for i := 0; i < 20; i++ {
-		p.enqueueRequestOnly("c"+strconv.Itoa(i), api.ProtocolHTTP, api.Payload{}, api.Endpoint{}, api.Endpoint{})
-	}
-	p.mu.Lock()
-	nConns := len(p.conns)
-	// p.mongo/p.kafka are only inserted into from dissectors this file doesn't
-	// own, so their ceiling is enforced by gc's trim rather than at insert.
-	for i := 0; i < 20; i++ {
-		p.mongo["m"+strconv.Itoa(i)] = &mongoPending{ts: time.Now()}
-		p.kafka["k"+strconv.Itoa(i)] = &kafkaPending{ts: time.Now()}
-	}
-	p.mu.Unlock()
-	if nConns > maxPending {
-		t.Errorf("len(p.conns) = %d, want <= maxPending (%d)", nConns, maxPending)
-	}
-
-	p.gc()
-
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if len(p.mongo) > maxPending || len(p.kafka) > maxPending {
-		t.Errorf("after gc: mongo=%d kafka=%d, want both <= %d", len(p.mongo), len(p.kafka), maxPending)
 	}
 }
 

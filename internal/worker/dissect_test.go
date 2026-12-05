@@ -638,7 +638,7 @@ func TestDNSNXDomainDetail(t *testing.T) {
 }
 
 // dnsWire serializes a DNS message to real wire bytes via gopacket.
-func dnsWire(t *testing.T, msg *layers.DNS) []byte {
+func dnsWire(t testing.TB, msg *layers.DNS) []byte {
 	t.Helper()
 	buf := gopacket.NewSerializeBuffer()
 	if err := msg.SerializeTo(buf, gopacket.SerializeOptions{FixLengths: true}); err != nil {

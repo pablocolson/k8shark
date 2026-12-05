@@ -1,9 +1,70 @@
 package worker
 
 import (
+	"bytes"
 	"strings"
 	"testing"
+
+	"github.com/google/gopacket/layers"
 )
+
+// Requests without responses must stay within each map's cap before GC runs.
+func TestMaxPendingCapEvicts(t *testing.T) {
+	tests := []struct {
+		name    string
+		port    int
+		request func(t *testing.T, c *connID, id int) []byte
+		pending func(*pipeline) int
+	}{
+		{
+			name: "mongodb", port: mongoPort,
+			request: func(_ *testing.T, _ *connID, id int) []byte {
+				return opMsgMsg(int32(id), 0, bsonDoc(bsonStrElem("find", "users")))
+			},
+			pending: func(p *pipeline) int { return len(p.mongo) },
+		},
+		{
+			name: "kafka", port: kafkaPort,
+			request: func(_ *testing.T, _ *connID, id int) []byte {
+				return kafkaFrame(append(kafkaReqHeaderBytes(0, 7, int32(id), "producer-1"), kafkaProduceReqBody("orders")...))
+			},
+			pending: func(p *pipeline) int { return len(p.kafka) },
+		},
+		{
+			name: "dns", port: dnsPort,
+			request: func(t *testing.T, _ *connID, id int) []byte {
+				query := dnsWire(t, &layers.DNS{ID: uint16(id), RD: true, Questions: []layers.DNSQuestion{
+					{Name: []byte("a.local"), Type: layers.DNSTypeA, Class: layers.DNSClassIN},
+				}})
+				return dnsTCPFrame(query)
+			},
+			pending: func(p *pipeline) int { return len(p.dns) },
+		},
+		{
+			name: "http", port: 80,
+			request: func(_ *testing.T, c *connID, id int) []byte {
+				c.srcPort += id
+				return []byte("GET /health HTTP/1.1\r\nHost: x\r\n\r\n")
+			},
+			pending: func(p *pipeline) int { return len(p.conns) },
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := newSink("", "", "n", discardLogger())
+			p := newPipeline(s, "n", "1.2.3.4", discardLogger())
+			p.maxPending = 4
+			for id := 1; id <= 20; id++ {
+				c := connID{srcIP: "10.0.0.1", dstIP: "10.0.0.2", srcPort: 40000, dstPort: tt.port}
+				req := tt.request(t, &c, id)
+				p.consumeStreamID(c, bytes.NewReader(req))
+				if got, want := tt.pending(p), min(id, p.maxPending); got != want {
+					t.Fatalf("after %d requests, pending = %d, want %d", id, got, want)
+				}
+			}
+		})
+	}
+}
 
 // DIS-14: one simple Query holding three statements gets three
 // CommandCompletes but has one request slot. They must coalesce into one
