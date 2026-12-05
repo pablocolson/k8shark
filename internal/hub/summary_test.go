@@ -152,7 +152,10 @@ func TestTimeline(t *testing.T) {
 		e(-time.Minute, "success"),
 		e(10*time.Minute, "success"),
 	}
-	buckets := timeline(entries, base, base.Add(2*time.Minute), time.Minute)
+	buckets, seconds := timeline(entries, base, base.Add(2*time.Minute), time.Minute)
+	if seconds != 60 {
+		t.Fatalf("effective width = %d, want 60", seconds)
+	}
 	if len(buckets) != 3 {
 		t.Fatalf("got %d buckets, want 3", len(buckets))
 	}
@@ -166,10 +169,12 @@ func TestTimeline(t *testing.T) {
 		t.Errorf("bucket[2] entries = %d, want 0 (zero-filled)", buckets[2].Entries)
 	}
 
-	// A pathologically small bucket over a huge range is truncated, not OOM.
-	huge := timeline(nil, base, base.Add(24*time.Hour), time.Second)
-	if len(huge) != maxTimelineBuckets {
-		t.Errorf("got %d buckets, want cap %d", len(huge), maxTimelineBuckets)
+	// A tiny requested bucket coarsens without dropping the oldest bucket.
+	until := base.Add(24 * time.Hour)
+	huge, seconds := timeline(entries, base, until, time.Second)
+	if seconds <= 1 || len(huge) > maxTimelineBuckets || huge[0].Start.After(base) ||
+		huge[len(huge)-1].Start.Add(time.Duration(seconds)*time.Second).Before(until) {
+		t.Fatalf("got %d buckets × %ds, want bounded coverage of %s through %s", len(huge), seconds, base, until)
 	}
 }
 
@@ -229,5 +234,26 @@ func TestHandleSummaryRanksBeforeLimit(t *testing.T) {
 				t.Fatalf("unexpected summary: %+v", got)
 			}
 		})
+	}
+}
+
+func TestHandleTimelineCoarsensAcrossWholeWindow(t *testing.T) {
+	s := New(discardLogger(), Options{})
+	for _, ts := range []int64{1000, 1500, 87400} {
+		s.store.add(mkEntry(time.Unix(ts, 0), api.ProtocolHTTP, "error", 1, api.Endpoint{}, api.Endpoint{}))
+	}
+	rec := httptest.NewRecorder()
+	s.handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet,
+		"/api/timeline?since=1000&until=87400&bucket=1", nil))
+	var got struct {
+		BucketSeconds int64
+		Buckets       []TimelineBucket
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); rec.Code != http.StatusOK || err != nil {
+		t.Fatalf("status = %d, decode = %v", rec.Code, err)
+	}
+	if got.BucketSeconds <= 1 || len(got.Buckets) > maxTimelineBuckets || len(got.Buckets) == 0 ||
+		got.Buckets[0].Errors != 1 || got.Buckets[len(got.Buckets)-1].Errors != 1 || rec.Body.Len() > 100_000 {
+		t.Fatalf("unexpected timeline: %d buckets × %ds, %d bytes", len(got.Buckets), got.BucketSeconds, rec.Body.Len())
 	}
 }

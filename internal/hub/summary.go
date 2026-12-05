@@ -43,9 +43,9 @@ type TimelineBucket struct {
 	Warnings int64     `json:"warnings"`
 }
 
-// maxTimelineBuckets bounds the /api/timeline response so a tiny bucket over a
-// huge range can't build an enormous slice.
-const maxTimelineBuckets = 1000
+// A compact timeline of this many buckets fits in the MCP text budget even
+// with 19-digit counts in every row.
+const maxTimelineBuckets = 750
 
 // validGroupBy reports whether key is usable with summarize: one of the
 // built-in grouping keys, or any real IFL field.
@@ -214,28 +214,31 @@ func percentile(sorted []int64, p int) int64 {
 	return sorted[rank-1]
 }
 
-// timeline buckets entries into fixed steps across [since, until], zero-filled
-// so gaps are visible. The range is truncated (oldest first) if it would
-// exceed maxTimelineBuckets.
-func timeline(entries []*api.Entry, since, until time.Time, bucket time.Duration) []TimelineBucket {
-	start := since.Truncate(bucket)
-	n := int(until.Sub(start)/bucket) + 1
-	if n < 1 {
-		n = 1
-	}
+// timeline buckets entries into fixed steps across [since, until]. Enlarge
+// the bucket width if needed to keep the whole range within the result cap.
+func timeline(entries []*api.Entry, since, until time.Time, requested time.Duration) ([]TimelineBucket, int64) {
+	bucket := int64(requested / time.Second)
+	start := since.UTC().Truncate(requested)
+	n := (until.Unix()-start.Unix())/bucket + 1
 	if n > maxTimelineBuckets {
-		start = start.Add(time.Duration(n-maxTimelineBuckets) * bucket)
-		n = maxTimelineBuckets
+		span := until.Unix() - since.Unix()
+		bucket *= span/(bucket*(maxTimelineBuckets-1)) + 1
+		start = since.UTC().Truncate(time.Duration(bucket) * time.Second)
+		n = (until.Unix()-start.Unix())/bucket + 1
+	}
+	if start.Year() < 0 {
+		start = time.Date(0, time.January, 1, 0, 0, 0, 0, time.UTC)
+		n = (until.Unix()-start.Unix())/bucket + 1
 	}
 	buckets := make([]TimelineBucket, n)
 	for i := range buckets {
-		buckets[i].Start = start.Add(time.Duration(i) * bucket)
+		buckets[i].Start = time.Unix(start.Unix()+int64(i)*bucket, 0).UTC()
 	}
 	for _, e := range entries {
-		if e.Timestamp.Before(start) || e.Timestamp.After(until) {
+		if e.Timestamp.Before(since) || e.Timestamp.After(until) {
 			continue
 		}
-		i := int(e.Timestamp.Sub(start) / bucket)
+		i := (e.Timestamp.Unix() - start.Unix()) / bucket
 		if i < 0 || i >= n {
 			continue
 		}
@@ -247,5 +250,5 @@ func timeline(entries []*api.Entry, since, until time.Time, bucket time.Duration
 			buckets[i].Warnings++
 		}
 	}
-	return buckets
+	return buckets, bucket
 }

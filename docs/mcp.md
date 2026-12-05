@@ -76,21 +76,33 @@ generates one by default), pass it with `--hub-token` or the
 | `get_stats` | Current totals: entries/sec, per-protocol and per-status counts, workers. |
 | `get_traffic_summary` | Aggregates per workload/namespace/field: volume, error rate, p50/p95/max latency. See how group counts work below. |
 | `get_service_graph` | Directed service dependencies, busiest first. `/api/graph` and the tool default to 50 edges (`limit` clamped to 1–500) and return `totalEdges` before the limit and `truncated` when edges were omitted. |
-| `get_timeline` | Bucketed entries/errors/warnings over a time window. |
+| `get_timeline` | Bucketed entries/errors/warnings over a time window, with the effective bucket width. |
 | `diff_traffic` | What changed between two time windows (volume, error-rate, p95 deltas per group). |
 | `find_error_clusters` | Error/warning entries grouped by signature, with example entry IDs. |
-| `list_entries` | Filtered entries (IFL filter, since/until, sort, `before_seq` pagination). |
-| `get_entry` | One entry's full detail: headers, bodies, timings, L4 metadata. |
+| `list_entries` | Filtered entries with newest or slowest ordering and cursor pagination. |
+| `get_entry` | One entry's summary, or captured headers, bodies and raw samples with `detail=full`. |
 | `get_workers` | Per-node capture status: ring drops, TLS capture, paused state. |
 | `list_filter_fields` | The IFL field catalog (call before writing non-trivial filters). |
 | `list_namespaces`, `list_workloads` | Observed namespaces/workloads to scope filters. |
 | `start_pcap` (`export_pcap`) | Exports buffered traffic as a synthesized PCAP. Available only with `--allow-capture`. Returns the path to `k8shark/captures/latest.pcap` in the user's cache; copy it elsewhere to keep it before another export replaces it. |
 
-All tools except `start_pcap` are annotated `readOnlyHint: true`, so clients
-that understand annotations can auto-approve them. Oversized JSON results
-return a structured tool error rather than partial JSON. Plain-text payloads
-over 100 KB get a truncation notice; `list_entries` pages with `before_seq`
-when a page is full.
+All tools except `start_pcap` advertise `readOnlyHint: true`. Unknown
+arguments, mistyped values and invalid enum values return a tool error. The
+text payload is capped at 100 KB, and JSON results that cannot fit return a
+tool error. Sessions negotiating MCP 2025-06-18 or 2025-11-25 also receive
+`outputSchema` in tool definitions and `structuredContent` on successful calls.
+
+`list_entries` defaults to 20 entries and accepts limits up to 200. Its result
+is an object with `entries`, `nextCursor`, and `truncated`. When more entries
+remain, pass `nextCursor` as `cursor` with the original sort, filter and time
+bounds. A page may end early to respect the byte cap. An individual record
+too large for an empty page uses shorter previews and sets
+`previewTruncated`. For newest-first queries, the earlier numeric
+`before_seq` argument is still available. `sort=slowest` ranks by
+`elapsedMs` descending, breaking ties by descending sequence.
+
+The hub increases `get_timeline`'s bucket width when needed to fit the full
+time range. Use the returned `bucketSeconds` for the effective width.
 
 For `/api/summary` and `get_traffic_summary`, `total` counts each matching
 entry once. With `groupCountMode: "distinctEndpoints"` (workload or namespace),
