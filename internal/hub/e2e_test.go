@@ -147,6 +147,40 @@ func TestE2EHTTPStreamCompletionReplacesRowAndUpdatesLiveFilters(t *testing.T) {
 	}
 }
 
+func TestWorkerHandshakeRejectsInvalidSequence(t *testing.T) {
+	tests := map[string][]api.Envelope{
+		"missing node":       {{Type: api.MsgHello, Hello: &api.Hello{}}},
+		"entry before hello": {{Type: api.MsgEntry, Entry: httpEntry("fixture")}},
+		"stats before hello": {{Type: api.MsgWorkerStats, WorkerStats: &api.WorkerStats{Node: "node-a"}}},
+		"repeated hello": {
+			{Type: api.MsgHello, Hello: &api.Hello{Node: "node-a"}},
+			{Type: api.MsgHello, Hello: &api.Hello{Node: "node-a"}},
+		},
+	}
+	for name, frames := range tests {
+		t.Run(name, func(t *testing.T) {
+			s := New(discardLogger(), Options{})
+			ts := httptest.NewServer(s.handler())
+			defer ts.Close()
+			c := dialWS(t, wsURL(ts.URL, "/ws/worker"), nil)
+			defer c.Close()
+			for _, frame := range frames {
+				writeEnvelope(t, c, frame)
+			}
+			_ = c.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+			if _, _, err := c.ReadMessage(); !websocket.IsCloseError(err, websocket.ClosePolicyViolation) {
+				t.Fatalf("read = %v, want WebSocket policy violation", err)
+			}
+			waitFor(t, func() bool { return atomic.LoadInt32(&s.workerCount) == 0 }, "worker handler to unregister")
+			for _, row := range s.workerSnapshot() {
+				if row.Connected {
+					t.Errorf("worker %q still connected after rejection", row.Node)
+				}
+			}
+		})
+	}
+}
+
 func TestWorkerReconnectKeepsReplacementConnected(t *testing.T) {
 	s := New(discardLogger(), Options{})
 	ts := httptest.NewServer(s.handler())

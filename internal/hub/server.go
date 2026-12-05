@@ -607,9 +607,10 @@ func (s *Server) handleWorker(w http.ResponseWriter, r *http.Request) {
 	// drains it concurrently with the read loop below so a command can go
 	// out at any time without waiting on (or blocking) message reads.
 	send := make(chan []byte, 8)
-	go s.workerWriter(conn, send)
+	done := make(chan struct{})
+	go s.workerWriter(conn, send, done)
 
-	node := "unknown"
+	node := ""
 	// row is this connection's registry row, resolved once at hello so the
 	// per-entry bookkeeping below is two atomic stores rather than a map
 	// lookup under a global mutex. nil until hello arrives (a pre-hello
@@ -618,14 +619,12 @@ func (s *Server) handleWorker(w http.ResponseWriter, r *http.Request) {
 	defer func() {
 		s.wmu.Lock()
 		// A reconnect may already own the channel and registry status.
-		if s.workerConns[node] == send {
+		if row != nil && s.workerConns[node] == send {
 			delete(s.workerConns, node)
-			if row != nil {
-				row.info.Connected = false
-			}
+			row.info.Connected = false
 		}
 		s.wmu.Unlock()
-		close(send)
+		close(done)
 	}()
 	for {
 		_, data, err := conn.ReadMessage()
@@ -637,25 +636,28 @@ func (s *Server) handleWorker(w http.ResponseWriter, r *http.Request) {
 		if err := json.Unmarshal(data, &env); err != nil {
 			continue
 		}
+		if row == nil && (env.Type != api.MsgHello || env.Hello == nil || !validWorkerNode(env.Hello.Node)) ||
+			row != nil && env.Type == api.MsgHello {
+			_ = conn.WriteControl(websocket.CloseMessage,
+				websocket.FormatCloseMessage(websocket.ClosePolicyViolation, "expected exactly one valid worker hello first"),
+				time.Now().Add(time.Second))
+			return
+		}
 		switch env.Type {
 		case api.MsgHello:
-			if env.Hello != nil {
-				node = env.Hello.Node
-				version := env.Hello.Version
-				s.log.Info("worker connected", "node", node, "version", version)
-				now := time.Now()
-				s.wmu.Lock()
-				row = s.workerRowLocked(node)
-				if row != nil {
-					row.info.Version = version
-					row.info.Connected = true
-					row.info.CaptureLive = false // wait for this connection's first report
-					row.info.ConnectedAt = now
-					row.info.LastSeen = now
-				}
-				s.workerConns[node] = send
-				s.wmu.Unlock()
-			}
+			node = env.Hello.Node
+			version := env.Hello.Version
+			s.log.Info("worker connected", "node", node, "version", version)
+			now := time.Now()
+			s.wmu.Lock()
+			row = s.workerRowLocked(node)
+			row.info.Version = version
+			row.info.Connected = true
+			row.info.CaptureLive = false // wait for this connection's first report
+			row.info.ConnectedAt = now
+			row.info.LastSeen = now
+			s.workerConns[node] = send
+			s.wmu.Unlock()
 		case api.MsgEntry:
 			if env.Entry != nil {
 				s.ingest(env.Entry)
@@ -681,7 +683,9 @@ func (s *Server) handleWorker(w http.ResponseWriter, r *http.Request) {
 			}
 		case api.MsgWorkerStats:
 			if ws := env.WorkerStats; ws != nil {
-				s.workerUpdate(node, func(wi *workerInfo) {
+				s.wmu.Lock()
+				if s.workerConns[node] == send {
+					wi := &row.info
 					wi.Dropped = ws.Dropped
 					wi.CaptureLive = ws.CaptureLive
 					wi.CaptureTLS = ws.CaptureTLS
@@ -693,19 +697,37 @@ func (s *Server) handleWorker(w http.ResponseWriter, r *http.Request) {
 					wi.TLSBudgetDrops = ws.TLSBudgetDrops
 					wi.TCPLossEvents = ws.TCPLossEvents
 					wi.LastSeen = time.Now()
-				})
+				}
+				s.wmu.Unlock()
 			}
 		}
 	}
 }
 
-// workerWriter drains send to conn until the channel closes (worker
-// disconnected) or a write fails (dead connection — the read loop's next
-// ReadMessage will notice and tear things down).
-func (s *Server) workerWriter(conn *websocket.Conn, send chan []byte) {
-	for b := range send {
-		if err := conn.WriteMessage(websocket.TextMessage, b); err != nil {
+func validWorkerNode(node string) bool {
+	if node == "" || node == "unknown" || len(node) > 253 {
+		return false
+	}
+	for _, c := range node {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '.' || c == '-' || c == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+// Only done is closed: dispatch can never send on a closed command channel.
+func (s *Server) workerWriter(conn *websocket.Conn, send <-chan []byte, done <-chan struct{}) {
+	for {
+		select {
+		case <-done:
 			return
+		case b := <-send:
+			_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+			if err := conn.WriteMessage(websocket.TextMessage, b); err != nil {
+				_ = conn.Close()
+				return
+			}
 		}
 	}
 }
