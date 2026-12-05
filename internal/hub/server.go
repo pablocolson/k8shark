@@ -1681,14 +1681,21 @@ func (s *Server) handleTimeline(w http.ResponseWriter, r *http.Request) {
 	writeCachedJSON(w, body)
 }
 
-// handleGraph serves GET /api/graph?filter=&since=&until=&focus=&limit=, aggregating
+// handleGraph serves GET /api/graph?filter=&since=&until=&focus=&limit=&rank=&exactFocus=, aggregating
 // the buffered entries into the service call graph: one directed src→dst edge
 // per node pair with counts, error/warning totals and latency percentiles.
 // focus restricts to edges touching one service, matched against either
-// endpoint's workload, name, or namespace-qualified node label. See
-// serviceGraph (graph.go).
+// endpoint's workload, name, or node label (only node labels with exactFocus=true).
+// rank defaults to volume and is applied before the edge cap.
 func (s *Server) handleGraph(w http.ResponseWriter, r *http.Request) {
 	query := r.URL.Query()
+	rank := query.Get("rank")
+	switch rank {
+	case "", "volume", "errors", "p95":
+	default:
+		http.Error(w, "rank must be volume, errors or p95", http.StatusBadRequest)
+		return
+	}
 	limit := defaultGraphLimit
 	if v := query.Get("limit"); v != "" {
 		n, err := strconv.Atoi(v)
@@ -1706,7 +1713,7 @@ func (s *Server) handleGraph(w http.ResponseWriter, r *http.Request) {
 	key := "graph:" + r.URL.RequestURI()
 	body, err := s.cachedAgg(key, func() ([]byte, error) {
 		entries := s.store.recent(s.store.capacity, pred)
-		edges := serviceGraph(entries, query.Get("focus"))
+		edges := serviceGraph(entries, query.Get("focus"), rank, query.Get("exactFocus") == "true")
 		return json.Marshal(graphResponse{
 			Edges: edges[:min(len(edges), limit)], TotalEdges: len(edges), Truncated: len(edges) > limit,
 		})

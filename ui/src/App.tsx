@@ -23,6 +23,7 @@ type View = "list" | "map" | "top" | "policies" | "namespaces";
 // parseView maps the ?view= query param to a View, defaulting to the list.
 function parseView(search: string): View {
   const v = new URLSearchParams(search).get("view");
+  if (v === null && new URLSearchParams(search).get("focus")) return "map";
   return v === "map" || v === "top" || v === "policies" || v === "namespaces" ? v : "list";
 }
 
@@ -36,6 +37,7 @@ export function App() {
   const [previousQuery, setPreviousQuery] = useState<IncidentQuery | null>(null);
   const filter = useMemo(() => effectiveFilter(base, chips), [base, chips]);
   const [view, setView] = useState<View>(() => parseView(location.search));
+  const [mapFocus, setMapFocus] = useState(() => new URLSearchParams(location.search).get("focus") ?? "");
   const [slowest, setSlowest] = useState(() => new URLSearchParams(location.search).get("sort") === "elapsedMs");
   const ranked = view === "list" && slowest;
   const hub = useHub(filter, range, ranked);
@@ -156,7 +158,8 @@ export function App() {
   // bookmarkable and shareable, without piling up history entries.
   useEffect(() => {
     const params = incidentParams(query);
-    if (view !== "list") params.set("view", view);
+    if (view !== "list" || mapFocus) params.set("view", view);
+    if (mapFocus) params.set("focus", mapFocus);
     if (ranked) {
       params.set("sort", "elapsedMs");
       params.set("order", "desc");
@@ -165,7 +168,7 @@ export function App() {
     if (id) params.set("entry", id);
     const qs = params.toString();
     history.replaceState(null, "", qs ? `${location.pathname}?${qs}` : location.pathname);
-  }, [query, view, ranked, selected, pendingEntry]);
+  }, [query, view, mapFocus, ranked, selected, pendingEntry]);
 
   const activeProto = chips.find((chip) => chip.kind === "protocol")?.value;
   const activeStatus = chips.find((chip) => chip.kind === "status")?.value;
@@ -360,9 +363,10 @@ export function App() {
         </div>
       ) : view === "map" ? (
         <div className="main">
-          {range && (hub.loadingRange || hub.requestError)
+          {!mapFocus && range && (hub.loadingRange || hub.requestError)
             ? <div className="map-empty">{emptyState}</div>
-            : <ServiceMap entries={hub.entries} fixedRange={!!range} onNodeClick={applyClauseAndShowList} />}
+            : <ServiceMap entries={hub.entries} filter={filter} range={range} focus={mapFocus}
+                onFocus={setMapFocus} onApply={applyClauseAndShowList} />}
         </div>
       ) : view === "policies" ? (
         <div className="main">

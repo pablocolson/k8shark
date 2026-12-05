@@ -1,13 +1,13 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { Entry, Endpoint } from "../types";
-import { endpointClause } from "../iflClause";
+import type { HistoricalRange } from "../query";
+import { useGraph, type GraphRank } from "../useGraph";
+import { GraphEdges } from "./GraphEdges";
 
 interface Node {
   id: string;
   label: string;
   ns: string;
-  name?: string;
-  ip: string;
   x: number;
   y: number;
   inCount: number;
@@ -19,7 +19,8 @@ interface Edge {
   to: string;
   count: number;
   errors: number;
-  totalLatencyMs: number;
+  totalLatencyMs?: number;
+  p95Ms?: number;
 }
 
 interface Tooltip {
@@ -45,102 +46,74 @@ const NODE_R = 22;
 const REBUILD_INTERVAL_MS = 500;
 
 function nodeId(ep: Endpoint): string {
-  return ep.name ? (ep.namespace ? `${ep.name}.${ep.namespace}` : ep.name) : ep.ip;
+  const label = ep.workload || ep.name || ep.ip;
+  return label && ep.namespace ? `${ep.namespace}/${label}` : label;
 }
 
-// Build a node/edge graph from the most recent `window` entries and lay nodes
-// out on a ring, grouped by namespace so same-namespace services sit next to
-// each other instead of scattering randomly. Intentionally dependency-free
-// (no d3).
-//
-// This is the one genuinely hot loop in the front (up to 3000 entries per
-// rebuild), so it avoids per-entry garbage: an index loop rather than
-// entries.slice(0, window) (which copied the whole window every time), and a
-// two-level from→to→edge Map rather than a `${from}→${to}` template-literal
-// key (which allocated and hashed a string per entry). maxCount is folded in
-// here too — it was Math.max(1, ...edges.map(e => e.count)) at the call site,
-// which is both a second pass and a spread that blows the argument limit (and
-// the stack) once a busy cluster produces tens of thousands of distinct edges.
-function buildGraph(entries: Entry[], window: number): { nodes: Node[]; edges: Edge[]; maxCount: number } {
-  const nodeMap = new Map<
-    string,
-    { ns: string; name?: string; ip: string; inCount: number; outCount: number; errIn: number }
-  >();
+// Keep the overview's rolling window on the client. A nested map avoids
+// allocating compound keys in the per-entry loop.
+function buildOverview(entries: Entry[], window: number): Edge[] {
   const edgeMap = new Map<string, Map<string, Edge>>();
-
-  const touch = (ep: Endpoint) => {
-    const id = nodeId(ep);
-    let n = nodeMap.get(id);
-    if (!n) {
-      n = { ns: ep.namespace ?? "", name: ep.name, ip: ep.ip, inCount: 0, outCount: 0, errIn: 0 };
-      nodeMap.set(id, n);
-    }
-    return { id, n };
-  };
-
   const count = Math.min(entries.length, window);
   for (let i = 0; i < count; i++) {
     const e = entries[i];
-    const { id: s, n: sn } = touch(e.src);
-    const { id: d, n: dn } = touch(e.dst);
-    const isError = e.status === "error";
-    sn.outCount++;
-    dn.inCount++;
-    if (isError) dn.errIn++;
-
-    let outEdges = edgeMap.get(s);
+    const from = nodeId(e.src);
+    const to = nodeId(e.dst);
+    if (!from || !to) continue;
+    let outEdges = edgeMap.get(from);
     if (!outEdges) {
       outEdges = new Map();
-      edgeMap.set(s, outEdges);
+      edgeMap.set(from, outEdges);
     }
-    let edge = outEdges.get(d);
+    let edge = outEdges.get(to);
     if (!edge) {
-      edge = { from: s, to: d, count: 0, errors: 0, totalLatencyMs: 0 };
-      outEdges.set(d, edge);
+      edge = { from, to, count: 0, errors: 0, totalLatencyMs: 0 };
+      outEdges.set(to, edge);
     }
     edge.count++;
-    edge.totalLatencyMs += e.elapsedMs;
-    if (isError) edge.errors++;
+    edge.totalLatencyMs! += e.elapsedMs;
+    if (e.status === "error") edge.errors++;
   }
 
-  // Group by namespace (then id) so the ring reads as clusters, not a
-  // shuffled hairball, once there are more than a handful of services.
-  const ids = [...nodeMap.keys()].sort((a, b) => {
-    const na = nodeMap.get(a)!.ns;
-    const nb = nodeMap.get(b)!.ns;
-    return na !== nb ? na.localeCompare(nb) : a.localeCompare(b);
-  });
+  return [...edgeMap.values()].flatMap((edges) => [...edges.values()]);
+}
 
-  const cx = 480;
-  const cy = 320;
-  const r = Math.min(280, 100 + ids.length * 14);
-  const nodes: Node[] = ids.map((id, i) => {
-    const a = (i / Math.max(ids.length, 1)) * Math.PI * 2 - Math.PI / 2;
-    const nm = nodeMap.get(id)!;
-    return {
-      id,
-      label: id,
-      ns: nm.ns,
-      name: nm.name,
-      ip: nm.ip,
-      x: cx + r * Math.cos(a),
-      y: cy + r * Math.sin(a),
-      inCount: nm.inCount,
-      outCount: nm.outCount,
-      errIn: nm.errIn,
-    };
-  });
-
-  const edges: Edge[] = [];
-  let maxCount = 1;
-  for (const outEdges of edgeMap.values()) {
-    for (const edge of outEdges.values()) {
-      edges.push(edge);
-      if (edge.count > maxCount) maxCount = edge.count;
+function layoutGraph(edges: Edge[], focus: string) {
+  const nodes = new Map<string, Node>();
+  const touch = (id: string) => {
+    let node = nodes.get(id);
+    if (!node) {
+      const slash = id.indexOf("/");
+      const ns = slash < 0 ? "" : id.slice(0, slash);
+      const label = ns && !focus ? `${id.slice(slash + 1)}.${ns}` : id;
+      node = { id, label, ns, x: 0, y: 0, inCount: 0, outCount: 0, errIn: 0 };
+      nodes.set(id, node);
     }
+    return node;
+  };
+  let maxCount = 1;
+  for (const edge of edges) {
+    touch(edge.from).outCount += edge.count;
+    const dst = touch(edge.to);
+    dst.inCount += edge.count;
+    dst.errIn += edge.errors;
+    maxCount = Math.max(maxCount, edge.count);
   }
 
-  return { nodes, edges, maxCount };
+  const sorted = [...nodes.values()].sort((a, b) => a.ns.localeCompare(b.ns) || a.id.localeCompare(b.id));
+  const neighbors = sorted.filter((n) => n.id !== focus);
+  const radius = Math.min(280, 100 + neighbors.length * 14);
+  neighbors.forEach((node, i) => {
+    const angle = (i / neighbors.length) * Math.PI * 2 - Math.PI / 2;
+    node.x = 480 + radius * Math.cos(angle);
+    node.y = 320 + radius * Math.sin(angle);
+  });
+  const center = nodes.get(focus);
+  if (center) {
+    center.x = 480;
+    center.y = 320;
+  }
+  return { nodes: sorted, pos: nodes, maxCount };
 }
 
 const NS_COLORS = ["#4aa8ff", "#b07cff", "#37c98b", "#ffb454", "#ff6b6b", "#22d3ee"];
@@ -160,42 +133,48 @@ function loopPath(x: number, y: number): string {
 
 export function ServiceMap({
   entries,
-  onNodeClick,
-  fixedRange = false,
+  filter = "",
+  range = null,
+  focus = "",
+  onFocus,
+  onApply,
 }: {
   entries: Entry[];
-  fixedRange?: boolean;
-  onNodeClick?: (clause: string) => void;
+  filter?: string;
+  range?: HistoricalRange | null;
+  focus?: string;
+  onFocus?: (node: string) => void;
+  onApply?: (clause: string) => void;
 }) {
+  const fixedRange = range !== null;
   const [windowSize, setWindowSize] = useState<number>(800);
+  const [rank, setRank] = useState<GraphRank>("volume");
+  const result = useGraph(focus, filter, range, rank);
 
-  // The graph is rebuilt from entriesRef on a tick, not from the `entries`
-  // prop identity — see REBUILD_INTERVAL_MS. The ref is written during render
-  // so the next tick always aggregates the latest buffer; builtFromRef records
-  // which buffer the current graph came from, so an idle stream ticks without
-  // churning state (and through it the whole SVG) for an identical graph.
   const entriesRef = useRef(entries);
   entriesRef.current = entries;
   const builtFromRef = useRef<Entry[] | null>(null);
   const [rebuildTick, setRebuildTick] = useState(0);
 
   useEffect(() => {
-    if (fixedRange) return;
+    if (fixedRange || focus) return;
     const id = setInterval(() => {
       if (entriesRef.current !== builtFromRef.current) setRebuildTick((t) => t + 1);
     }, REBUILD_INTERVAL_MS);
     return () => clearInterval(id);
-  }, [fixedRange]);
+  }, [fixedRange, focus]);
 
-  const snapshot = fixedRange ? entries : null;
-  const { nodes, edges, maxCount } = useMemo(() => {
+  const snapshot = fixedRange && !focus ? entries : null;
+  const serverEdges = result?.data?.edges;
+  const { nodes, edges, pos, maxCount } = useMemo(() => {
+    const edges = focus
+      ? (serverEdges ?? []).map(({ src, dst, count, errors, p95Ms }) => ({ from: src, to: dst, count, errors, p95Ms }))
+      : buildOverview(entriesRef.current, snapshot ? snapshot.length : windowSize);
     builtFromRef.current = entriesRef.current;
-    return snapshot ? buildGraph(snapshot, snapshot.length) : buildGraph(entriesRef.current, windowSize);
-    // rebuildTick is the whole point: it, not the entries identity, is what
-    // paces the (expensive) re-aggregation. A window change rebuilds at once.
+    return { edges, ...layoutGraph(edges, focus) };
+    // rebuildTick paces the aggregation of live entries.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [rebuildTick, snapshot, windowSize]);
-  const pos = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes]);
+  }, [rebuildTick, snapshot, windowSize, focus, serverEdges]);
 
   const nsList = useMemo(() => [...new Set(nodes.map((n) => n.ns))].sort(), [nodes]);
 
@@ -204,6 +183,25 @@ export function ServiceMap({
   const svgRef = useRef<SVGSVGElement>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
   const dragRef = useRef<{ x: number; y: number } | null>(null);
+  const rankRef = useRef<HTMLSelectElement>(null);
+  const mapRef = useRef<HTMLDivElement>(null);
+  const moveFocus = useRef(false);
+
+  useEffect(() => {
+    if (!moveFocus.current) return;
+    moveFocus.current = false;
+    (focus ? rankRef.current : mapRef.current)?.focus();
+  }, [focus]);
+
+  const focusNode = useCallback((node: string) => {
+    if (!onFocus || node === focus) return;
+    moveFocus.current = true;
+    setHover(null);
+    setVb(VB_DEFAULT);
+    onFocus(node);
+  }, [focus, onFocus]);
+
+  const hasNodes = nodes.length > 0;
 
   // Wheel-to-zoom, anchored on the cursor. Attached as a native (non-passive)
   // listener since React's synthetic onWheel is passive by default and can't
@@ -227,7 +225,7 @@ export function ServiceMap({
     };
     el.addEventListener("wheel", onWheelNative, { passive: false });
     return () => el.removeEventListener("wheel", onWheelNative);
-  }, []);
+  }, [hasNodes]);
 
   const onMouseDown = (e: React.MouseEvent<SVGSVGElement>) => {
     dragRef.current = { x: e.clientX, y: e.clientY };
@@ -254,14 +252,25 @@ export function ServiceMap({
   }, []);
   const hideTooltip = useCallback(() => setHover(null), []);
 
-  if (nodes.length === 0) {
+  if (!hasNodes && !focus) {
     return <div className="map-empty">{fixedRange ? "No traffic in this range." : "No traffic yet — the service map builds itself from live flows."}</div>;
   }
 
   return (
-    <div className="map-wrap">
+    <div className="map-wrap" ref={mapRef} tabIndex={-1}>
       <div className="map-toolbar">
-        {fixedRange ? <span className="label">{entries.length} loaded entries in range</span> : <>
+        {focus ? <>
+          <strong>{focus}</strong>
+          <button type="button" className="toggle" onClick={() => focusNode("")}>Clear focus</button>
+          <label>
+            Rank by{" "}
+            <select ref={rankRef} value={rank} onChange={(event) => setRank(event.target.value as GraphRank)}>
+              <option value="volume">Calls</option>
+              <option value="errors">Errors</option>
+              <option value="p95">p95 latency</option>
+            </select>
+          </label>
+        </> : fixedRange ? <span className="label">{entries.length} loaded entries in range</span> : <>
         <span className="label">window</span>
         <div className="view-switch">
           {WINDOW_OPTIONS.map((w) => (
@@ -277,7 +286,15 @@ export function ServiceMap({
         </button>
       </div>
 
-      <div className="map-svg-area" ref={wrapRef}>
+      {focus && (
+        <div className="map-coverage" role="status">
+          {result?.data
+            ? `Showing ${edges.length} of ${result.data.totalEdges} edges${result.data.truncated ? " (truncated)" : ""}.`
+            : result?.error ? "" : "Loading dependencies…"}
+          {result?.error && (result.data ? " Graph refresh failed." : "Could not load dependencies.")}
+        </div>
+      )}
+      {hasNodes && <div className="map-svg-area" ref={wrapRef}>
         <svg
           ref={svgRef}
           viewBox={`${vb.x} ${vb.y} ${vb.w} ${vb.h}`}
@@ -320,7 +337,7 @@ export function ServiceMap({
               n={n}
               onShowTooltip={showTooltip}
               onHideTooltip={hideTooltip}
-              onNodeClick={onNodeClick}
+              onNodeClick={focusNode}
             />
           ))}
         </svg>
@@ -347,7 +364,8 @@ export function ServiceMap({
             ))}
           </div>
         )}
-      </div>
+      </div>}
+      {serverEdges && onApply && <GraphEdges edges={serverEdges} focus={focus} onApply={onApply} />}
     </div>
   );
 }
@@ -379,10 +397,10 @@ const MapEdge = memo(function MapEdge({
 }) {
   const err = edge.errors > 0;
   const w = 0.6 + (edge.count / maxCount) * 4;
-  const avgMs = Math.round(edge.totalLatencyMs / edge.count);
+  const latency = edge.p95Ms ?? Math.round((edge.totalLatencyMs ?? 0) / edge.count);
   const rows: Array<[string, string]> = [
     ["calls", String(edge.count)],
-    ["avg latency", `${avgMs} ms`],
+    [edge.p95Ms === undefined ? "avg latency" : "p95 latency", `${latency} ms`],
     ["errors", String(edge.errors)],
   ];
   const tt = (ev: React.MouseEvent) => onShowTooltip(ev, `${a.label} → ${b.label}`, rows);
@@ -449,7 +467,7 @@ const MapNode = memo(function MapNode({
   n: Node;
   onShowTooltip: ShowTooltip;
   onHideTooltip: () => void;
-  onNodeClick?: (clause: string) => void;
+  onNodeClick: (node: string) => void;
 }) {
   const errPct = n.inCount ? Math.round((n.errIn / n.inCount) * 100) : 0;
   const rows: Array<[string, string]> = [
@@ -459,11 +477,11 @@ const MapNode = memo(function MapNode({
     ["errors", `${n.errIn} (${errPct}%)`],
   ];
   const tt = (ev: React.MouseEvent) => onShowTooltip(ev, n.label, rows);
-  const activate = () => onNodeClick?.(endpointClause({ ...n, namespace: n.ns }));
+  const activate = () => onNodeClick(n.id);
   // Mouse users get the rich hover tooltip; keyboard/AT users get the same
   // numbers folded into the accessible name instead, since a cursor-anchored
   // tooltip has no meaningful position on focus.
-  const a11yLabel = `${n.label}, ${n.ns || "no namespace"}, ${n.inCount} in, ${n.outCount} out, ${errPct}% errors. Activate to filter by this service.`;
+  const a11yLabel = `${n.label}, ${n.ns || "no namespace"}, ${n.inCount} in, ${n.outCount} out, ${errPct}% errors. Activate to focus on this service.`;
 
   return (
     <g

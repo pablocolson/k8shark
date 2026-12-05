@@ -29,7 +29,7 @@ func TestServiceGraphAggregatesAndSorts(t *testing.T) {
 		mkEntry(now, api.ProtocolHTTP, "success", 2, pay, web),
 	}
 
-	edges := serviceGraph(entries, "")
+	edges := serviceGraph(entries, "", "", false)
 	if len(edges) != 4 {
 		t.Fatalf("got %d edges, want 4: %+v", len(edges), edges)
 	}
@@ -65,7 +65,7 @@ func TestServiceGraphPercentiles(t *testing.T) {
 	for i := int64(1); i <= 100; i++ {
 		entries = append(entries, mkEntry(now, api.ProtocolHTTP, "success", i, src, dst))
 	}
-	edges := serviceGraph(entries, "")
+	edges := serviceGraph(entries, "", "", false)
 	if len(edges) != 1 {
 		t.Fatalf("got %d edges, want 1", len(edges))
 	}
@@ -90,7 +90,7 @@ func TestServiceGraphFocus(t *testing.T) {
 	// caller chain in both directions — whether named by bare workload, bare
 	// pod/service name, or the qualified node label.
 	for _, focus := range []string{"payment", "payment-def456", "shop/payment"} {
-		edges := serviceGraph(entries, focus)
+		edges := serviceGraph(entries, focus, "", false)
 		if len(edges) != 2 {
 			t.Fatalf("focus=%q got %d edges, want 2 (in + out): %+v", focus, len(edges), edges)
 		}
@@ -101,7 +101,7 @@ func TestServiceGraphFocus(t *testing.T) {
 		}
 	}
 
-	if edges := serviceGraph(entries, "no-such-service"); len(edges) != 0 {
+	if edges := serviceGraph(entries, "no-such-service", "", false); len(edges) != 0 {
 		t.Errorf("unmatched focus kept %d edges, want 0: %+v", len(edges), edges)
 	}
 }
@@ -234,5 +234,61 @@ func TestHandleGraphFocusFilterAndErrors(t *testing.T) {
 	}
 	if code, _ := get("?since=bogus"); code != http.StatusBadRequest {
 		t.Errorf("since=bogus status = %d, want 400", code)
+	}
+}
+
+func TestHandleGraphRanksBeforeLimit(t *testing.T) {
+	s := New(discardLogger(), Options{})
+	now := time.Now()
+	src := api.Endpoint{Workload: "frontend", Namespace: "shop"}
+	for range 2 {
+		s.store.add(mkEntry(now, api.ProtocolHTTP, "success", 3, src, api.Endpoint{Workload: "busy"}))
+	}
+	s.store.add(mkEntry(now, api.ProtocolHTTP, "error", 15, src, api.Endpoint{Workload: "failing"}))
+	s.store.add(mkEntry(now, api.ProtocolHTTP, "success", 100, src, api.Endpoint{Workload: "slow"}))
+
+	for rank, want := range map[string]string{"": "busy", "volume": "busy", "errors": "failing", "p95": "slow"} {
+		t.Run(rank, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			s.handleGraph(rec, httptest.NewRequest(http.MethodGet, "/api/graph?focus=shop/frontend&limit=1&rank="+rank, nil))
+			var out graphResponse
+			if err := json.Unmarshal(rec.Body.Bytes(), &out); rec.Code != http.StatusOK || err != nil {
+				t.Fatalf("status = %d, decode = %v: %s", rec.Code, err, rec.Body.String())
+			}
+			if !out.Truncated || out.TotalEdges != 3 || len(out.Edges) != 1 || out.Edges[0].Dst != want {
+				t.Fatalf("graph = %+v, want 1 of 3 edges to %s", out, want)
+			}
+		})
+	}
+	rec := httptest.NewRecorder()
+	s.handleGraph(rec, httptest.NewRequest(http.MethodGet, "/api/graph?rank=bogus", nil))
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("invalid rank status = %d, want 400", rec.Code)
+	}
+}
+
+func TestGraphNodeFilterAndExactFocus(t *testing.T) {
+	now := time.Now()
+	web := api.Endpoint{Workload: "web", Name: "web-123", Namespace: "shop"}
+	fallback := api.Endpoint{IP: "10.0.0.2", Namespace: "data"}
+	rows := []*api.Entry{
+		mkEntry(now, api.ProtocolHTTP, "success", 1, web, fallback),
+		mkEntry(now, api.ProtocolHTTP, "error", 1, web, fallback),
+		mkEntry(now, api.ProtocolHTTP, "error", 1, fallback, web),
+		mkEntry(now, api.ProtocolHTTP, "error", 1, web, api.Endpoint{IP: fallback.IP, Name: "redis", Namespace: "data"}),
+		mkEntry(now, api.ProtocolHTTP, "error", 1, api.Endpoint{Workload: "web", Namespace: "other"}, fallback),
+		mkEntry(now, api.ProtocolHTTP, "error", 1, api.Endpoint{Workload: "web"}, fallback),
+	}
+	if edges := serviceGraph(rows, "web", "", true); len(edges) != 1 || edges[0].Src != "web" {
+		t.Fatalf("exact focus kept %+v, want only the bare node label", edges)
+	}
+	pred, err := CompileFilter(`src.node matches "^shop/web$" and dst.node matches "^data/10\\.0\\.0\\.2$" and status == "error"`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, entry := range rows {
+		if got := pred(entry); got != (i == 1) {
+			t.Errorf("row %d matched = %v, want %v", i, got, i == 1)
+		}
 	}
 }

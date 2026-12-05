@@ -794,6 +794,8 @@ func fieldGetter(field string) func(*api.Entry) string {
 		return func(e *api.Entry) string { return e.Source.Name }
 	case "src.namespace", "src.ns":
 		return func(e *api.Entry) string { return e.Source.Namespace }
+	case "src.node":
+		return func(e *api.Entry) string { return nodeLabel(&e.Source) }
 	case "src.workload":
 		return func(e *api.Entry) string { return e.Source.Workload }
 	case "dst.ip":
@@ -804,6 +806,8 @@ func fieldGetter(field string) func(*api.Entry) string {
 		return func(e *api.Entry) string { return e.Destination.Name }
 	case "dst.namespace", "dst.ns":
 		return func(e *api.Entry) string { return e.Destination.Namespace }
+	case "dst.node":
+		return func(e *api.Entry) string { return nodeLabel(&e.Destination) }
 	case "dst.workload":
 		return func(e *api.Entry) string { return e.Destination.Workload }
 	case "http.method", "request.method", "method":

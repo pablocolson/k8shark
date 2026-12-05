@@ -37,33 +37,33 @@ describe("ServiceMap", () => {
     expect(screen.getByText("shop")).toBeInTheDocument(); // legend
   });
 
-  it("calls onNodeClick with a namespace-qualified filter clause on click", async () => {
+  it("focuses the namespace-qualified workload on click", async () => {
     const user = userEvent.setup();
-    const onNodeClick = vi.fn();
-    render(<ServiceMap entries={[entry({ id: "a" })]} onNodeClick={onNodeClick} />);
+    const onFocus = vi.fn();
+    render(<ServiceMap entries={[entry({ id: "a", src: { ip: "10.0.0.1", port: 1, name: "frontend-123", workload: "frontend", namespace: "shop" } })]} onFocus={onFocus} />);
 
     await user.click(screen.getByRole("button", { name: /frontend\.shop/i }));
-    expect(onNodeClick).toHaveBeenCalledWith('(dst.name == "frontend" and dst.namespace == "shop") or (src.name == "frontend" and src.namespace == "shop")');
+    expect(onFocus).toHaveBeenCalledWith("shop/frontend");
   });
 
-  it("falls back to an ip-based clause when the node has no resolved name", async () => {
+  it("falls back to a namespaced IP when the node has no resolved name", async () => {
     const user = userEvent.setup();
-    const onNodeClick = vi.fn();
-    const noName = entry({ id: "a", src: { ip: "10.0.9.9", port: 1 } });
-    render(<ServiceMap entries={[noName]} onNodeClick={onNodeClick} />);
+    const onFocus = vi.fn();
+    const noName = entry({ id: "a", src: { ip: "10.0.9.9", port: 1, namespace: "shop" } });
+    render(<ServiceMap entries={[noName]} onFocus={onFocus} />);
 
     await user.click(screen.getByRole("button", { name: /10\.0\.9\.9/i }));
-    expect(onNodeClick).toHaveBeenCalledWith('dst.ip == "10.0.9.9" or src.ip == "10.0.9.9"');
+    expect(onFocus).toHaveBeenCalledWith("shop/10.0.9.9");
   });
 
   it("activates a node with the keyboard (Enter), same as a click", async () => {
     const user = userEvent.setup();
-    const onNodeClick = vi.fn();
-    render(<ServiceMap entries={[entry({ id: "a" })]} onNodeClick={onNodeClick} />);
+    const onFocus = vi.fn();
+    render(<ServiceMap entries={[entry({ id: "a" })]} onFocus={onFocus} />);
 
     screen.getByRole("button", { name: /frontend\.shop/i }).focus();
     await user.keyboard("{Enter}");
-    expect(onNodeClick).toHaveBeenCalledWith('(dst.name == "frontend" and dst.namespace == "shop") or (src.name == "frontend" and src.namespace == "shop")');
+    expect(onFocus).toHaveBeenCalledWith("shop/frontend");
   });
 
   it("renders a self-loop count instead of dropping a service's calls to itself", () => {

@@ -106,7 +106,7 @@ user-visible capability.
   `/api/entry/{id}`, `/api/stats`, `/api/stats/history`, `/api/summary` (group by workload/namespace/
   `http_route`/any field, ranked by `count|errors|errorRate|p95|p50` before `limit`, `minCount`),
   `/api/error-clusters` (namespace-qualified signatures, baseline seen/absent/unknown), `/api/traffic/diff`
-  (two windows or `lookback`, coverage-aware novelty), `/api/timeline`, `/api/graph` (service graph, bounded),
+  (two windows or `lookback`, coverage-aware novelty), `/api/timeline`, `/api/graph` (service graph, ranked and bounded),
   `/api/pcap` (synthesized pcap), `/api/workers`, `/api/fields`, `/api/policies`, `/api/appsec`,
   `/api/namespaces/flows`, capture session endpoints.
 - **WebSocket fan-out** to dashboards with live server-side filters (`MsgFilter`), shared batch bytes per
@@ -144,7 +144,8 @@ user-visible capability.
   "open whole trace" with one-click restore of the previous scope.
 - **Filter bar**: IFL with autocomplete (fields, operators, observed values), recent filters, examples.
 - **Timeline** with brush-to-range; **Top** (server-ranked groups by calls/errors/error %/p50/p95 with
-  min-samples, "slowest requests"); **Map** (service graph); **Policies** (Cilium); **Namespaces** (crossing
+  min-samples, "slowest requests"); **Map** (live overview and hub-ranked inbound/outbound dependencies for the focused service, with
+  directed call/error drill-downs); **Policies** (Cilium); **Namespaces** (crossing
   matrix, ingress hairpins, policy readiness).
 - Badges for unpaired entries and non-allow AppSec verdicts; DNS, Kafka (decode state, error partition, group)
   and AMQP (direction, channel, ack scope) details in entry detail.

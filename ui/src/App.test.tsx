@@ -199,3 +199,47 @@ it("shows range and pagination failures as retryable states", async () => {
   fireEvent.click(screen.getByRole("button", { name: "Retry loading older" }));
   expect(await screen.findByText("no more history")).toBeInTheDocument();
 });
+
+it("renders hub dependencies and opens the exact directed error pair within the incident range", async () => {
+  const request = vi.mocked(fetch);
+  const fallback = request.getMockImplementation()!;
+  const graph = {
+    totalEdges: 54, truncated: true,
+    edges: [
+      { src: "store/web", dst: "shop/backend", count: 40, errors: 2, warnings: 1, p50Ms: 16, p95Ms: 75, maxMs: 100 },
+      { src: "shop/backend", dst: "10.0.0.8", count: 15, errors: 0, warnings: 0, p50Ms: 6, p95Ms: 20, maxMs: 20 },
+    ],
+  };
+  request.mockImplementation((url, init) => String(url).startsWith("/api/graph?")
+    ? Promise.resolve(Response.json(graph)) : fallback(url, init));
+  const base = 'protocol == "http"';
+  history.replaceState(null, "", `?${new URLSearchParams({ ...range, filter: base, focus: "shop/backend" })}`);
+  render(<App />);
+
+  const inbound = await screen.findByRole("table", { name: "Inbound" });
+  expect(within(inbound).getByRole("rowheader")).toHaveTextContent("store/web → shop/backend");
+  for (const value of ["40", "2", "5.0%", "16", "75"]) expect(within(inbound).getByRole("cell", { name: value })).toBeVisible();
+  expect(within(screen.getByRole("table", { name: "Outbound" })).getByRole("rowheader")).toHaveTextContent("shop/backend → 10.0.0.8");
+  expect(screen.getByText("Showing 2 of 54 edges (truncated).")).toBeVisible();
+
+  fireEvent.change(screen.getByLabelText("Rank by"), { target: { value: "errors" } });
+  const errors = await screen.findByRole("button", { name: "View errors for store/web → shop/backend" });
+  fireEvent.click(errors);
+  const chip = 'src.node matches "^store/web$" and dst.node matches "^shop/backend$" and status == "error"';
+  expect(screen.getByRole("button", { name: `Remove filter ${chip}` })).toBeVisible();
+  const params = new URLSearchParams(location.search);
+  expect(params.get("view")).toBe("list");
+  expect(params.get("focus")).toBe("shop/backend");
+  expect(params.get("chip")).toBe(chip);
+  await waitFor(() => {
+    const calls = request.mock.calls.map(([url]) => new URL(String(url), location.origin));
+    const graph = calls.find((url) => url.pathname === "/api/graph" && url.searchParams.get("rank") === "errors");
+    const list = calls.find((url) => url.pathname === "/api/entries" && url.searchParams.get("filter") === `(${base}) and (${chip})`);
+    expect(graph?.searchParams.get("focus")).toBe("shop/backend");
+    expect(graph?.searchParams.get("filter")).toBe(base);
+    for (const url of [graph, list]) {
+      expect(url?.searchParams.get("since")).toBe(range.since);
+      expect(url?.searchParams.get("until")).toBe(range.until);
+    }
+  });
+});

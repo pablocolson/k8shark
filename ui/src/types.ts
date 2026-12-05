@@ -21,6 +21,7 @@ export interface Endpoint {
   port: number;
   name?: string;
   namespace?: string;
+  workload?: string;
 }
 
 // --- richer per-protocol sub-objects (mirrors pkg/api/types.go, all optional) --

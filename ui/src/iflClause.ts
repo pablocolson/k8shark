@@ -40,3 +40,10 @@ export function groupClause(groupBy: "workload" | "namespace" | "src.workload" |
   const label = key.slice(slash + 1);
   return `(${workloadLabelClause("src", namespace, label)}) or (${workloadLabelClause("dst", namespace, label)})`;
 }
+
+// The hub uses the same case-sensitive node label for graph aggregation and
+// these IFL fields. Anchor the literal so punctuation in a label stays literal.
+export function graphEdgeClause(src: string, dst: string): string {
+  const pattern = (label: string) => iflString("^" + label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "$");
+  return `src.node matches ${pattern(src)} and dst.node matches ${pattern(dst)}`;
+}
