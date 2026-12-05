@@ -5,7 +5,9 @@
 package hub
 
 import (
+	"cmp"
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
 	"fmt"
@@ -45,9 +47,7 @@ type Options struct {
 	WorkerToken string
 	// AdminToken, when non-empty, is required on mutating /api calls (e.g.
 	// POST /api/workers/capture, which pauses capture cluster-wide) instead
-	// of APIToken; it also grants read access. The front's nginx proxy only
-	// injects APIToken, so setting this withholds control from dashboard
-	// users. Empty falls back to APIToken.
+	// of APIToken; it also grants read access. Empty falls back to APIToken.
 	AdminToken string
 	// BufferSize overrides the in-memory entry ring size (0 = default).
 	BufferSize  int
@@ -101,6 +101,7 @@ type Server struct {
 	apiToken      string
 	workerToken   string
 	adminToken    string
+	captureToken  string
 	allowOrigins  []string
 	tlsCert       string
 	tlsKey        string
@@ -274,6 +275,10 @@ func New(log *slog.Logger, opts Options) *Server {
 			ReadBufferSize:  4096,
 			WriteBufferSize: 4096,
 		},
+	}
+	if token := cmp.Or(opts.AdminToken, opts.APIToken); token != "" {
+		// Keep in sync with the scoped credential rendered by the Helm chart.
+		s.captureToken = fmt.Sprintf("%x", sha256.Sum256([]byte("k8shark-dashboard-capture:v1:"+token)))
 	}
 	s.exporter = newExporter(log, ExportOptions{
 		File:            opts.ExportFile,
@@ -2148,8 +2153,7 @@ func (s *Server) warnIfUnauthenticated() {
 //     token must not let anyone forge entries, and a compromised worker
 //     credential must not read captured traffic.
 //   - mutating /api calls (non-GET/HEAD, e.g. POST /api/workers/capture): the
-//     admin token alone when set — the front proxy only injects the API token,
-//     so dashboard users lose cluster-wide control once an admin token exists.
+//     admin token when set, plus a scoped proxy credential for capture POSTs.
 //   - reads (/api GETs, the front /ws): the API token, plus the admin token
 //     (an admin can read; a worker cannot). No API token = reads stay open.
 func (s *Server) acceptedTokens(path, method string) []string {
@@ -2159,8 +2163,14 @@ func (s *Server) acceptedTokens(path, method string) []string {
 			return []string{s.workerToken}
 		}
 	case method != http.MethodGet && method != http.MethodHead && strings.HasPrefix(path, "/api"):
-		if s.adminToken != "" {
-			return []string{s.adminToken}
+		if admin := cmp.Or(s.adminToken, s.apiToken); admin != "" {
+			if method == http.MethodPost && s.captureToken != "" {
+				switch path {
+				case "/api/workers/capture", "/api/capture/session/start", "/api/capture/session/stop":
+					return []string{admin, s.captureToken}
+				}
+			}
+			return []string{admin}
 		}
 	default:
 		if s.apiToken == "" {

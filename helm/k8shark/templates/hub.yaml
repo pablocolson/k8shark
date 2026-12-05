@@ -90,7 +90,17 @@ subjects:
     name: k8shark-hub
     namespace: {{ .Release.Namespace }}
 ---
-{{- if or .Values.hub.apiToken .Values.hub.workerToken .Values.hub.adminToken }}
+{{- $apiToken := toString (default "" .Values.hub.apiToken) }}
+{{- $workerToken := toString (default "" .Values.hub.workerToken) }}
+{{- $adminToken := toString (default "" .Values.hub.adminToken) }}
+{{- $allowShared := eq (toString .Values.hub.allowSharedToken) "true" }}
+{{- if and $apiToken (not $allowShared) (or (not $workerToken) (not $adminToken) (eq $apiToken $workerToken) (eq $apiToken $adminToken) (eq $workerToken $adminToken)) }}
+{{- fail "authenticated installs require distinct hub.apiToken, hub.workerToken and hub.adminToken; provision all three or temporarily opt out with hub.allowSharedToken=true" }}
+{{- end }}
+{{- if and $apiToken (not (regexMatch `^[A-Za-z0-9._~+/-]+=*$` $apiToken)) }}
+{{- fail "hub.apiToken must use bearer-token characters (for example a random hex string)" }}
+{{- end }}
+{{- if or $apiToken $workerToken $adminToken }}
 apiVersion: v1
 kind: Secret
 metadata:
@@ -107,6 +117,9 @@ stringData:
   {{- end }}
   {{- with .Values.hub.adminToken }}
   admin-token: {{ . | quote }}
+  {{- end }}
+  {{- with (default $apiToken $adminToken) }}
+  capture-token: {{ printf "k8shark-dashboard-capture:v1:%s" . | sha256sum | quote }}
   {{- end }}
 ---
 {{- end }}
@@ -152,6 +165,7 @@ spec:
         {{- $ann := dict "prometheus.io/scrape" "true" "prometheus.io/port" (.Values.hub.port | toString) "prometheus.io/path" "/metrics" }}
         {{- if .Values.hub.tls.enabled }}{{- $_ := set $ann "prometheus.io/scheme" "https" }}{{- end }}
         {{- range $k, $v := .Values.hub.podAnnotations }}{{- $_ := set $ann $k (toString $v) }}{{- end }}
+        {{- $ann = mergeOverwrite $ann (include "k8shark.tokenAnnotations" . | fromYaml) }}
         {{- toYaml $ann | nindent 8 }}
     spec:
       serviceAccountName: k8shark-hub

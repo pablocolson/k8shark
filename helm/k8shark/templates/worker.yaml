@@ -33,7 +33,7 @@ spec:
         {{- with .Values.worker.extraLabels }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
-      {{- with .Values.worker.podAnnotations }}
+      {{- with (mergeOverwrite (deepCopy .Values.worker.podAnnotations) (include "k8shark.tokenAnnotations" . | fromYaml)) }}
       annotations:
         {{- toYaml . | nindent 8 }}
       {{- end }}

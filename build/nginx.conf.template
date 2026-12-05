@@ -28,14 +28,27 @@ server {
     # hub's same-origin check compares against the browser's Origin header,
     # which keeps it (e.g. a port-forward on a non-default port) — with
     # $host that mismatch makes the hub reject every request as cross-origin.
-    location /api/ {
+    location ~ ^/api/(entries|stats/history|summary|error-clusters|traffic/diff|timeline|graph|pcap|workers|capture/session|policies|namespaces/flows|fields|entry/.+|fields/[^/]+/values)$ {
+        if ($request_method !~ ^(GET|HEAD)$) { return 405; }
         proxy_pass ${HUB_SCHEME}://${HUB_HOST}:${HUB_PORT};
         proxy_set_header Host $http_host;
         proxy_set_header Authorization "Bearer ${HUB_TOKEN}";
     }
 
+    # This token grants only these capture controls, not general admin access.
+    location ~ ^/api/(capture/session/(start|stop)|workers/capture)$ {
+        if ($request_method != POST) { return 405; }
+        proxy_pass ${HUB_SCHEME}://${HUB_HOST}:${HUB_PORT};
+        proxy_set_header Host $http_host;
+        proxy_set_header Authorization "Bearer ${HUB_CAPTURE_TOKEN}";
+    }
+
+    location /api/ { return 404; }
+    location /ws/ { return 404; }
+
     # WebSocket stream -> hub
-    location /ws {
+    location = /ws {
+        if ($request_method != GET) { return 405; }
         # No gzip here: this is a long-lived upgraded connection, and buffering
         # frames into the compressor is exactly what a live stream must not do.
         gzip off;
