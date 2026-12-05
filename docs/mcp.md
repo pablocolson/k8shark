@@ -113,3 +113,15 @@ Rank summaries with `sort=count|errors|errorRate|p95|p50` and
 `minCount`) excludes groups with fewer samples. `totalGroups` counts eligible
 groups and `truncated` indicates that the group limit omitted some. The REST
 default is 50 groups and the tool defaults to 25.
+
+`find_error_clusters` calls `GET /api/error-clusters`, which groups errors and
+warnings over the full retained snapshot. Pass `since` and `until` for the
+current window and `baseline_since` and `baseline_until` (REST
+`baselineSince` and `baselineUntil`) to compare against a baseline. Start
+times are inclusive and end times are exclusive. Rank by `count` (default),
+`new` (latest first occurrence in the selected current window), or `increase`
+(current minus baseline count). The response gives the retained timestamp
+bounds (null for an empty ring), the number of entries scanned before
+filtering, and up to three example IDs per cluster. `baselineStatus` is
+`unknown` when the entire baseline is outside or only partly within the
+retained span, or when no baseline was supplied.

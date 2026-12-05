@@ -323,6 +323,7 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("/api/stats", s.handleStats)
 	mux.HandleFunc("/api/stats/history", s.handleStatsHistory)
 	mux.HandleFunc("/api/summary", s.handleSummary)
+	mux.HandleFunc("/api/error-clusters", s.handleErrorClusters)
 	mux.HandleFunc("/api/timeline", s.handleTimeline)
 	mux.HandleFunc("/api/graph", s.handleGraph)
 	mux.HandleFunc("/api/pcap", s.handlePcap)
@@ -1416,6 +1417,10 @@ func timeRange(r *http.Request) (since, until time.Time, err error) {
 // parseTimeParam accepts RFC3339 ("2026-07-15T14:00:00Z"), unix seconds
 // ("1752588000"), or a Go duration meaning that long ago ("15m", "1h30m").
 func parseTimeParam(v string) (time.Time, error) {
+	return parseTimeParamAt(v, time.Now())
+}
+
+func parseTimeParamAt(v string, now time.Time) (time.Time, error) {
 	if t, err := time.Parse(time.RFC3339, v); err == nil {
 		return t, nil
 	}
@@ -1423,7 +1428,7 @@ func parseTimeParam(v string) (time.Time, error) {
 		return time.Unix(secs, 0), nil
 	}
 	if d, err := time.ParseDuration(v); err == nil && d > 0 {
-		return time.Now().Add(-d), nil
+		return now.Add(-d), nil
 	}
 	return time.Time{}, fmt.Errorf("want RFC3339, unix seconds, or a duration like 15m: %q", v)
 }

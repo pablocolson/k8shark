@@ -495,12 +495,9 @@ func (s *Server) registerTools() {
 		},
 		{
 			name: "find_error_clusters",
-			description: "Group error/warning entries over a time window into clusters sharing a signature (protocol, " +
-				"destination workload, status/status code, and a normalized response summary — numeric IDs collapsed so " +
-				"\"user 42 not found\" and \"user 99 not found\" cluster together), sorted by cluster size descending. " +
-				"Each cluster reports its count, first/last-seen time and a few example entry IDs (pass one to get_entry " +
-				"for the full record). The direct answer to \"what families of errors are happening right now?\" and the " +
-				"natural first step of a debug session — prefer this over listing error entries one by one.",
+			description: "Rank retained error/warning clusters by count, newest first occurrence, or count increase. " +
+				"Signatures include protocol, destination namespace/workload, status/code and digit-normalized response summary. " +
+				"Returns baseline coverage status, first/last seen in the selected window, and up to three entry IDs per cluster.",
 			inputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -508,8 +505,11 @@ func (s *Server) registerTools() {
 						"type":        "string",
 						"description": "Optional extra IFL filter narrowing which error/warning entries to cluster (e.g. `dst.namespace == \"shop\"`). " + filterDesc,
 					},
-					"since": sinceProp,
-					"until": untilProp,
+					"since":          sinceProp,
+					"until":          untilProp,
+					"baseline_since": map[string]any{"type": "string", "description": "Optional baseline start: " + timeFormatDesc},
+					"baseline_until": map[string]any{"type": "string", "description": "Exclusive baseline end; required with baseline_since."},
+					"rank":           map[string]any{"type": "string", "enum": []string{"count", "new", "increase"}, "description": "Ranking metric (default count)."},
 					"limit": map[string]any{
 						"type":        "number",
 						"description": "Maximum clusters to return (default 20, biggest first).",
