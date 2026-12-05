@@ -257,9 +257,18 @@ func genEntry(rnd *rand.Rand, node, nodeIP string, seq int64) *api.Entry {
 		q := pgQueries[rnd.Intn(len(pgQueries))]
 		e.Protocol = api.ProtocolPostgres
 		e.Destination = api.Endpoint{IP: "10.0.2.22", Port: 5432, Name: "postgres", Namespace: "platform"}
+		if rnd.Intn(5) == 0 {
+			e.Request = api.Payload{Query: "BEGIN; UPDATE users SET active = true WHERE id = 42", Summary: "BEGIN; UPDATE users SET active = true WHERE id = 42"}
+			e.Response = api.Payload{Summary: "BEGIN; UPDATE 1", Postgres: &api.PGDetail{
+				Tag: "BEGIN; UPDATE 1", TxStatus: "T", RowsAffected: 1, ResultCount: 2,
+				Results: []api.PGResult{{Tag: "BEGIN"}, {Tag: "UPDATE 1", RowsAffected: 1}},
+			}}
+			e.Status = "success"
+			break
+		}
 		e.Request = api.Payload{
 			Query: q, Summary: q,
-			Postgres: &api.PGDetail{StatementName: "s" + strconv.Itoa(rnd.Intn(5)), Params: demoPGParams(q)},
+			Postgres: &api.PGDetail{Operation: pgExecute, StatementName: "s" + strconv.Itoa(rnd.Intn(5)), Params: demoPGParams(q)},
 			Raw:      demoRaw("Q\x00\x00\x00" + string(rune(len(q)+5)) + q + "\x00"),
 		}
 		if rnd.Intn(20) == 0 {
@@ -274,9 +283,13 @@ func genEntry(rnd *rand.Rand, node, nodeIP string, seq int64) *api.Entry {
 		} else {
 			rows := rnd.Intn(50)
 			tag := pgDemoTag(q, rows)
+			affected := pgAffectedRows(tag)
+			if affected > 0 {
+				rows = 0
+			}
 			e.Response = api.Payload{
 				Summary: tag, RowCount: rows,
-				Postgres: &api.PGDetail{Tag: tag, TxStatus: "I", Columns: demoPGColumns(q)},
+				Postgres: &api.PGDetail{Tag: tag, TxStatus: "I", Columns: demoPGColumns(q), RowsAffected: affected},
 			}
 			e.Status, e.StatusCode = "success", 0
 		}

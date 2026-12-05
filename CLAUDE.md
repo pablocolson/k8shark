@@ -84,8 +84,9 @@ user-visible capability.
   DB tracking from successful `SELECT`, filterable errors and `MOVED`/`ASK` targets; Valkey by port).
 - **Memcached** (text commands, FIFO replies, one-way `noreply`; metadata only: no keys, values,
   error text or raw payloads; binary and meta skipped).
-- **PostgreSQL** (simple + extended query, portals, bind params, row counts, SQLSTATE errors, tx status,
-  multi-statement simple queries coalesced at ReadyForQuery, PortalSuspended).
+- **PostgreSQL** (simple + extended query, named portals and bind params, Sync error recovery, returned vs
+  affected rows, SQLSTATE errors, current-cycle tx status, bounded per-statement simple-query results,
+  PortalSuspended).
 - **MySQL/MariaDB** (COM_QUERY, prepared statements incl. PREPARE_OK definition blocks, result sets, errors).
 - **MongoDB** (OP_MSG / OP_QUERY / OP_REPLY, command, collection, database, ok/errmsg).
 - **Kafka** (correlation-id pairing, API key/version, topic, client id; Produce errors per partition,

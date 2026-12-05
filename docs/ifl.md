@@ -164,6 +164,13 @@ timeout. A truncated `NOERROR` reply has outcome `other`, not `nodata`.
 | `postgres.txstatus` | enum |
 | `postgres.rowcount` | number |
 
+`postgres.error` is the server SQLSTATE. `postgres.portal` matches the portal
+named by Execute. `postgres.txstatus` comes from the operation's own
+ReadyForQuery (`I` idle, `T` in transaction, `E` failed transaction); it is unset
+if that boundary was not observed. `postgres.rowcount` counts returned DataRows,
+not mutations. The response detail separately shows affected rows, a capped
+list of simple-query statement results, and errors even beyond that display cap.
+
 ### AMQP
 
 | Field | Type |

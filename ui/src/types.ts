@@ -155,6 +155,7 @@ export interface PGError {
 }
 
 export interface PGDetail {
+  operation?: string;
   statementName?: string;
   portal?: string;
   params?: string[];
@@ -162,6 +163,9 @@ export interface PGDetail {
   tag?: string;
   error?: PGError;
   txStatus?: string;
+  rowsAffected?: number;
+  resultCount?: number;
+  results?: { tag?: string; rowsReturned?: number; rowsAffected?: number; sqlstate?: string }[];
 }
 
 export interface MySQLDetail {

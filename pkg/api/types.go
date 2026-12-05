@@ -272,6 +272,7 @@ type PGError struct {
 
 // PGDetail is the rich Postgres request/response extras.
 type PGDetail struct {
+	Operation     string     `json:"operation,omitempty"` // extended-protocol operation, e.g. EXECUTE
 	StatementName string     `json:"statementName,omitempty"`
 	Portal        string     `json:"portal,omitempty"`
 	Params        []string   `json:"params,omitempty"`  // bind parameter values (request)
@@ -279,6 +280,16 @@ type PGDetail struct {
 	Tag           string     `json:"tag,omitempty"`     // CommandComplete tag
 	Error         *PGError   `json:"error,omitempty"`
 	TxStatus      string     `json:"txStatus,omitempty"` // "I"|"T"|"E" from ReadyForQuery
+	RowsAffected  int        `json:"rowsAffected,omitempty"`
+	ResultCount   int        `json:"resultCount,omitempty"`
+	Results       []PGResult `json:"results,omitempty"` // bounded simple-query results in wire order
+}
+
+type PGResult struct {
+	Tag          string `json:"tag,omitempty"`
+	RowsReturned int    `json:"rowsReturned,omitempty"`
+	RowsAffected int    `json:"rowsAffected,omitempty"`
+	SQLState     string `json:"sqlstate,omitempty"`
 }
 
 // MySQLDetail is the rich MySQL request/response extras (DIS-11).

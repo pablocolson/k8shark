@@ -296,10 +296,12 @@ function OverviewTab({ entry }: { entry: Entry }) {
   } else if (proto === "postgres") {
     push(rows, "query", rq.query);
     push(rows, "statement", rq.postgres?.statementName);
+    push(rows, "portal", rq.postgres?.portal);
     push(rows, "tag", rs.postgres?.tag);
     push(rows, "tx", rs.postgres?.txStatus);
-    push(rows, "rows", rs.rowCount);
-    push(rows, "error", rs.postgres?.error?.code);
+    push(rows, "rows returned", rs.rowCount);
+    push(rows, "rows affected", rs.postgres?.rowsAffected);
+    push(rows, "SQLSTATE", rs.postgres?.error?.code);
   } else if (proto === "mysql") {
     push(rows, "query", rq.query);
     push(rows, "command", rq.mysql?.command);
@@ -407,11 +409,14 @@ function MessageTab({
     }
   } else if (protocol === "postgres") {
     if (side === "request") {
+      push(rows, "operation", p.postgres?.operation);
       push(rows, "query", p.query);
       push(rows, "portal", p.postgres?.portal);
     } else {
       push(rows, "tag", p.postgres?.tag);
-      push(rows, "rows", p.rowCount);
+      push(rows, "tx", p.postgres?.txStatus);
+      push(rows, "rows returned", p.rowCount);
+      push(rows, "rows affected", p.postgres?.rowsAffected);
     }
   } else if (protocol === "redis" || protocol === "valkey") {
     if (side === "request") {
@@ -488,6 +493,14 @@ function MessageTab({
       )}
       {p.postgres?.columns && p.postgres.columns.length > 0 && (
         <ColumnsTable cols={p.postgres.columns} />
+      )}
+      {p.postgres?.results && p.postgres.results.length > 1 && (
+        <ListBlock
+          title={`statement results (${p.postgres.results.length} of ${p.postgres.resultCount ?? p.postgres.results.length})`}
+          items={p.postgres.results.map(({ tag, rowsReturned, rowsAffected, sqlstate }) =>
+            [tag || (sqlstate ? "ERROR" : "empty query"), `${rowsReturned ?? 0} returned`, `${rowsAffected ?? 0} affected`, sqlstate].filter(Boolean).join(" · ")
+          )}
+        />
       )}
       {p.postgres?.error && <PGErrorBlock err={p.postgres.error} />}
       {p.dns?.questions && p.dns.questions.length > 0 && (

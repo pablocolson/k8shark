@@ -238,8 +238,8 @@ func TestPostgresMultiStatementError(t *testing.T) {
 	}
 }
 
-// Extended protocol is unchanged: each Execute completes on its own result,
-// and a PortalSuspended ('s') answers an Execute that hit its row limit.
+// Each Execute gets its own result, and a PortalSuspended ('s') answers an
+// Execute that hit its row limit.
 func TestPostgresExtendedPortalSuspended(t *testing.T) {
 	s := newSink("", "", "n", discardLogger())
 	p := newPipeline(s, "n", "1.2.3.4", discardLogger())
@@ -248,10 +248,14 @@ func TestPostgresExtendedPortalSuspended(t *testing.T) {
 	var req []byte
 	req = append(req, pgStartup()...)
 	req = append(req, pgMsg('P', []byte("\x00SELECT * FROM big\x00\x00\x00"))...)
+	req = append(req, pgMsg('B', pgBindPayload("", "", nil))...)
 	req = append(req, pgMsg('E', []byte("\x00\x00\x00\x00\x02"))...) // maxRows 2
 	req = append(req, pgMsg('E', []byte("\x00\x00\x00\x00\x00"))...)
+	req = append(req, pgMsg('S', nil)...)
 
 	var resp []byte
+	resp = append(resp, pgMsg('1', nil)...)
+	resp = append(resp, pgMsg('2', nil)...)
 	resp = append(resp, pgMsg('D', []byte{0, 1})...)
 	resp = append(resp, pgMsg('D', []byte{0, 1})...)
 	resp = append(resp, pgMsg('s', nil)...)

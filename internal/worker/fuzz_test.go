@@ -34,14 +34,24 @@ func FuzzConsumeRedis(f *testing.F) {
 }
 
 func FuzzConsumePostgres(f *testing.F) {
-	f.Add(append(pgStartup(), pgMsg('Q', []byte("SELECT 1\x00"))...))
-	f.Add(pgMsg('P', []byte("s1\x00UPDATE t\x00\x00\x00")))
-	f.Add(pgMsg('E', []byte("SERROR\x00C42P01\x00Mboom\x00\x00")))
-	f.Add(pgMsg('D', []byte{0, 1}))
-	f.Fuzz(func(t *testing.T, data []byte) {
+	query := pgMsg('Q', []byte("SELECT 1\x00"))
+	f.Add(append(pgStartup(), query...), append(pgMsg('C', []byte("SELECT 1\x00")), pgMsg('Z', []byte("I"))...))
+	f.Add(bytes.Join([][]byte{
+		pgMsg('P', []byte("s\x00SELECT $1::int\x00\x00\x00")),
+		pgMsg('B', pgBindPayload("p", "s", []string{"1"})), pgMsg('E', []byte("p\x00\x00\x00\x00\x00")),
+		pgMsg('S', nil),
+	}, nil), bytes.Join([][]byte{
+		pgMsg('1', nil), pgMsg('2', nil), pgMsg('D', []byte{0, 1, 0, 0, 0, 1, '1'}),
+		pgMsg('C', []byte("SELECT 1\x00")), pgMsg('Z', []byte("T")),
+	}, nil))
+	f.Add(query, pgMsg('E', []byte("SERROR\x00C42P01\x00Mboom\x00\x00")))
+	f.Fuzz(func(t *testing.T, request, response []byte) {
 		p, s := fuzzPipeline()
-		rNet, rTr, _, _ := flows(40001, pgPort)
-		p.consumePostgres(rNet, rTr, bytes.NewReader(data), true)
+		rNet, rTr, sNet, sTr := flows(40001, pgPort)
+		key := connIDFromFlows(rNet, rTr).key()
+		p.addPairingStream(key, true)
+		p.consumePostgres(rNet, rTr, bytes.NewReader(request), true)
+		p.consumePostgres(sNet, sTr, bytes.NewReader(response), false)
 		drain(s)
 	})
 }
