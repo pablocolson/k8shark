@@ -15,7 +15,7 @@ import (
 
 // fakeSource is a capture.PacketSource double that never touches a real
 // socket — captureLoop's pause/resume close-and-reopen logic only needs the
-// interface, and AF_PACKET itself is Linux-only (see CLAUDE.md), so this is
+// interface, and AF_PACKET itself is Linux-only (see AGENTS.md), so this is
 // the only way to exercise that logic in CI on any platform.
 type fakeSource struct {
 	ch     chan gopacket.Packet

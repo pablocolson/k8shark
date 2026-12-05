@@ -325,7 +325,7 @@ the time it's captured.
 
 Adding a protocol is a self-contained change: a `dissect_<proto>.go` file, a
 `Protocol` constant + `Payload` fields in `pkg/api/types.go`, filter fields in
-`internal/hub/filter.go`, and a UI colour — see `CLAUDE.md` for the exact
+`internal/hub/filter.go`, and a UI colour — see `AGENTS.md` for the exact
 checklist.
 
 ## Building
@@ -357,7 +357,7 @@ itself if you need broader protocol support or its managed offering.
 
 ## Contributing
 
-Issues and PRs welcome — see [`CONTRIBUTING.md`](CONTRIBUTING.md). `CLAUDE.md`
+Issues and PRs welcome — see [`CONTRIBUTING.md`](CONTRIBUTING.md). `AGENTS.md`
 documents the architecture and conventions in more depth if you're extending a
 dissector or the filter language.
 
