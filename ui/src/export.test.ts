@@ -42,4 +42,9 @@ describe("entriesToCSV", () => {
   it("produces just the header for an empty entry list", () => {
     expect(entriesToCSV([]).split("\n")).toHaveLength(1);
   });
+
+  it.each(["=", "+", "-", "@", "\t", "\r"])("neutralizes spreadsheet cells starting with %j", (prefix) => {
+    const csv = entriesToCSV([entry({ id: "a", request: { summary: `${prefix}sample` } })]);
+    expect(csv).toMatch(`,"'${prefix}sample"`);
+  });
 });

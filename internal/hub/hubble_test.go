@@ -3,13 +3,16 @@ package hub
 import (
 	"bufio"
 	"context"
+	"crypto/x509"
 	"encoding/binary"
 	"encoding/json"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -112,9 +115,9 @@ func fakeRelay(t *testing.T, responses [][]byte, gotReq chan<- []byte) string {
 
 func TestDecodeFlowToEntry(t *testing.T) {
 	resp := pbStr(pbAppendBytes(nil, 1, testFlow(2, ciliumMsgDrop, 133, nil, testPolicy("CiliumNetworkPolicy", "shop", "deny-api"))), 1000, "node-a")
-	f, node, ok := decodeGetFlowsResponse(resp)
-	if !ok || node != "node-a" {
-		t.Fatalf("decode: ok=%v node=%q", ok, node)
+	f, node, ok, err := decodeGetFlowsResponse(resp)
+	if err != nil || !ok || node != "node-a" {
+		t.Fatalf("decode: ok=%v node=%q err=%v", ok, node, err)
 	}
 	e := f.entry(node, 1)
 	if e.Protocol != api.ProtocolCilium || e.Status != "error" || e.Policy == nil {
@@ -140,10 +143,94 @@ func TestDecodeFlowToEntry(t *testing.T) {
 	// A reserved identity (no pod) is named from its labels.
 	var w []byte
 	w = pbAppendBytes(w, 9, pbStr(nil, 4, "reserved:world"))
-	f = decodeFlow(w)
+	f, err = decodeFlow(w)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if got := f.dst.endpoint().Name; got != "world" {
 		t.Errorf("world endpoint name = %q", got)
 	}
+}
+
+func TestDecodeHubbleRejectsInvalidOrOversizedRecords(t *testing.T) {
+	var names, labels, policies []byte
+	for range 65 {
+		names = pbStr(names, 13, "name.example")
+		labels = pbStr(labels, 4, "k8s:app=sample")
+		policies = pbAppendBytes(policies, 21001, testPolicy("NetworkPolicy", "shop", "allow"))
+	}
+	cases := map[string][]byte{
+		"truncated nested field": {0x2a, 0x01, 0x0a},
+		"wrong wire type":        pbAppendBytes(nil, 2, []byte{1}),
+		"wrong nested wire type": pbAppendBytes(nil, 8, pbAppendVarint(nil, 3, 1)),
+		"oversized string":       pbStr(nil, 11, strings.Repeat("x", 1025)),
+		"too many names":         names,
+		"too many labels":        pbAppendBytes(nil, 8, labels),
+		"too many policies":      policies,
+	}
+	for name, flow := range cases {
+		t.Run(name, func(t *testing.T) {
+			if _, _, ok, err := decodeGetFlowsResponse(pbAppendBytes(nil, 1, flow)); ok || err == nil {
+				t.Fatal("invalid Hubble record accepted")
+			}
+		})
+	}
+}
+
+func TestHubbleRelayDoesNotFollowRedirects(t *testing.T) {
+	var redirected atomic.Bool
+	ts := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == hubbleGetFlowsPath {
+			http.Redirect(w, r, "/other", http.StatusTemporaryRedirect)
+			return
+		}
+		redirected.Store(true)
+	}))
+	ts.EnableHTTP2 = true
+	ts.StartTLS()
+	defer ts.Close()
+	h, err := newHubbleClient(discardLogger(), HubbleOptions{Relay: strings.TrimPrefix(ts.URL, "https://"), TLS: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := x509.NewCertPool()
+	pool.AddCert(ts.Certificate())
+	h.client.Transport.(*http.Transport).TLSClientConfig.RootCAs = pool
+	if err := h.stream(t.Context()); err == nil || !strings.Contains(err.Error(), "307") || redirected.Load() {
+		t.Fatalf("expected the relay's redirect response without following it: %v", err)
+	}
+}
+
+func TestPolicyCounterRetentionByteLimit(t *testing.T) {
+	p := newPolicyStats(nil)
+	first := api.PolicyRef{Name: "first"}
+	p.observe(&api.PolicyVerdict{Verdict: "FORWARDED", AllowedBy: []api.PolicyRef{first}}, time.Now())
+	for i := range 1200 {
+		r := api.PolicyRef{Name: strings.Repeat("x", 1010) + strconv.Itoa(i)}
+		p.observe(&api.PolicyVerdict{Verdict: "FORWARDED", AllowedBy: []api.PolicyRef{r}}, time.Now())
+	}
+	p.observe(&api.PolicyVerdict{Verdict: "FORWARDED", AllowedBy: []api.PolicyRef{first}}, time.Now())
+	rows, _ := p.rows(t.Context())
+	if len(rows) <= 1 || len(rows) >= 530 || rows[0].Name != "first" || rows[0].Allowed != 2 {
+		t.Fatalf("got %d rows; byte-limited retention must still update existing counters", len(rows))
+	}
+}
+
+func FuzzDecodeGetFlowsResponse(f *testing.F) {
+	f.Add(pbAppendBytes(nil, 1, testFlow(1, ciliumMsgPolicyVerdict, 0, testPolicy("NetworkPolicy", "shop", "allow"), nil)))
+	f.Add(pbAppendBytes(nil, 2, nil))
+	f.Add([]byte{0x0a, 0x02, 0x2a, 0x01})
+	f.Fuzz(func(t *testing.T, data []byte) {
+		flow, node, ok, err := decodeGetFlowsResponse(data)
+		if ok {
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := json.Marshal(flow.entry(node, 1)); err != nil {
+				t.Fatalf("accepted flow cannot be encoded: %v", err)
+			}
+		}
+	})
 }
 
 // End to end: the hub streams from a (fake) hubble-relay while a viewer is

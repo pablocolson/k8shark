@@ -177,12 +177,13 @@ user-visible capability.
   stderr only. Guide: `docs/mcp.md`.
 
 ### CLI
-- `tap` (Helm install from the embedded chart + port-forward + browser, auto-generates an API token unless
+- `tap` (Helm install from the embedded chart + port-forward + browser, auto-generates separate read, worker and admin tokens unless
   `--no-auth`), `clean`, `proxy`, `console`, `hub`, `worker`, `mcp`, `version`; global `--log-level`,
   `--log-format=text|json`.
 
 ### Deployment & operations
-- **Helm chart** (`helm/k8shark`, embedded in the binary): tokens, TLS, NetworkPolicy, PDB, ServiceMonitor,
+- **Helm chart** (`helm/k8shark`, embedded in the binary): distinct read, worker and admin tokens for authenticated installs,
+  scoped dashboard capture credential, TLS, default-on ingress NetworkPolicies, PDB, ServiceMonitor,
   priority classes, worker grace period, GOMEMLIMIT derived from limits, on-demand capture
   (`capture.onDemand.*` incl. `idleTimeout`), Hubble (`cilium.hubble.*` incl. `alwaysOn`), CrowdSec AppSec
   (`crowdsec.appsec.*`), namespace isolation + alerts (`isolation.*`), export, `logFormat`, images from

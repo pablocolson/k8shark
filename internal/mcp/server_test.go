@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -11,6 +12,60 @@ import (
 	"strings"
 	"testing"
 )
+
+func TestPcapRejectsNonPositiveLimits(t *testing.T) {
+	hits := make(chan struct{}, 2)
+	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits <- struct{}{}
+		http.Error(w, "must not reach hub", http.StatusBadRequest)
+	}))
+	defer hub.Close()
+	s := New(hub.URL, "", true, discardLogger())
+	for _, args := range []string{`{"limit":0}`, `{"limit":-1}`} {
+		resp := s.dispatch(t.Context(), rpcRequest{Method: "tools/call", ID: json.RawMessage("1"),
+			Params: json.RawMessage(`{"name":"export_pcap","arguments":` + args + `}`)})
+		body, err := json.Marshal(resp)
+		if err != nil || !bytes.Contains(body, []byte("at least 1")) {
+			t.Errorf("%s: expected positive-limit error, got %s (%v)", args, body, err)
+		}
+	}
+	if len(hits) != 0 {
+		t.Fatal("invalid limits reached the hub")
+	}
+}
+
+func TestStdioRejectsOversizeLine(t *testing.T) {
+	line := `{"jsonrpc":"2.0","id":42,"method":"ping","padding":"` + strings.Repeat("x", 1<<20) + `"}` + "\n"
+	s := New("http://hub.invalid", "", false, discardLogger())
+	var output bytes.Buffer
+	if err := s.serve(t.Context(), strings.NewReader(line), &output); err == nil {
+		t.Error("wanted input size error")
+	}
+	if strings.Contains(output.String(), `"id":42`) {
+		t.Error("oversized request was processed")
+	}
+}
+
+func TestMCPRejectsOversizedHubResponse(t *testing.T) {
+	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"totalEntries":0,"padding":"`)
+		chunk := strings.Repeat("x", 64<<10)
+		for range 260 {
+			if _, err := io.WriteString(w, chunk); err != nil {
+				return
+			}
+		}
+		_, _ = io.WriteString(w, `"}`)
+	}))
+	defer hub.Close()
+	s := New(hub.URL, "", false, discardLogger())
+	resp := s.dispatch(t.Context(), rpcRequest{Method: "tools/call", ID: json.RawMessage("1"),
+		Params: json.RawMessage(`{"name":"get_stats"}`)})
+	body, err := json.Marshal(resp)
+	if err != nil || !bytes.Contains(body, []byte("response exceeds")) {
+		t.Fatalf("want bounded response error, got %s (%v)", body, err)
+	}
+}
 
 // MCP-7: initialize returns a non-empty instructions field steering an agent
 // toward the cheap aggregate tools before raw entries.
