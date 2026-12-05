@@ -1,5 +1,6 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import userEvent from "@testing-library/user-event";
 import { App } from "./App";
 import type { Entry } from "./types";
 
@@ -45,7 +46,7 @@ it("narrows a permalink query with a removable destination chip while keeping it
 
   const chip = 'dst.name == "backend" and dst.namespace == "shop"';
   const remove = screen.getByRole("button", { name: `Remove filter ${chip}` });
-  expect(screen.getByRole("combobox")).toHaveValue(base);
+  expect(screen.getByRole("combobox", { name: "IFL filter expression" })).toHaveValue(base);
   const params = new URLSearchParams(location.search);
   expect(params.get("chip")).toBe(chip);
   expect(params.get("since")).toBe(range.since);
@@ -58,7 +59,7 @@ it("narrows a permalink query with a removable destination chip while keeping it
 
   fireEvent.click(remove);
   expect(new URLSearchParams(location.search).has("chip")).toBe(false);
-  expect(screen.getByRole("combobox")).toHaveFocus();
+  expect(screen.getByRole("combobox", { name: "IFL filter expression" })).toHaveFocus();
 });
 
 it("opens a trace across the retained history and restores the previous scope", async () => {
@@ -242,4 +243,87 @@ it("renders hub dependencies and opens the exact directed error pair within the 
       expect(url?.searchParams.get("until")).toBe(range.until);
     }
   });
+});
+
+it("saves, reloads, renames, applies and deletes a fixed focused view", async () => {
+  localStorage.removeItem("k8shark.savedViews");
+  const user = userEvent.setup();
+  const saved = new URLSearchParams({ ...range, filter: "http", status: "error", chip: 'src.namespace == "store"', view: "map", focus: "shop/backend" });
+  history.replaceState(null, "", `?${saved}`);
+  const first = render(<App />);
+  await user.click(screen.getByText("Saved views"));
+  await user.click(screen.getByRole("button", { name: "Save view" }));
+  await user.type(screen.getByRole("textbox", { name: "View name" }), "Incident");
+  await user.click(screen.getByRole("button", { name: "Save" }));
+  first.unmount();
+
+  history.replaceState(null, "", "/");
+  render(<App />);
+  await user.click(screen.getByText("Saved views"));
+  await user.selectOptions(screen.getByLabelText("Saved view"), "Incident");
+  await user.click(screen.getByRole("button", { name: "Rename view" }));
+  const name = screen.getByRole("textbox", { name: "View name" });
+  await user.clear(name);
+  await user.type(name, "Backend errors");
+  await user.click(screen.getByRole("button", { name: "Rename" }));
+  await user.click(screen.getByRole("button", { name: "Apply view" }));
+  const applied = new URLSearchParams(location.search);
+  for (const [key, value] of saved) expect(applied.get(key)).toBe(value);
+
+  await user.click(screen.getByText("Saved views"));
+  await user.click(screen.getByRole("button", { name: "Delete view" }));
+  expect(screen.queryByRole("option", { name: "Backend errors" })).not.toBeInTheDocument();
+});
+
+it("applies a saved live view when storage reads and writes throw", async () => {
+  const user = userEvent.setup();
+  const original = localStorage;
+  vi.stubGlobal("localStorage", {
+    ...original,
+    getItem: () => { throw new Error("blocked"); },
+    setItem: () => { throw new Error("blocked"); },
+  });
+  render(<App />);
+  await user.click(screen.getByText("Saved views"));
+  await user.click(screen.getByRole("button", { name: "Save view" }));
+  await user.type(screen.getByRole("textbox", { name: "View name" }), "Live incident");
+  await user.click(screen.getByRole("button", { name: "Save" }));
+  expect(screen.getByText("Saved views are available until this page is reloaded.")).toBeVisible();
+
+  await user.click(screen.getByRole("button", { name: "5m" }));
+  expect(new URLSearchParams(location.search).has("since")).toBe(true);
+  await user.click(screen.getByRole("button", { name: "Apply view" }));
+  expect(screen.getByRole("button", { name: "Live" })).toHaveAttribute("aria-pressed", "true");
+  expect(new URLSearchParams(location.search).has("since")).toBe(false);
+});
+
+it("copies the exact scope and selected entry", async () => {
+  const expected = new URLSearchParams({ ...range, filter: "http", protocol: "http", chip: "elapsedMs > 0", focus: "shop/backend", view: "list", entry: entry.id });
+  history.replaceState(null, "", `?${expected}`);
+  const user = userEvent.setup();
+  const writeText = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue();
+  try {
+    render(<App />);
+    await screen.findByRole("button", { name: "Copy finding" });
+    await user.click(screen.getByRole("button", { name: "Copy link" }));
+    expect(writeText).toHaveBeenCalledOnce();
+    const [url] = writeText.mock.calls[0];
+    const actual = new URL(url).searchParams;
+    expect(Object.fromEntries(actual)).toEqual(Object.fromEntries(expected));
+    expect(new URL(url).href).toBe(location.href);
+  } finally {
+    writeText.mockRestore();
+  }
+});
+
+it("keeps a missing entry permalink and its scope open after a 404", async () => {
+  const params = new URLSearchParams({ ...range, filter: "http", entry: "aged/out" });
+  history.replaceState(null, "", `?${params}`);
+  render(<App />);
+  expect(await screen.findByText("Entry no longer retained.")).toBeVisible();
+  expect(screen.getByText("GET /cart")).toBeVisible();
+  expect(Object.fromEntries(new URLSearchParams(location.search))).toEqual(Object.fromEntries(params));
+  fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+  expect(screen.queryByText("Entry no longer retained.")).not.toBeInTheDocument();
+  expect(new URLSearchParams(location.search).get("since")).toBe(range.since);
 });

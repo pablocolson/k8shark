@@ -179,6 +179,18 @@ body {
   font-family: var(--mono); color: var(--err); background: rgba(255, 107, 107, 0.1);
   border: 1px solid rgba(255, 107, 107, 0.3);
 }
+.saved-views { position: relative; }
+.saved-views-menu {
+  position: absolute; z-index: 20; width: max-content; max-width: min(90vw, 360px);
+  display: grid; gap: 8px; padding: 10px; background: var(--panel);
+  border: 1px solid var(--border); border-radius: 6px;
+}
+.saved-views-menu input, .saved-views-menu select, .map-toolbar select {
+  max-width: 100%; background: var(--bg-3); color: var(--text);
+  border: 1px solid var(--border); border-radius: 4px; padding: 3px 4px;
+}
+.saved-views-actions, .entry-link-status { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.entry-link-status { padding: 8px 18px; border-bottom: 1px solid var(--border); }
 .filter-actions { display: flex; align-items: center; gap: 10px; margin-top: 9px; }
 .count { color: var(--text-faint); font-family: var(--mono); font-size: 11px; margin-right: auto; }
 .toggle {
@@ -303,6 +315,15 @@ table.traffic thead th[aria-sort] { color: var(--accent); }
 .col-picker-item:hover { background: var(--suggest-hover-bg); }
 .col-pin { width: 30px; text-align: center; }
 .col-pin input { cursor: pointer; }
+
+.finding-dialog {
+  width: min(620px, calc(100% - 24px)); padding: 0;
+  color: var(--text); background: var(--bg); border: 1px solid var(--border); border-radius: 8px;
+}
+.finding-dialog::backdrop { background: rgb(0 0 0 / 55%); }
+.finding-dialog h2 { margin: 0; }
+.finding-preview { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; padding: 16px; }
+.finding-actions { display: flex; align-items: center; gap: 8px; padding: 0 16px 16px; }
 
 /* ---------- compare view ---------- */
 .compare-overlay {

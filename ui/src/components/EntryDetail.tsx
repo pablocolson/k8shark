@@ -1,5 +1,9 @@
 import type { KeyboardEvent, PointerEvent as ReactPointerEvent, ReactNode } from "react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { findingText } from "../finding";
+import { incidentLink } from "../query";
+import { ClipboardButton } from "./ClipboardButton";
+import { Modal } from "./Modal";
 import { curlCommand } from "../curl";
 import { conversationClause, endpointSideClause, iflString } from "../iflClause";
 import { rawBytes, renderHexDump } from "../rawView";
@@ -31,9 +35,13 @@ function usePanelWidth(): {
   onReset: () => void;
 } {
   const [width, setWidth] = useState<number>(() => {
-    const raw = typeof localStorage !== "undefined" && localStorage.getItem(DETAIL_WIDTH_KEY);
-    const parsed = raw ? Number(raw) : NaN;
-    return Number.isFinite(parsed) ? clampDetailWidth(parsed) : DETAIL_WIDTH_DEFAULT;
+    try {
+      const parsed = Number(localStorage.getItem(DETAIL_WIDTH_KEY) ?? NaN);
+      if (Number.isFinite(parsed)) return clampDetailWidth(parsed);
+    } catch {
+      // Storage may be disabled.
+    }
+    return DETAIL_WIDTH_DEFAULT;
   });
 
   const persist = useCallback((w: number) => {
@@ -82,6 +90,7 @@ export function EntryDetail({
 }) {
   const tabs = useMemo(() => visibleTabs(entry), [entry]);
   const [tab, setTab] = useState<TabId>("overview");
+  const [findingId, setFindingId] = useState<string>();
   const tabRefs = useRef<Partial<Record<TabId, HTMLButtonElement | null>>>({});
   const { width, onResizeStart, onReset } = usePanelWidth();
   const closeRef = useRef<HTMLButtonElement>(null);
@@ -91,6 +100,7 @@ export function EntryDetail({
   // Reset to Overview when switching entries so we never land on a now-empty tab.
   useEffect(() => setTab("overview"), [entry.id]);
   const active = tabs.includes(tab) ? tab : "overview";
+  const finding = findingId === entry.id ? findingText(entry, incidentLink("", entry.id).href) : "";
 
   // Standard tablist keyboard behavior: arrow keys move (and activate, since
   // these are simple "select on move" tabs), Home/End jump to the ends.
@@ -130,10 +140,24 @@ export function EntryDetail({
           {entry.pairing === "unpaired-response" ? entry.response.summary : entry.request.summary}
         </span>
         {entry.protocol === "http" && entry.pairing !== "unpaired-response" && <CurlButton entry={entry} />}
+        <button type="button" className="toggle" onClick={() => setFindingId(entry.id)}>Copy finding</button>
         <button ref={closeRef} type="button" className="icon-btn" onClick={onClose} title="close" aria-label="close">
           ✕
         </button>
       </div>
+
+      {finding && (
+        <Modal titleId="finding-title" className="finding-dialog" onClose={() => setFindingId(undefined)}>
+          <div className="compare-head">
+            <h2 id="finding-title" className="compare-title">Finding preview</h2>
+            <button type="button" className="icon-btn" onClick={() => setFindingId(undefined)} aria-label="Close finding preview">✕</button>
+          </div>
+          <pre className="mono finding-preview">{finding}</pre>
+          <div className="finding-actions">
+            <ClipboardButton label="Copy to clipboard" text={finding} />
+          </div>
+        </Modal>
+      )}
 
       <div className="detail-meta">
         <Meta k="status" v={String(entry.statusCode || entry.status || (entry.protocol === "kafka" ? "unknown" : "—"))} />

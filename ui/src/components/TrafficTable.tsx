@@ -183,7 +183,11 @@ export const TrafficTable = memo(function TrafficTable({
   const [frozenBase, setFrozenBase] = useState<Entry[] | null>(null);
 
   useEffect(() => {
-    localStorage.setItem(VISIBLE_COLUMNS_KEY, JSON.stringify([...visible]));
+    try {
+      localStorage.setItem(VISIBLE_COLUMNS_KEY, JSON.stringify([...visible]));
+    } catch {
+      // Keep using the selected columns in memory.
+    }
   }, [visible]);
 
   const toggleColumn = (key: string) => {

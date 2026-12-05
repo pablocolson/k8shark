@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { effectiveFilter, incidentParams, readIncidentQuery, type HistoricalRange, type IncidentQuery } from "./query";
+import { effectiveFilter, incidentLink, incidentParams, readIncidentQuery, type HistoricalRange, type IncidentQuery } from "./query";
 import { RangeBar } from "./components/RangeBar";
 import { useHub } from "./useHub";
 import { useCaptureSession } from "./useCaptureSession";
@@ -44,6 +44,7 @@ export function App() {
   const capture = useCaptureSession();
   const { paused, setPaused } = hub;
   const [pendingEntry, setPendingEntry] = useState(() => new URLSearchParams(location.search).get("entry"));
+  const [entryError, setEntryError] = useState<"missing" | "failed" | null>(null);
   const [selected, setSelected] = useState<Entry | null>(null);
   const [pinned, setPinned] = useState<Entry[]>([]);
   const [showCompare, setShowCompare] = useState(false);
@@ -66,6 +67,7 @@ export function App() {
         setPaused(true);
       }
       setPendingEntry(null);
+      setEntryError(null);
       setSelected(e);
     },
     [paused, range, ranked, setPaused]
@@ -73,6 +75,7 @@ export function App() {
 
   const closeSelection = useCallback(() => {
     setPendingEntry(null);
+    setEntryError(null);
     setSelected(null);
     if (autoPausedRef.current) {
       autoPausedRef.current = false;
@@ -128,6 +131,16 @@ export function App() {
     setPaused(false);
   }, [closeSelection, setPaused]);
 
+  const applySavedView = useCallback((search: string) => {
+    const params = new URLSearchParams(search);
+    resetSelectionAndPause();
+    setPreviousQuery(null);
+    setQuery(readIncidentQuery(params));
+    setView(parseView(search));
+    setMapFocus(params.get("focus") ?? "");
+    setSlowest(params.get("sort") === "elapsedMs");
+  }, [resetSelectionAndPause]);
+
   const changeRange = useCallback((next: HistoricalRange | null) => {
     resetSelectionAndPause();
     setQuery((current) => ({ ...current, range: next }));
@@ -141,22 +154,24 @@ export function App() {
     if (!pendingEntry) return;
     const controller = new AbortController();
     fetch(`/api/entry/${encodeURIComponent(pendingEntry)}`, { signal: controller.signal })
-      .then((r) => (r.ok ? r.json() : null))
-      .then((e) => {
-        if (!controller.signal.aborted && e) selectEntry(e);
+      .then((r) => {
+        if (controller.signal.aborted) return;
+        if (r.status === 404) setEntryError("missing");
+        else if (!r.ok) setEntryError("failed");
+        else return r.json();
       })
-      .catch(() => {})
-      .finally(() => {
-        if (!controller.signal.aborted) setPendingEntry(null);
+      .then((entry) => {
+        if (!controller.signal.aborted && entry) selectEntry(entry);
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setEntryError("failed");
       });
     return () => controller.abort();
     // Only fetch when resolving the permalink; selecting can change pause state.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pendingEntry]);
 
-  // Keep the URL in sync with filter/view/selection so the current view is
-  // bookmarkable and shareable, without piling up history entries.
-  useEffect(() => {
+  const scopeSearch = useMemo(() => {
     const params = incidentParams(query);
     if (view !== "list" || mapFocus) params.set("view", view);
     if (mapFocus) params.set("focus", mapFocus);
@@ -164,11 +179,15 @@ export function App() {
       params.set("sort", "elapsedMs");
       params.set("order", "desc");
     }
-    const id = selected?.id ?? pendingEntry;
-    if (id) params.set("entry", id);
-    const qs = params.toString();
-    history.replaceState(null, "", qs ? `${location.pathname}?${qs}` : location.pathname);
-  }, [query, view, mapFocus, ranked, selected, pendingEntry]);
+    return params.toString();
+  }, [query, view, mapFocus, ranked]);
+  const entryId = selected?.id ?? pendingEntry;
+  const permalink = useMemo(() => incidentLink(scopeSearch, entryId).href, [scopeSearch, entryId]);
+
+  // Share the same URL state with the address bar and clipboard.
+  useEffect(() => {
+    history.replaceState(null, "", permalink);
+  }, [permalink]);
 
   const activeProto = chips.find((chip) => chip.kind === "protocol")?.value;
   const activeStatus = chips.find((chip) => chip.kind === "status")?.value;
@@ -334,9 +353,18 @@ export function App() {
         entries={hub.entries}
         historicalRange={range}
         ranked={ranked}
+        savedScope={scopeSearch}
+        onApplySavedView={applySavedView}
+        permalink={permalink}
       />
       <RangeBar range={range} onChange={changeRange} />
       <Timeline filter={filter} onRangeSelect={selectRange} />
+      {entryError && (
+        <div className="entry-link-status">
+          <span role="status">{entryError === "missing" ? "Entry no longer retained." : "Could not load the linked entry."}</span>
+          <button type="button" className="toggle" onClick={closeDetail}>Dismiss</button>
+        </div>
+      )}
       {view === "list" ? (
         <div className="main split">
           <TrafficTable

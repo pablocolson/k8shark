@@ -138,11 +138,12 @@ user-visible capability.
 ### Dashboard (`ui/`)
 - **List**: virtualized live table, pause/resume, protocol pills and status chips, entry detail (overview,
   request/response, headers, bodies with JSON rendering, raw hex, L4 metadata, Cilium verdict panel), copy as
-  cURL, pin + **Compare** two entries (body diff), permalinks.
+  cURL, pin + **Compare** two entries (body diff), and a previewable plain-text finding with an entry permalink.
 - **Shared incident scope**: one Live/fixed time range (presets, editable bounds, URL-backed) across List, Top
   and Map; **drill-downs add removable filter chips** (`(base) and (chip)…`) instead of replacing the query;
   "open whole trace" with one-click restore of the previous scope.
-- **Filter bar**: IFL with autocomplete (fields, operators, observed values), recent filters, examples.
+- **Filter bar**: IFL with autocomplete (fields, operators, observed values), recent filters, examples, locally saved incident views, and a Copy link action for the current scope and
+  selected entry. A missing linked entry leaves the incident scope open.
 - **Timeline** with brush-to-range; **Top** (server-ranked groups by calls/errors/error %/p50/p95 with
   min-samples, "slowest requests"); **Map** (live overview and hub-ranked inbound/outbound dependencies for the focused service, with
   directed call/error drill-downs); **Policies** (Cilium); **Namespaces** (crossing
