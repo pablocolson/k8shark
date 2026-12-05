@@ -26,6 +26,21 @@ container = hub.fetch("containers").first
 check(container.fetch("args").none? { |arg| arg.start_with?("--export-file=") }, "file export should be opt-in")
 check(hub.fetch("volumes", []).none? { |volume| volume["name"] == "export" }, "default hub must not allocate an export volume")
 
+check(container.fetch("args").none? { |arg| arg.start_with?("--appsec-") }, "AppSec must be off by default")
+check(container.fetch("env", []).none? { |var| var["name"] == "K8SHARK_APPSEC_API_KEY" }, "disabled AppSec must not read a Secret")
+appsec = chart("--set", "crowdsec.appsec.enabled=true,crowdsec.appsec.apiKeySecret.name=mirror-key,crowdsec.appsec.apiKeySecret.key=value",
+               "--set", "crowdsec.appsec.ratePerSecond=7,crowdsec.appsec.maxConcurrency=3,crowdsec.appsec.maxBodyBytes=0,crowdsec.appsec.timeout=750ms",
+               "--set-string", 'crowdsec.appsec.url=http://appsec.crowdsec:7422/check,crowdsec.appsec.filter=dst.namespace == shop')
+container = pod(appsec, "k8shark-hub").fetch("containers").first
+args = ["--appsec-url=http://appsec.crowdsec:7422/check", "--appsec-filter=dst.namespace == shop",
+        "--appsec-rate-per-second=7", "--appsec-max-concurrency=3", "--appsec-max-body-bytes=0", "--appsec-timeout=750ms"]
+check(container.fetch("args").grep(/\A--appsec-/) == args, "AppSec arguments must preserve overrides without a key literal")
+env = container.fetch("env").find { |var| var["name"] == "K8SHARK_APPSEC_API_KEY" }
+check(env == { "name" => "K8SHARK_APPSEC_API_KEY", "valueFrom" => { "secretKeyRef" => { "name" => "mirror-key", "key" => "value" } } },
+      "AppSec must use the existing Secret through a hub environment variable")
+_, errors, status = render("--set", "crowdsec.appsec.enabled=true")
+check(!status.success? && errors.include?("crowdsec.appsec.apiKeySecret.name is required"), "enabled AppSec without a key Secret should fail rendering")
+
 path = "/var/lib/k8shark/export/entries.jsonl"
 hub = pod(chart("--set-string", "hub.export.file=#{path}",
                 "--set", "hub.tls.enabled=true,hub.tls.secretName=hub-cert",

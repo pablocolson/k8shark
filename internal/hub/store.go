@@ -21,14 +21,14 @@ type store struct {
 	byteBudget    int64
 	retainedBytes int64
 
-	// raw mirrors buf slot-for-slot with each entry's JSON, marshaled once in
-	// add (an entry is immutable after add — enrichment happens before). It
+	// raw mirrors buf slot-for-slot with each entry's JSON. Published entries
+	// are immutable: late corrections swap both the entry and its JSON. It
 	// feeds the WS fan-out and history replay so neither ever re-marshals.
 	raw [][]byte
 
 	// byID indexes live buffer entries for O(1) get(). Kept in sync with buf:
 	// an entry is added on write and removed when its slot is overwritten.
-	byID map[string]*api.Entry
+	byID map[string]int
 
 	// total is the lifetime ingest count and the source of every entry's Seq.
 	// It is atomic rather than mu-guarded so add() can assign Seq — and
@@ -90,7 +90,7 @@ func newStore(capacity int, budgets ...int64) *store {
 		raw:        make([][]byte, capacity),
 		capacity:   capacity,
 		byteBudget: budget,
-		byID:       map[string]*api.Entry{},
+		byID:       map[string]int{},
 		byProtocol: map[string]int64{},
 		byStatus:   map[string]int64{},
 		now:        time.Now,
@@ -141,7 +141,7 @@ func (s *store) add(e *api.Entry) []byte {
 		// Evict the entry currently in this slot from the id index before
 		// overwriting it (guarding against a same-id re-add having already
 		// replaced the mapping).
-		if s.byID[old.ID] == old {
+		if idx, ok := s.byID[old.ID]; ok && idx == s.next {
 			delete(s.byID, old.ID)
 		}
 		s.retainedBytes -= int64(len(s.raw[s.next]))
@@ -151,20 +151,10 @@ func (s *store) add(e *api.Entry) []byte {
 	s.buf[s.next] = e
 	s.raw[s.next] = raw
 	s.retainedBytes += int64(len(raw))
-	s.byID[e.ID] = e
+	s.byID[e.ID] = s.next
 
 	s.next = (s.next + 1) % s.capacity
-	for s.retainedBytes > s.byteBudget && s.live > 0 {
-		oldest := (s.next - s.live + s.capacity) % s.capacity
-		old := s.buf[oldest]
-		if old != nil && s.byID[old.ID] == old {
-			delete(s.byID, old.ID)
-		}
-		s.retainedBytes -= int64(len(s.raw[oldest]))
-		s.buf[oldest] = nil
-		s.raw[oldest] = nil
-		s.live--
-	}
+	s.enforceByteBudget()
 
 	s.byProtocol[string(e.Protocol)]++
 	if e.Status != "" {
@@ -178,6 +168,44 @@ func (s *store) add(e *api.Entry) []byte {
 	// critical section, so it never extends store.mu's hold time.
 	s.facets.observe(e)
 	return raw
+}
+
+// enforceByteBudget evicts oldest entries first. Caller holds s.mu.
+func (s *store) enforceByteBudget() {
+	for s.retainedBytes > s.byteBudget && s.live > 0 {
+		oldest := (s.next - s.live + s.capacity) % s.capacity
+		if old := s.buf[oldest]; old != nil {
+			if idx, ok := s.byID[old.ID]; ok && idx == oldest {
+				delete(s.byID, old.ID)
+			}
+		}
+		s.retainedBytes -= int64(len(s.raw[oldest]))
+		s.buf[oldest] = nil
+		s.raw[oldest] = nil
+		s.live--
+	}
+}
+
+// replace publishes a corrected copy of an entry without counting it as a new
+// capture. A late result must not overwrite an evicted or newer same-ID entry.
+func (s *store) replace(old, updated *api.Entry) ([]byte, error) {
+	raw, err := json.Marshal(updated)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	idx, ok := s.byID[old.ID]
+	if !ok || s.buf[idx] != old || int64(len(raw)) > s.byteBudget {
+		return nil, nil
+	}
+	s.retainedBytes += int64(len(raw) - len(s.raw[idx]))
+	s.buf[idx], s.raw[idx] = updated, raw
+	s.enforceByteBudget()
+	if s.buf[idx] != updated {
+		return nil, nil
+	}
+	return raw, nil
 }
 
 // observeRate folds e into the per-second buckets. Caller holds the lock.
@@ -409,7 +437,10 @@ func (s *store) recentBeforeSeqRaw(beforeSeq int64, limit int, match func(*api.E
 func (s *store) get(id string) *api.Entry {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.byID[id]
+	if idx, ok := s.byID[id]; ok {
+		return s.buf[idx]
+	}
+	return nil
 }
 
 // size returns how many ring buffer slots are currently filled (0..capacity)

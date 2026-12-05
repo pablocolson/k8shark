@@ -128,6 +128,13 @@ export function EntryDetail({
         {entry.protocol !== "amqp" && <Meta k="latency" v={`${entry.elapsedMs} ms`} />}
         <Meta k="node" v={entry.node} sub={entry.nodeIp} />
         <Meta k="time" v={new Date(entry.timestamp).toLocaleString([], { hour12: false })} />
+        {entry.appsec && (
+          <Meta
+            k="AppSec"
+            v={`${entry.appsec.action}${entry.appsec.httpStatus ? ` (HTTP ${entry.appsec.httpStatus})` : ""}`}
+            sub={`Detection only · ${new Date(entry.appsec.checkedAt).toLocaleString()}`}
+          />
+        )}
       </div>
 
       {/* EXT-3: end-to-end trace/request id, with a pivot to every entry sharing

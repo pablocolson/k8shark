@@ -1631,12 +1631,13 @@ func redactedRequestURI(u *url.URL, redact bool) string {
 // sensitiveHeaders are credential-bearing headers whose values are scrubbed
 // when redaction is on (keys are kept so their presence stays observable).
 var sensitiveHeaders = map[string]bool{
-	"authorization":       true,
-	"proxy-authorization": true,
-	"cookie":              true,
-	"set-cookie":          true,
-	"x-api-key":           true,
-	"x-auth-token":        true,
+	"authorization":             true,
+	"proxy-authorization":       true,
+	"cookie":                    true,
+	"set-cookie":                true,
+	"x-api-key":                 true,
+	"x-auth-token":              true,
+	"x-crowdsec-appsec-api-key": true,
 }
 
 const redactedValue = "[REDACTED]"

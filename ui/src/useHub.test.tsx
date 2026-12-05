@@ -263,4 +263,16 @@ describe("useHub flush updater", () => {
     const next = update([fakeEntry("old1"), fakeEntry("old2"), fakeEntry("old3")]);
     expect(next.map((e) => e.id)).toEqual(["new2", "new1", "old1"]);
   });
+
+  it("replaces a row in place and keeps a verdict if the original arrives late", () => {
+    const original = fakeEntry("original");
+    const corrected: Entry = {
+      ...original,
+      appsec: { action: "ban", httpStatus: 403, checkedAt: original.timestamp },
+    };
+    const first = fakeEntry("first");
+    expect(flushUpdater([corrected], 2)([first, original])).toEqual([first, corrected]);
+    expect(flushUpdater([original], 2)([first, corrected])).toEqual([first, corrected]);
+    expect(flushUpdater([corrected, original], 2)([])).toEqual([corrected]);
+  });
 });

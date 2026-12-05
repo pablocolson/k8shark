@@ -74,6 +74,7 @@ var fieldCatalog = []FieldSpec{
 	{Name: "response.status", Type: FieldTypeNumber, Operators: opsNumber, TrackValues: true},
 	{Name: "request.host", Type: FieldTypeString, Operators: opsString, TrackValues: true},
 	{Name: "request.path", Type: FieldTypeFreetext, Operators: opsText, TrackValues: false},
+	{Name: "appsec.action", Type: FieldTypeEnum, Operators: opsEnum, EnumValues: appSecActions},
 	{Name: "dns.question", Type: FieldTypeFreetext, Operators: opsText, TrackValues: false},
 	{Name: "dns.answer", Type: FieldTypeFreetext, Operators: opsText, TrackValues: false},
 	{Name: "redis.command", Type: FieldTypeEnum, Operators: opsEnum, TrackValues: true},

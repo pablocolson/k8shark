@@ -111,6 +111,7 @@ stringData:
 {{- if and $exportFile (not (and (eq (dir $exportFile) $exportDir) (eq (clean $exportFile) $exportFile))) }}
 {{- fail (printf "hub.export.file must be a file directly under %s (e.g. %s/entries.jsonl); the hub root filesystem is read-only." $exportDir $exportDir) }}
 {{- end }}
+{{- $appsec := .Values.crowdsec.appsec }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -221,9 +222,24 @@ spec:
             {{- with .Values.hub.export.webhook }}
             - --export-webhook={{ . }}
             {{- end }}
+            {{- if $appsec.enabled }}
+            - {{ printf "--appsec-url=%s" (required "crowdsec.appsec.url is required when the mirror is enabled" $appsec.url | replace "$" "$$") | quote }}
+            - {{ printf "--appsec-filter=%s" ($appsec.filter | replace "$" "$$") | quote }}
+            - "--appsec-rate-per-second={{ $appsec.ratePerSecond }}"
+            - "--appsec-max-concurrency={{ $appsec.maxConcurrency }}"
+            - "--appsec-max-body-bytes={{ $appsec.maxBodyBytes }}"
+            - "--appsec-timeout={{ $appsec.timeout }}"
+            {{- end }}
           {{- $goMemLimit := include "k8shark.hubGoMemLimit" . }}
-          {{- if or .Values.hub.apiToken .Values.hub.workerToken .Values.hub.adminToken $goMemLimit }}
+          {{- if or .Values.hub.apiToken .Values.hub.workerToken .Values.hub.adminToken $goMemLimit $appsec.enabled }}
           env:
+            {{- if $appsec.enabled }}
+            - name: K8SHARK_APPSEC_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "crowdsec.appsec.apiKeySecret.name is required when the mirror is enabled" $appsec.apiKeySecret.name | quote }}
+                  key: {{ required "crowdsec.appsec.apiKeySecret.key is required when the mirror is enabled" $appsec.apiKeySecret.key | quote }}
+            {{- end }}
             {{- if $goMemLimit }}
             # Soft heap ceiling at 80% of the container's memory limit, so the
             # GC pushes back before the cgroup hard limit becomes an OOMKill

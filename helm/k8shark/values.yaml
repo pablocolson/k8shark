@@ -202,6 +202,21 @@ cilium:
       secretName: ""
       serverName: ""
 
+# Mirror reconstructed HTTP to CrowdSec for detection, never inline blocking.
+# Read docs/crowdsec-appsec.md and configure notification-only profiles first.
+crowdsec:
+  appsec:
+    enabled: false
+    url: http://crowdsec-appsec-service.crowdsec:7422
+    apiKeySecret:
+      name: ""
+      key: api-key
+    filter: protocol == http
+    ratePerSecond: 10
+    maxConcurrency: 4
+    maxBodyBytes: 4096
+    timeout: 2s
+
 capture:
   onDemand:
     enabled: true

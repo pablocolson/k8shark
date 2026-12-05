@@ -58,6 +58,14 @@ describe("EntryDetail", () => {
     expect(screen.queryByText("latency")).not.toBeInTheDocument();
   });
 
+  it("identifies an AppSec verdict as detection only", () => {
+    const entry: Entry = { ...httpEntry, appsec: { action: "captcha", httpStatus: 403, checkedAt: httpEntry.timestamp } };
+    render(<EntryDetail entry={entry} onClose={vi.fn()} />);
+    expect(screen.getByText("AppSec")).toBeInTheDocument();
+    expect(screen.getByText("captcha (HTTP 403)")).toBeInTheDocument();
+    expect(screen.getByText(/detection only/i)).toBeInTheDocument();
+  });
+
   it("calls onClose from the close button", async () => {
     const user = userEvent.setup();
     const onClose = vi.fn();

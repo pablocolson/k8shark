@@ -29,6 +29,7 @@ func hubCmd() *cobra.Command {
 	var captureNamespace, captureDaemonSet string
 	var captureDefaultDuration, captureMaxDuration, captureIdleTimeout time.Duration
 	var hubble hub.HubbleOptions
+	var appSec hub.AppSecOptions
 	cmd := &cobra.Command{
 		Use:   "hub",
 		Short: "Run the hub server (aggregates worker traffic, serves the API)",
@@ -74,6 +75,7 @@ func hubCmd() *cobra.Command {
 				CaptureMaxDuration:     captureMaxDuration,
 				CaptureIdleTimeout:     captureIdleTimeout,
 				Hubble:                 hubble,
+				AppSec:                 appSec,
 			})
 			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
@@ -105,6 +107,13 @@ func hubCmd() *cobra.Command {
 	cmd.Flags().StringVar(&hubble.CertFile, "hubble-tls-cert", "", "client certificate for hubble-relay mTLS")
 	cmd.Flags().StringVar(&hubble.KeyFile, "hubble-tls-key", "", "client key for hubble-relay mTLS")
 	cmd.Flags().StringVar(&hubble.ServerName, "hubble-tls-server-name", "", "TLS server name expected from hubble-relay (e.g. *.hubble-relay.cilium.io)")
+	cmd.Flags().StringVar(&appSec.URL, "appsec-url", "", "mirror matching HTTP requests to this CrowdSec AppSec endpoint; empty disables")
+	cmd.Flags().StringVar(&appSec.APIKeyFile, "appsec-api-key-file", "", "read the AppSec bouncer key from this file instead of $K8SHARK_APPSEC_API_KEY")
+	cmd.Flags().StringVar(&appSec.Filter, "appsec-filter", "protocol == http", "IFL predicate selecting HTTP requests to mirror to AppSec")
+	cmd.Flags().IntVar(&appSec.RatePerSecond, "appsec-rate-per-second", 10, "maximum AppSec checks per second")
+	cmd.Flags().IntVar(&appSec.MaxConcurrency, "appsec-max-concurrency", 4, "maximum in-flight AppSec checks")
+	cmd.Flags().IntVar(&appSec.MaxBodyBytes, "appsec-max-body-bytes", 4096, "maximum captured body bytes to send to AppSec (0 = headers only)")
+	cmd.Flags().DurationVar(&appSec.Timeout, "appsec-timeout", 2*time.Second, "timeout for each AppSec check")
 	cmd.Flags().DurationVar(&captureIdleTimeout, "capture-idle-timeout", 10*time.Minute, "stop a running on-demand session after this long with no dashboard/API/MCP activity (0 = only at expiry)")
 	return cmd
 }

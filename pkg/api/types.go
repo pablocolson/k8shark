@@ -329,6 +329,14 @@ type Entry struct {
 	// Policy is the Cilium network-policy verdict of a ProtocolCilium entry,
 	// streamed from Hubble by the hub (nil on every captured entry).
 	Policy *PolicyVerdict `json:"policy,omitempty"`
+	AppSec *AppSecVerdict `json:"appsec,omitempty"`
+}
+
+// AppSecVerdict is a detection-only annotation, not an applied remediation.
+type AppSecVerdict struct {
+	Action     string    `json:"action"`
+	HTTPStatus int       `json:"httpStatus,omitempty"` // status received from AppSec, not the original response
+	CheckedAt  time.Time `json:"checkedAt"`
 }
 
 // PolicyVerdict is one Cilium policy decision (a PolicyVerdict or Drop event
