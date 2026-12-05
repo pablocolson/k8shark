@@ -1,6 +1,6 @@
 # CLAUDE.md
 
-Guidance for Claude Code (and any AI agent) working in this repository.
+Guidance for AI agents working in this repository.
 
 ## What this is
 
@@ -139,13 +139,16 @@ user-visible capability.
 - **List**: virtualized live table, pause/resume, protocol pills and status chips, entry detail (overview,
   request/response, headers, bodies with JSON rendering, raw hex, L4 metadata, Cilium verdict panel), copy as
   cURL, pin + **Compare** two entries (body diff), permalinks.
-- **Shared incident scope**: one Live/fixed time range (presets, editable bounds, URL-backed) across List, Top
-  and Map; **drill-downs add removable filter chips** (`(base) and (chip)…`) instead of replacing the query;
+- **Shared incident scope**: one Live/fixed time range (presets, editable bounds, URL-backed) across List, Top,
+  Map and Failures; **drill-downs add removable filter chips** (`(base) and (chip)…`) instead of replacing the query;
   "open whole trace" with one-click restore of the previous scope.
 - **Filter bar**: IFL with autocomplete (fields, operators, observed values), recent filters, examples.
 - **Timeline** with brush-to-range; **Top** (server-ranked groups by calls/errors/error %/p50/p95 with
   min-samples, "slowest requests"); **Map** (service graph); **Policies** (Cilium); **Namespaces** (crossing
   matrix, ingress hairpins, policy readiness).
+- **Compare windows**: server-ranked volume, error-rate, and p95 changes by workload, namespace, or HTTP
+  route, with retained coverage and one-click switching between windows in List drill-downs.
+- **Failures**: ranked error/warning signatures, baseline status and retained coverage, and scoped examples.
 - Badges for unpaired entries and non-allow AppSec verdicts; DNS, Kafka (decode state, error partition, group)
   and AMQP (direction, channel, ack scope) details in entry detail.
 - **Explained empty/stale states** (capture off, workers starting, no matches, request failed, stale Top).

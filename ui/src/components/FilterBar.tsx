@@ -59,8 +59,8 @@ interface Props {
   pausedCount: number;
   onTogglePause: () => void;
   onClear: () => void;
-  view: "list" | "map" | "top" | "policies" | "namespaces";
-  onViewChange: (v: "list" | "map" | "top" | "policies" | "namespaces") => void;
+  view: "list" | "map" | "top" | "policies" | "namespaces" | "failures" | "compare";
+  onViewChange: (v: "list" | "map" | "top" | "policies" | "namespaces" | "failures" | "compare") => void;
   count: number;
   truncated: boolean;
   filterError: string | null;
@@ -341,6 +341,14 @@ export function FilterBar({
           </button>
           <button className={view === "top" ? "active" : ""} onClick={() => onViewChange("top")}>
             Top
+          </button>
+          <button type="button" className={view === "compare" ? "active" : ""} aria-pressed={view === "compare"}
+            onClick={() => onViewChange("compare")} title="Compare traffic windows">
+            Compare
+          </button>
+          <button type="button" className={view === "failures" ? "active" : ""} aria-pressed={view === "failures"}
+            onClick={() => onViewChange("failures")}>
+            Failures
           </button>
           <button
             className={view === "policies" ? "active" : ""}

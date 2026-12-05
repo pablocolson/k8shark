@@ -30,7 +30,7 @@ function workloadLabelClause(side: "src" | "dst", namespace: string, label: stri
     `(${side}.workload == "" and (${side}.name == ${value} or (${side}.name == "" and ${side}.ip == ${value}))))`;
 }
 
-export function groupClause(groupBy: "workload" | "namespace" | "src.workload" | "dst.workload", key: string): string {
+export function groupClause(groupBy: "workload" | "namespace" | "src.workload" | "dst.workload" | "http_route", key: string): string {
   if (groupBy === "namespace") {
     return `src.namespace == ${iflString(key)} or dst.namespace == ${iflString(key)}`;
   }
@@ -39,4 +39,8 @@ export function groupClause(groupBy: "workload" | "namespace" | "src.workload" |
   const namespace = slash < 0 ? "" : key.slice(0, slash);
   const label = key.slice(slash + 1);
   return `(${workloadLabelClause("src", namespace, label)}) or (${workloadLabelClause("dst", namespace, label)})`;
+}
+
+export function entryIdsClause(ids: string[]): string {
+  return ids.map((id) => `entry.id == ${iflString(id)}`).join(" or ");
 }

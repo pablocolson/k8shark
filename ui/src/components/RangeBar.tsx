@@ -1,31 +1,17 @@
 import { memo, useRef, useState } from "react";
-import type { HistoricalRange } from "../query";
-
-function localInput(iso: string) {
-  const date = new Date(iso);
-  return new Date(date.getTime() - date.getTimezoneOffset() * 60_000).toISOString().slice(0, 23);
-}
-
-function recentRange(minutes: number): HistoricalRange {
-  const now = Date.now();
-  return { since: new Date(now - minutes * 60_000).toISOString(), until: new Date(now).toISOString() };
-}
-
-function rangeLabel(range: HistoricalRange) {
-  const format = (iso: string) => new Date(iso).toLocaleString();
-  return `${format(range.since)} – ${format(range.until)} (end exclusive)`;
-}
+import { localInput, rangeLabel, trailingRange, type HistoricalRange } from "../query";
 
 const PRESETS = [[5, "5m"], [15, "15m"], [60, "1h"]] as const;
 
-export const RangeBar = memo(function RangeBar({ range, onChange }: {
+export const RangeBar = memo(function RangeBar({ range, onChange, comparisonSwitch }: {
   range: HistoricalRange | null;
   onChange: (range: HistoricalRange | null) => void;
+  comparisonSwitch?: { label: string; onClick: () => void };
 }) {
   const [custom, setCustom] = useState(false);
   const [error, setError] = useState("");
   const customButton = useRef<HTMLButtonElement>(null);
-  const { since, until } = range ?? (custom ? recentRange(15) : { since: "", until: "" });
+  const { since, until } = range ?? (custom ? trailingRange(15) : { since: "", until: "" });
 
   return (
     <div className="range-bar">
@@ -35,7 +21,7 @@ export const RangeBar = memo(function RangeBar({ range, onChange }: {
           {range ? "Back to live" : "Live"}
         </button>
         {PRESETS.map(([minutes, label]) => (
-          <button type="button" key={minutes} onClick={() => { setCustom(false); onChange(recentRange(minutes)); }}>
+          <button type="button" key={minutes} onClick={() => { setCustom(false); onChange(trailingRange(minutes)); }}>
             {label}
           </button>
         ))}
@@ -43,6 +29,7 @@ export const RangeBar = memo(function RangeBar({ range, onChange }: {
           onClick={() => { setError(""); setCustom(!custom); }}>Custom</button>
       </div>
       <span className="label" aria-live="polite">{range ? rangeLabel(range) : "Live traffic"}</span>
+      {comparisonSwitch && <button type="button" className="toggle" onClick={comparisonSwitch.onClick}>{comparisonSwitch.label}</button>}
       {custom && (
         <form id="custom-range" key={range ? since + until : "live"} onSubmit={(event) => {
           event.preventDefault();

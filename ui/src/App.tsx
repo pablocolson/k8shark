@@ -10,20 +10,22 @@ import { TrafficTable } from "./components/TrafficTable";
 import { TrafficEmptyState } from "./components/TrafficEmptyState";
 import { EntryDetail } from "./components/EntryDetail";
 import { ServiceMap } from "./components/ServiceMap";
+import { FailuresView } from "./components/FailuresView";
+import { TrafficDiffView } from "./components/TrafficDiffView";
 import { TopView } from "./components/TopView";
 import { CompareView } from "./components/CompareView";
 import { PoliciesView } from "./components/PoliciesView";
 import { NamespacesView } from "./components/NamespacesView";
 import { KonamiShark } from "./components/KonamiShark";
 import { isTypingTarget } from "./dom";
-import type { Entry } from "./types";
+import type { Entry, TrafficDiffWindows } from "./types";
 
-type View = "list" | "map" | "top" | "policies" | "namespaces";
+type View = "list" | "map" | "top" | "policies" | "namespaces" | "failures" | "compare";
 
 // parseView maps the ?view= query param to a View, defaulting to the list.
 function parseView(search: string): View {
   const v = new URLSearchParams(search).get("view");
-  return v === "map" || v === "top" || v === "policies" || v === "namespaces" ? v : "list";
+  return v === "map" || v === "top" || v === "policies" || v === "namespaces" || v === "failures" || v === "compare" ? v : "list";
 }
 
 function focusFilter() {
@@ -261,6 +263,27 @@ export function App() {
     [closeSelection]
   );
 
+  const openFailureExamples = useCallback((clause: string, id?: string) => {
+    setSlowest(false);
+    applyClauseAndShowList(clause);
+    if (id) setPendingEntry(id);
+  }, [applyClauseAndShowList]);
+
+  const [comparison, setComparison] = useState<(TrafficDiffWindows & { clause: string }) | null>(null);
+  const openComparisonEntries = useCallback((clause: string, windows: TrafficDiffWindows) => {
+    // Capture the bounds used by the hub when pivoting out of a rolling window.
+    const current = range ?? windows.current;
+    setComparison({ ...windows, current, clause });
+    setSlowest(false);
+    changeRange(current);
+    applyClauseAndShowList(clause);
+  }, [range, changeRange, applyClauseAndShowList]);
+
+  const otherComparisonRange = comparison && view === "list" &&
+    chips.some((chip) => chip.kind === "clause" && chip.value === comparison.clause)
+    ? range === comparison.current ? comparison.baseline : range === comparison.baseline ? comparison.current : null
+    : null;
+
   const openSlowest = useCallback(() => {
     resetSelectionAndPause();
     setSlowest(true);
@@ -332,7 +355,11 @@ export function App() {
         historicalRange={range}
         ranked={ranked}
       />
-      <RangeBar range={range} onChange={changeRange} />
+      <RangeBar range={range} onChange={changeRange}
+        comparisonSwitch={otherComparisonRange ? {
+          label: range === comparison?.current ? "Switch to baseline window" : "Switch to current window",
+          onClick: () => changeRange(otherComparisonRange),
+        } : undefined} />
       <Timeline filter={filter} onRangeSelect={selectRange} />
       {view === "list" ? (
         <div className="main split">
@@ -367,6 +394,14 @@ export function App() {
       ) : view === "policies" ? (
         <div className="main">
           <PoliciesView onApply={applyClauseAndShowList} />
+        </div>
+      ) : view === "compare" ? (
+        <div className="main">
+          <TrafficDiffView filter={filter} range={range} onPivot={openComparisonEntries} />
+        </div>
+      ) : view === "failures" ? (
+        <div className="main">
+          <FailuresView filter={filter} range={range} onExamples={openFailureExamples} />
         </div>
       ) : view === "namespaces" ? (
         <div className="main">
