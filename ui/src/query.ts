@@ -5,6 +5,26 @@ export interface HistoricalRange {
   until: string;
 }
 
+export function localInput(iso: string) {
+  const date = new Date(iso);
+  return new Date(date.getTime() - date.getTimezoneOffset() * 60_000).toISOString().slice(0, 23);
+}
+
+export function rangeLabel(range: HistoricalRange) {
+  const format = (iso: string) => new Date(iso).toLocaleString();
+  return `${format(range.since)} – ${format(range.until)} (end exclusive)`;
+}
+
+export const DEFAULT_LIVE_MINUTES = 15;
+
+export function trailingRange(minutes: number, now = Date.now()): HistoricalRange {
+  return { since: new Date(now - minutes * 60_000).toISOString(), until: new Date(now).toISOString() };
+}
+
+export function precedingRange({ since, until }: HistoricalRange): HistoricalRange {
+  return { since: new Date(2 * Date.parse(since) - Date.parse(until)).toISOString(), until: since };
+}
+
 export function readRange(params: URLSearchParams): HistoricalRange | null {
   const since = params.get("since");
   const until = params.get("until");

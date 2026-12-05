@@ -10,6 +10,7 @@ import { TrafficTable } from "./components/TrafficTable";
 import { TrafficEmptyState } from "./components/TrafficEmptyState";
 import { EntryDetail } from "./components/EntryDetail";
 import { ServiceMap } from "./components/ServiceMap";
+import { FailuresView } from "./components/FailuresView";
 import { TopView } from "./components/TopView";
 import { CompareView } from "./components/CompareView";
 import { PoliciesView } from "./components/PoliciesView";
@@ -18,12 +19,12 @@ import { KonamiShark } from "./components/KonamiShark";
 import { isTypingTarget } from "./dom";
 import type { Entry } from "./types";
 
-type View = "list" | "map" | "top" | "policies" | "namespaces";
+type View = "list" | "map" | "top" | "policies" | "namespaces" | "failures";
 
 // parseView maps the ?view= query param to a View, defaulting to the list.
 function parseView(search: string): View {
   const v = new URLSearchParams(search).get("view");
-  return v === "map" || v === "top" || v === "policies" || v === "namespaces" ? v : "list";
+  return v === "map" || v === "top" || v === "policies" || v === "namespaces" || v === "failures" ? v : "list";
 }
 
 function focusFilter() {
@@ -261,6 +262,12 @@ export function App() {
     [closeSelection]
   );
 
+  const openFailureExamples = useCallback((clause: string, id?: string) => {
+    setSlowest(false);
+    applyClauseAndShowList(clause);
+    if (id) setPendingEntry(id);
+  }, [applyClauseAndShowList]);
+
   const openSlowest = useCallback(() => {
     resetSelectionAndPause();
     setSlowest(true);
@@ -367,6 +374,10 @@ export function App() {
       ) : view === "policies" ? (
         <div className="main">
           <PoliciesView onApply={applyClauseAndShowList} />
+        </div>
+      ) : view === "failures" ? (
+        <div className="main">
+          <FailuresView filter={filter} range={range} onExamples={openFailureExamples} />
         </div>
       ) : view === "namespaces" ? (
         <div className="main">

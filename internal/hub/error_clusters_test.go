@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"testing"
 	"time"
 
@@ -93,6 +94,24 @@ func TestHandleErrorClustersRanksByIncrease(t *testing.T) {
 	var got errorClustersResponse
 	if err := json.Unmarshal(rec.Body.Bytes(), &got); rec.Code != http.StatusOK || err != nil ||
 		len(got.Clusters) != 1 || got.Clusters[0].DstWorkload != "new" {
+		t.Fatalf("status = %d, decode = %v: %s", rec.Code, err, rec.Body)
+	}
+}
+
+func TestErrorClusterExamplesFilter(t *testing.T) {
+	s := New(discardLogger(), Options{})
+	for _, id := range []string{"demo/One", "demo/Two", "demo/one"} {
+		e := mkEntry(time.Unix(10, 0), api.ProtocolHTTP, "error", 1, api.Endpoint{}, api.Endpoint{})
+		e.ID = id
+		s.store.add(e)
+	}
+
+	q := url.Values{"filter": {`protocol == http and (entry.id == "demo/One" or entry.id == "demo/Two")`}}
+	rec := httptest.NewRecorder()
+	s.handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/entries?"+q.Encode(), nil))
+	var got []api.Entry
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); rec.Code != http.StatusOK || err != nil ||
+		len(got) != 2 || got[0].ID != "demo/Two" || got[1].ID != "demo/One" {
 		t.Fatalf("status = %d, decode = %v: %s", rec.Code, err, rec.Body)
 	}
 }

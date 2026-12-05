@@ -350,3 +350,29 @@ export interface FieldMeta {
 export interface FieldsResponse {
   fields: FieldMeta[];
 }
+
+// GET /api/error-clusters (internal/hub/error_clusters.go).
+export interface ErrorCluster {
+  signature: string;
+  signatureVersion: number;
+  protocol: Protocol;
+  dstNamespace: string;
+  dstWorkload: string;
+  status: "error" | "warning";
+  statusCode: number;
+  summary: string;
+  count: number;
+  baselineCount: number;
+  baselineStatus: "seen" | "absent_in_retained_baseline" | "unknown";
+  firstSeen: string;
+  lastSeen: string;
+  exampleIds: string[];
+}
+
+export interface ErrorClustersResponse {
+  clusters: ErrorCluster[];
+  totalClusters: number;
+  truncated: boolean;
+  scannedEntries: number;
+  coverage: { oldestRetained: string | null; newestRetained: string | null };
+}

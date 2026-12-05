@@ -40,3 +40,7 @@ export function groupClause(groupBy: "workload" | "namespace" | "src.workload" |
   const label = key.slice(slash + 1);
   return `(${workloadLabelClause("src", namespace, label)}) or (${workloadLabelClause("dst", namespace, label)})`;
 }
+
+export function entryIdsClause(ids: string[]): string {
+  return ids.map((id) => `entry.id == ${iflString(id)}`).join(" or ");
+}

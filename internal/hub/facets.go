@@ -53,6 +53,7 @@ var (
 // canonical name. Value extraction reuses fieldGetter directly -- no
 // duplicated accessors here.
 var fieldCatalog = []FieldSpec{
+	{Name: "entry.id", Type: FieldTypeString, Operators: []string{"==", "!="}},
 	{Name: "protocol", Type: FieldTypeEnum, Operators: opsEnum, TrackValues: true,
 		EnumValues: []string{"http", "dns", "redis", "valkey", "postgres", "mysql", "mongodb", "kafka", "tcp", "udp", "icmp", "amqp", "ws", "cilium"}},
 	{Name: "status", Type: FieldTypeEnum, Operators: opsEnum, TrackValues: true,
