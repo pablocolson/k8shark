@@ -415,6 +415,10 @@ type Entry struct {
 	// inferred, a separate logical ingress path.
 	Crossings        []NamespaceCrossing `json:"crossings,omitempty"`
 	IngressAmbiguous bool                `json:"ingressAmbiguous,omitempty"`
+	// Compact marks a hub-projected row (live stream, /ws?view=compact): no
+	// headers, bodies, raw samples or heavy protocol detail. Long previews
+	// are clipped. GET /api/entry/{id} returns the full entry.
+	Compact bool `json:"compact,omitempty"`
 }
 
 // HTTPResponseOpen reports whether this is a provisional response snapshot.
@@ -514,6 +518,8 @@ type Envelope struct {
 	Entries       []*Entry       `json:"entries,omitempty"`
 	HTTPUpdates   []*Entry       `json:"httpUpdates,omitempty"` // worker completion snapshots accompanying an entryBatch
 	RemovedIDs    []string       `json:"removedIds,omitempty"`  // hub corrections that no longer match the client's live filter
+	Count         int            `json:"count,omitempty"`       // len(Entries), sent first to compact front clients
+	Captures      *int           `json:"captures,omitempty"`    // compact batch's non-revision count, when different from Count
 	Stats         *Stats         `json:"stats,omitempty"`
 	Hello         *Hello         `json:"hello,omitempty"`
 	Filter        string         `json:"filter,omitempty"`

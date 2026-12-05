@@ -134,8 +134,15 @@ user-visible capability.
   `/api/pcap` (synthesized pcap), `/api/workers`, `/api/fields`, `/api/policies`, `/api/appsec`,
   `/api/namespaces/flows`, capture session endpoints.
 - **WebSocket fan-out** to dashboards with live server-side filters (`MsgFilter`), shared batch bytes per
-  distinct filter, slow-client drop accounting. A corrected entry is filtered on its corrected fields: sent
-  again if it matches, retracted in the same live batch format if it matched before and no longer does.
+  distinct filter and view mode, slow-client drop accounting. A corrected entry is filtered on its corrected
+  fields: sent again if it matches, retracted in the same live batch format if it no longer matches.
+- **Compact rows** (`/ws?view=compact`, opt-in; other clients get full entries): an allow-list projection
+  (`internal/hub/row.go`, marked `compact`) without headers, bodies, raw samples or heavy protocol detail.
+  Payload previews are clipped at 512 bytes before the ellipsis. Filters evaluate full entries; compact
+  batches lead with `count` and, when different, `captures` (rows without a revision). They use the same
+  revision and retraction semantics as full batches.
+  Row JSON is cached on first use for each retained revision and counts toward the ring's byte budget.
+  Classify new `api.Entry`/`Payload` fields in the projection and its test.
 - **Auth**: separate API (read), worker (ingest) and admin (mutations) bearer tokens; WebSocket bearer via
   `Sec-WebSocket-Protocol`; same-origin CORS + `--allow-origin`; **cross-site mutation guard** (Origin /
   Sec-Fetch-Site); loud WARN + Helm NOTES when running unauthenticated; optional TLS (`--tls-cert/--tls-key`).
@@ -172,6 +179,10 @@ user-visible capability.
 - **List**: virtualized live table, pause/resume, protocol pills and status chips, entry detail (overview,
   request/response, headers, bodies with JSON rendering, raw hex, L4 metadata, Cilium verdict panel), copy as
   cURL, pin + **Compare** two entries (body diff), and a previewable plain-text finding with an entry permalink.
+- **Detail on demand**: opening or pinning a live row fetches `/api/entry/{id}`; compare can use the full pinned
+  snapshot even after eviction. The detail cache is bounded (50 entries, 30 s) and live corrections invalidate
+  it. If full detail is unavailable, the panel identifies the summary row; paused compact batches can be
+  counted without decoding the entries.
 - **Shared incident scope**: one Live/fixed time range (presets, editable bounds, URL-backed) across List, Top,
   Map and Failures; **drill-downs add removable filter chips** (`(base) and (chip)…`) instead of replacing the query;
   "open whole trace" with one-click restore of the previous scope.
@@ -188,7 +199,8 @@ user-visible capability.
   and AMQP (direction, channel, ack scope) details in entry detail.
 - **Explained empty/stale states** (capture off, workers starting, no matches, request failed, stale Top).
 - **Capture controls**: start/stop on-demand sessions with duration, "capture off" state, auto-off notice.
-- **Exports**: JSON, CSV, pcap (hub-synthesized).
+- **Exports**: JSON (fetches full entries; unavailable details remain marked `compact` in a `-partial` file),
+  CSV (summary columns), pcap (hub-synthesized; only full entries in the local fallback).
 - Light/dark theme, keyboard sorting and row navigation, a focus-trapped comparison dialog with focus
   restoration, and a resizable detail panel.
 

@@ -554,6 +554,7 @@ func (we *workerEntry) lastSeenTime() time.Time {
 // never take a different path from an unbatched one.
 func (s *Server) ingest(e *api.Entry) {
 	e.AppSec, e.Rev, e.HTTPStreamRevision = nil, 0, false // only the hub sets verdicts and revisions
+	e.Compact = false
 	s.resolver.enrichEndpoints(e)
 	s.isolation.annotate(e)
 	raw := s.store.add(e)
@@ -1039,6 +1040,9 @@ type frontClient struct {
 	// can't silently pool clients whose predicates differ. Guarded by mu
 	// alongside pred.
 	filterKey string
+	// compact selects rows instead of full entries (?view=compact); fixed for
+	// the life of the connection.
+	compact bool
 	// queuedBytes is the total size of the frames sitting in send, kept so the
 	// queue can be bounded by bytes and not just by slot count (see trySend).
 	queuedBytes atomic.Int64
@@ -1084,6 +1088,7 @@ func (s *Server) handleFront(w http.ResponseWriter, r *http.Request) {
 		send:      make(chan []byte, 256),
 		pred:      pred,
 		filterKey: filterKeySource(r.URL.Query().Get("filter")),
+		compact:   r.URL.Query().Get("view") == viewCompact,
 	}
 	if filterErr != nil {
 		c.filterKey = filterKeyReject
@@ -1165,39 +1170,58 @@ const replayBatchSize = 100
 
 // replayHistory resends up to 500 recent entries matching pred, oldest first
 // so the UI appends chronologically, as chunked MsgEntryBatch frames
-// assembled from the store's cached JSON — no re-marshaling per connection or
-// filter swap. Used on initial connect and after a live filter swap. pred is
-// taken as a parameter rather than read from c.pred so callers can snapshot
-// under it before c.pred (and therefore live broadcast matching) switches
-// over — see the callers' comments.
+// assembled from the store's cached JSON (rows for a compact client) — no
+// re-marshaling per connection or filter swap. Used on initial connect and
+// after a live filter swap. pred is taken as a parameter rather than read from
+// c.pred so callers can snapshot under it before c.pred (and therefore live
+// broadcast matching) switches over — see the callers' comments.
 func (s *Server) replayHistory(c *frontClient, pred Predicate) {
-	history := s.store.recentRaw(500, pred) // newest first
+	var history [][]byte
+	var rows []cachedRow
+	if c.compact {
+		rows = s.store.recentRows(500, pred)
+	} else {
+		history = s.store.recentRaw(500, pred)
+	}
 	// Walk chunks from the slice's tail (the oldest entries) toward its head,
 	// reversing within each chunk, so the client sees strict chronological
 	// order across all frames.
-	for end := len(history); end > 0; end -= replayBatchSize {
-		start := end - replayBatchSize
-		if start < 0 {
-			start = 0
+	for end := len(history) + len(rows); end > 0; end -= replayBatchSize {
+		start := max(0, end-replayBatchSize)
+		raws := make([][]byte, 0, end-start)
+		captures := 0
+		for i := end - 1; i >= start; i-- {
+			if c.compact {
+				raws = append(raws, rows[i].b)
+				if rows[i].e.Rev == 0 {
+					captures++
+				}
+			} else {
+				raws = append(raws, history[i])
+			}
 		}
-		chunk := history[start:end]
-		raws := make([][]byte, 0, len(chunk))
-		for i := len(chunk) - 1; i >= 0; i-- {
-			raws = append(raws, chunk[i])
+		if c.compact {
+			c.trySend(assembleRowBatch(raws, captures))
+		} else {
+			c.trySend(assembleBatch(raws))
 		}
-		c.trySend(assembleBatch(raws))
 	}
 }
 
 // assembleBatch builds a MsgEntryBatch frame by splicing cached per-entry
 // JSON into the envelope — the entries are never re-marshaled.
 func assembleBatch(raws [][]byte) []byte {
-	size := len(`{"type":"entryBatch","entries":[]}`) + len(raws)
+	return spliceBatch(`{"type":"entryBatch","entries":[`, raws)
+}
+
+// spliceBatch joins raws into prefix's open array and closes the envelope.
+func spliceBatch(prefix string, raws [][]byte) []byte {
+	size := len(prefix) + len(`]}`) + len(raws)
 	for _, r := range raws {
 		size += len(r)
 	}
 	b := make([]byte, 0, size)
-	b = append(b, `{"type":"entryBatch","entries":[`...)
+	b = append(b, prefix...)
 	for i, r := range raws {
 		if i > 0 {
 			b = append(b, ',')
@@ -1341,6 +1365,9 @@ func (s *Server) queueBroadcast(p pendingEntry) {
 // entries' cached JSON. A client whose send buffer is full drops the whole
 // batch (counted per entry in broadcastDropped, keeping the metric's unit).
 //
+// Compact clients get the same matches as rows, marshaled once per entry and
+// grouped apart from full clients with the same filter.
+//
 // Clients that share a filter share the work: the predicate is snapshotted
 // once per client per flush (rather than re-locked per entry), clients with
 // the same filter key are grouped, and each group runs the per-entry match
@@ -1375,6 +1402,7 @@ func (s *Server) flushBroadcast() {
 	// frames for this flush.
 	type filterGroup struct {
 		pred    Predicate
+		compact bool
 		clients []*frontClient
 	}
 
@@ -1382,41 +1410,73 @@ func (s *Server) flushBroadcast() {
 	defer s.mu.RUnlock()
 
 	groups := make([]*filterGroup, 0, len(s.frontClients))
-	byKey := make(map[string]*filterGroup, len(s.frontClients))
+	type groupKey struct {
+		filter  string
+		compact bool
+	}
+	byKey := make(map[groupKey]*filterGroup, len(s.frontClients))
 	for c := range s.frontClients {
 		pred, key := c.snapshotFilter()
+		group := groupKey{key, c.compact}
 		if key != "" {
-			if g := byKey[key]; g != nil {
+			if g := byKey[group]; g != nil {
 				g.clients = append(g.clients, c)
 				continue
 			}
 		}
-		g := &filterGroup{pred: pred, clients: []*frontClient{c}}
+		g := &filterGroup{pred: pred, compact: c.compact, clients: []*frontClient{c}}
 		if key != "" {
-			byKey[key] = g
+			byKey[group] = g
 		}
 		groups = append(groups, g)
 	}
 
 	raws := make([][]byte, 0, len(batch))
+	var rows [][]byte // per pending entry, shared across compact filters
 	for _, g := range groups {
 		raws = raws[:0]
 		var removed map[int64]api.EntryRef
-		for _, p := range batch {
-			if g.pred == nil || g.pred(p.entry) {
-				raws = append(raws, p.raw)
-				delete(removed, p.entry.Seq)
-			} else if p.prev != nil && g.pred(p.prev) {
-				if removed == nil {
-					removed = make(map[int64]api.EntryRef)
+		captures := 0
+		if g.compact && rows == nil {
+			rows = make([][]byte, len(batch))
+		}
+		for i, p := range batch {
+			if g.pred != nil && !g.pred(p.entry) {
+				if p.prev != nil && g.pred(p.prev) {
+					if removed == nil {
+						removed = make(map[int64]api.EntryRef)
+					}
+					removed[p.entry.Seq] = api.EntryRef{ID: p.entry.ID, Seq: p.entry.Seq, Rev: p.entry.Rev}
 				}
-				removed[p.entry.Seq] = api.EntryRef{ID: p.entry.ID, Seq: p.entry.Seq, Rev: p.entry.Rev}
+				continue
+			}
+			delete(removed, p.entry.Seq)
+			b := p.raw
+			if g.compact {
+				if rows[i] == nil {
+					rows[i] = s.store.rowJSON(p.entry)
+					if rows[i] == nil {
+						s.log.Error("marshal compact row", "id", p.entry.ID)
+					}
+				}
+				b = rows[i]
+			}
+			if b != nil {
+				raws = append(raws, b)
+				if g.compact && p.entry.Rev == 0 {
+					captures++
+				}
 			}
 		}
 		if len(raws) == 0 && len(removed) == 0 {
 			continue
 		}
-		frame := assembleBatch(raws)
+		var frame []byte
+		if g.compact {
+			frame = assembleRowBatch(raws, captures)
+		} else {
+			frame = assembleBatch(raws)
+		}
 		if len(removed) > 0 {
 			retracted := make([]api.EntryRef, 0, len(removed))
 			ids := make([]string, 0, len(removed))
