@@ -376,7 +376,7 @@ func (s *Server) viewerActive() bool {
 }
 
 // trackViewers records viewer activity for the idle auto-stop: the dashboard
-// (which polls /api/capture/session every 2s while open), REST and MCP
+// (which polls /api/capture/session every few seconds while open), REST and MCP
 // clients all go through /api or the front /ws. Workers (/ws/worker),
 // probes and metrics scrapes don't count as someone watching.
 func (s *Server) trackViewers(h http.Handler) http.Handler {
@@ -847,7 +847,7 @@ func (s *Server) handleCaptureStop(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) captureLoop(ctx context.Context) {
 	s.captureTick(ctx, time.Now())
-	t := time.NewTicker(5 * time.Second)
+	t := time.NewTicker(captureReconcileInterval)
 	defer t.Stop()
 	for {
 		select {

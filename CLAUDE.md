@@ -124,6 +124,8 @@ user-visible capability.
   Sec-Fetch-Site); loud WARN + Helm NOTES when running unauthenticated; optional TLS (`--tls-cert/--tls-key`).
 - **On-demand capture sessions**: the hub schedules/unschedules the worker DaemonSet (reserved nodeSelector,
   GitOps/Argo CD compatible), expiring sessions, **idle auto-stop** when nobody uses the dashboard/API/MCP.
+  `/api/capture/session` is served from the 5 s reconcile pass's snapshot (`observedAt`; refreshed on
+  start/stop/expiry, live read only past 10 s), so Kubernetes API calls don't grow with open dashboards.
 - **Continuous export**: JSONL file (rotating, writable volume in Helm, `k8shark_hub_export_file_disabled`) and
   batched webhook.
 - **Hubble integration** (`--hubble-relay`, h2c or TLS/mTLS, hand-rolled gRPC): streams Cilium PolicyVerdict +
