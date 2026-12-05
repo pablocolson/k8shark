@@ -3,18 +3,25 @@
 package capture
 
 import (
+	"errors"
+	"log/slog"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/google/gopacket"
 	"github.com/google/gopacket/afpacket"
 	"github.com/google/gopacket/layers"
+	"golang.org/x/sys/unix"
 )
 
-// liveSource wraps an AF_PACKET ring and adapts it to a gopacket.PacketSource.
+// liveSource owns the AF_PACKET ring and its reader goroutine.
 type liveSource struct {
-	tp  *afpacket.TPacket
-	src *gopacket.PacketSource
+	tp   *afpacket.TPacket
+	ch   chan gopacket.Packet
+	stop chan struct{}
+	done chan struct{}
+	once sync.Once
 }
 
 // afpacketComputeSize picks a TPACKET_V3 ring geometry sized to ~targetMB,
@@ -35,7 +42,7 @@ func afpacketComputeSize(targetMB, snaplen, pageSize int) (frameSize, blockSize,
 	return frameSize, blockSize, numBlocks
 }
 
-func newLive(iface string, snaplen int, ports Ports) (PacketSource, error) {
+func newLive(iface string, snaplen int, ports Ports, log *slog.Logger) (PacketSource, error) {
 	frameSize, blockSize, numBlocks := afpacketComputeSize(48, snaplen, os.Getpagesize())
 	opts := []interface{}{
 		afpacket.OptFrameSize(frameSize),
@@ -69,10 +76,45 @@ func newLive(iface string, snaplen int, ports Ports) (PacketSource, error) {
 
 	src := gopacket.NewPacketSource(tp, layers.LayerTypeEthernet)
 	src.NoCopy = true
-	return &liveSource{tp: tp, src: src}, nil
+	l := &liveSource{
+		tp: tp, ch: make(chan gopacket.Packet, 1000),
+		stop: make(chan struct{}), done: make(chan struct{}),
+	}
+	go func() {
+		defer close(l.done)
+		if err := streamLivePackets(src, l.ch, l.stop); err != nil {
+			log.Error("AF_PACKET read failed", "err", err)
+		}
+	}()
+	return l, nil
 }
 
-func (l *liveSource) Packets() <-chan gopacket.Packet { return l.src.Packets() }
+// Use NextPacket so terminal read errors end the capture, and so a paused
+// consumer can stop the ring reader even while its output queue is full.
+func streamLivePackets(src *gopacket.PacketSource, out chan<- gopacket.Packet, stop <-chan struct{}) error {
+	defer close(out)
+	for {
+		select {
+		case <-stop:
+			return nil
+		default:
+		}
+		pkt, err := src.NextPacket()
+		if err != nil {
+			if errors.Is(err, afpacket.ErrTimeout) || errors.Is(err, unix.EAGAIN) {
+				continue
+			}
+			return err
+		}
+		select {
+		case out <- pkt:
+		case <-stop:
+			return nil
+		}
+	}
+}
+
+func (l *liveSource) Packets() <-chan gopacket.Packet { return l.ch }
 
 // Stats reads the kernel's own cumulative packet/drop counters for this
 // socket (TPACKET_V3's tp_packets/tp_drops via getsockopt). Unlike our
@@ -87,6 +129,10 @@ func (l *liveSource) Stats() (RingStats, bool) {
 }
 
 func (l *liveSource) Close() error {
-	l.tp.Close()
+	l.once.Do(func() {
+		close(l.stop)
+		<-l.done // the finite poll timeout lets the reader stop before unmapping
+		l.tp.Close()
+	})
 	return nil
 }

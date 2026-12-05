@@ -575,6 +575,7 @@ func (s *Server) handleWorker(w http.ResponseWriter, r *http.Request) {
 				if row != nil {
 					row.info.Version = version
 					row.info.Connected = true
+					row.info.CaptureLive = false // wait for this connection's first report
 					row.info.ConnectedAt = now
 					row.info.LastSeen = now
 				}
@@ -1683,6 +1684,15 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 				v = 1
 			}
 			fmt.Fprintf(&b, "k8shark_worker_connected{node=%q} %d\n", wi.Node, v)
+		}
+		fmt.Fprintf(&b, "# HELP k8shark_worker_capture_live Whether a connected worker reports active packet capture.\n")
+		fmt.Fprintf(&b, "# TYPE k8shark_worker_capture_live gauge\n")
+		for _, wi := range workers {
+			v := 0
+			if wi.Connected && wi.CaptureLive {
+				v = 1
+			}
+			fmt.Fprintf(&b, "k8shark_worker_capture_live{node=%q} %d\n", wi.Node, v)
 		}
 		fmt.Fprintf(&b, "# HELP k8shark_worker_ring_drops_total AF_PACKET kernel ring packets dropped before userspace saw them.\n")
 		fmt.Fprintf(&b, "# TYPE k8shark_worker_ring_drops_total counter\n")

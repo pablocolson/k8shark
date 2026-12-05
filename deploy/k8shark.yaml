@@ -146,6 +146,8 @@ metadata:
   name: k8shark-worker
   namespace: k8shark
   labels: { app.kubernetes.io/part-of: k8shark, app.kubernetes.io/name: k8shark-worker }
+# The pod restarts when a running AF_PACKET source fails. Capture state is
+# reported via k8shark_worker_capture_live on the hub's /metrics endpoint.
 spec:
   selector:
     matchLabels: { app.kubernetes.io/name: k8shark-worker }
