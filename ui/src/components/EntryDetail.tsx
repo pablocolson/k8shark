@@ -363,6 +363,9 @@ function MessageTab({
     } else {
       push(rows, "reply", p.redis?.reply);
       push(rows, "reply type", p.redis?.replyType);
+      push(rows, "error kind", p.redis?.errorKind);
+      push(rows, "cluster slot", p.redis?.slot);
+      push(rows, "redirect target", p.redis?.redirectTarget);
     }
   } else if (protocol === "mysql") {
     if (side === "request") {

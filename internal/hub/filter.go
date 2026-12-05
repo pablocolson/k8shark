@@ -618,6 +618,13 @@ func numericFieldGetter(field string) func(*api.Entry) (float64, bool) {
 			}
 			return float64(e.Request.Redis.PipelineDepth), true
 		}
+	case "redis.slot":
+		return func(e *api.Entry) (float64, bool) {
+			if d := e.Response.Redis; d != nil && d.Slot != nil {
+				return float64(*d.Slot), true
+			}
+			return 0, false
+		}
 	case "mysql.error":
 		return func(e *api.Entry) (float64, bool) {
 			if e.Response.MySQL == nil || e.Response.MySQL.ErrorCode == 0 {
@@ -980,6 +987,24 @@ func fieldGetter(field string) func(*api.Entry) string {
 				return e.Response.Redis.Reply
 			}
 			return ""
+		}
+	case "redis.errorkind", "redis.slot", "redis.redirecttarget":
+		return func(e *api.Entry) string {
+			d := e.Response.Redis
+			if d == nil {
+				return ""
+			}
+			switch strings.ToLower(field) {
+			case "redis.errorkind":
+				return d.ErrorKind
+			case "redis.redirecttarget":
+				return d.RedirectTarget
+			default:
+				if d.Slot != nil {
+					return strconv.Itoa(*d.Slot)
+				}
+				return ""
+			}
 		}
 	case "postgres.error", "pg.code":
 		return func(e *api.Entry) string {

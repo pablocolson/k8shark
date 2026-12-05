@@ -114,6 +114,9 @@ export interface RedisDetail {
   dbIndex?: number;
   pipelineDepth?: number;
   attributes?: Record<string, string>;
+  errorKind?: string;
+  slot?: number;
+  redirectTarget?: string;
 }
 
 export interface PGColumn {

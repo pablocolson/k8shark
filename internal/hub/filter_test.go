@@ -56,6 +56,23 @@ func TestCompileFilter(t *testing.T) {
 	}
 }
 
+func TestRedisRedirectFilters(t *testing.T) {
+	e := &api.Entry{Response: api.Payload{Redis: &api.RedisDetail{
+		ErrorKind: "moved", Slot: new(int), RedirectTarget: "cache:6380",
+	}}}
+	for _, expr := range []string{
+		`redis.errorKind == "moved"`, `redis.slot == 0`, `redis.slot < 1`,
+		`redis.redirectTarget == "cache:6380"`,
+	} {
+		pred, err := CompileFilter(expr)
+		if err != nil {
+			t.Errorf("%s: %v", expr, err)
+		} else if !pred(e) || pred(&api.Entry{}) {
+			t.Errorf("%s: must match only the redirect", expr)
+		}
+	}
+}
+
 // TestNamespaceFilter exercises the bare "namespace"/"ns" field, which
 // matches either src or dst rather than a single struct field — sample()
 // isn't useful here since both sides share the same namespace, so this uses

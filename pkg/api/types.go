@@ -213,12 +213,15 @@ type DNSDetail struct {
 
 // RedisDetail is the rich RESP request/response extras.
 type RedisDetail struct {
-	Args          []string          `json:"args,omitempty"`          // full command incl. every arg (request)
-	Reply         string            `json:"reply,omitempty"`         // fully rendered reply (response)
-	ReplyType     string            `json:"replyType,omitempty"`     // "string"|"array"|"error"|"integer"|"map"|"set"|"push"|"null"
-	DBIndex       int               `json:"dbIndex,omitempty"`       // tracked from SELECT n
-	PipelineDepth int               `json:"pipelineDepth,omitempty"` // outstanding pipelined requests when this one was queued
-	Attributes    map[string]string `json:"attributes,omitempty"`    // RESP3 |attribute pairs
+	Args           []string          `json:"args,omitempty"`          // full command incl. every arg (request)
+	Reply          string            `json:"reply,omitempty"`         // fully rendered reply (response)
+	ReplyType      string            `json:"replyType,omitempty"`     // "string"|"array"|"error"|"integer"|"map"|"set"|"push"|"null"
+	DBIndex        int               `json:"dbIndex,omitempty"`       // tracked from successful SELECT n
+	PipelineDepth  int               `json:"pipelineDepth,omitempty"` // outstanding pipelined requests when this one was queued
+	Attributes     map[string]string `json:"attributes,omitempty"`    // RESP3 |attribute pairs
+	ErrorKind      string            `json:"errorKind,omitempty"`
+	Slot           *int              `json:"slot,omitempty"` // non-nil on a parsed cluster redirect, including slot 0
+	RedirectTarget string            `json:"redirectTarget,omitempty"`
 }
 
 // PGColumn is one RowDescription column.

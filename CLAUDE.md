@@ -78,7 +78,8 @@ user-visible capability.
   within 30 s on a closed stream / 10 min on a live one), the connection stops pairing and entries are emitted
   as `unpaired-request` / `unpaired-response` with a reason (`pairing` filter field, UI badge) — never attached
   to the wrong request.
-- **Redis / Valkey** (RESP2/RESP3, pipelines, pub/sub pushes, `SELECT` db tracking; Valkey by port).
+- **Redis / Valkey** (RESP2/RESP3, pipelined subscription confirmations and standalone pub/sub messages,
+  DB tracking from successful `SELECT`, filterable errors and `MOVED`/`ASK` targets; Valkey by port).
 - **PostgreSQL** (simple + extended query, portals, bind params, row counts, SQLSTATE errors, tx status,
   multi-statement simple queries coalesced at ReadyForQuery, PortalSuspended).
 - **MySQL/MariaDB** (COM_QUERY, prepared statements incl. PREPARE_OK definition blocks, result sets, errors).
@@ -245,7 +246,8 @@ MySQL, MongoDB, Kafka, AMQP 0-9-1, generic L4 (tcp/udp flows + icmp)** — see "
 3306 MySQL, 27017 MongoDB, 9092 Kafka, 5672 AMQP, 53 DNS-over-TCP, configurable extra ports, else content
 sniff / HTTP); UDP → DNS handler or generic UDP flow; ICMP →
 per-packet entry. Any TCP conn that produced an L7 entry is flagged (`markL7`) so it isn't also emitted as a
-generic L4 flow. eBPF-decrypted TLS streams dispatch by content-sniff instead of port (see
+generic L4 flow. Redis/Valkey groups subscription confirmations and applies `SELECT` in reply order.
+eBPF-decrypted TLS streams dispatch by content-sniff instead of port (see
 `internal/worker/tls_pipeline.go`), since there's no port to key on once the traffic is already decrypted.
 
 Adding a protocol: write `internal/worker/dissect_<proto>.go` with a `consume<Proto>` that calls

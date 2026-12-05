@@ -199,6 +199,22 @@ func genEntry(rnd *rand.Rand, node, nodeIP string, seq int64) *api.Entry {
 			Raw:   demoRaw("+OK\r\n"),
 		}
 		e.Status, e.StatusCode = "success", 0
+		if rnd.Intn(5) == 0 {
+			kind := "MOVED"
+			if rnd.Intn(2) == 0 {
+				kind = "ASK"
+			}
+			slot, target := rnd.Intn(16384), "10.0.2.24:6379"
+			reply := fmt.Sprintf("%s %d %s", kind, slot, target)
+			e.Response = api.Payload{
+				Summary: reply, Body: "-" + reply, Raw: demoRaw("-" + reply + "\r\n"),
+				Redis: &api.RedisDetail{
+					Reply: "-" + reply, ReplyType: "error", ErrorKind: strings.ToLower(kind),
+					Slot: &slot, RedirectTarget: target,
+				},
+			}
+			e.Status = "error"
+		}
 	case 3: // Postgres
 		q := pgQueries[rnd.Intn(len(pgQueries))]
 		e.Protocol = api.ProtocolPostgres

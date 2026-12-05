@@ -114,6 +114,9 @@ timeout. A truncated `NOERROR` reply has outcome `other`, not `nodata`.
 | `redis.reply` | freetext |
 | `redis.db` | number |
 | `redis.pipelinedepth` | number |
+| `redis.errorKind` | enum (`moved`, `ask`, `wrongtype`, `noauth`, `oom`, `loading`, `busy`, `other`) |
+| `redis.slot` | number (0–16383, only on parsed cluster redirects) |
+| `redis.redirectTarget` | string (the endpoint announced by the server, not an observed retry) |
 
 ### Postgres
 
