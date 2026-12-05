@@ -109,6 +109,11 @@ func toolOutputSchema(tool string) map[string]any {
 		add("coverage", "object")
 		add("totalClusters", "integer")
 		add("truncated", "boolean")
+	case "get_capture_status":
+		add("mode", "string")
+		add("state", "string")
+		add("capturing", "boolean")
+		add("workers", "object")
 	case "get_workers", "list_filter_fields":
 		add(outputWrapper(tool), "array")
 	case "start_pcap":

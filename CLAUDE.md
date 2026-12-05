@@ -163,7 +163,8 @@ user-visible capability.
 - Tools: `get_stats`, `list_entries` (bounded JSON pages, `nextCursor`, `sort: newest|slowest`), `get_entry`
   (`detail: summary|full`), `get_traffic_summary` (ranked), `get_service_graph` (bounded, `totalEdges`),
   `diff_traffic` (hub-side, coverage-aware), `find_error_clusters` (hub-side, baseline), `get_timeline`
-  (auto-coarsened buckets), `get_workers`, `list_filter_fields`, `list_namespaces`, `list_workloads`, gated
+  (auto-coarsened buckets), `get_workers`, `get_capture_status` (continuous vs on-demand session state + worker
+  capturing/paused rollup, so "no traffic" is distinguishable from "capture off"), `list_filter_fields`, `list_namespaces`, `list_workloads`, gated
   `start_pcap`/`export_pcap` (`--allow-capture`, single rolling `latest.pcap`).
 - Argument validation (unknown/mistyped args → tool error), structured results for capable clients, logs on
   stderr only. Guide: `docs/mcp.md`.

@@ -584,6 +584,14 @@ func (s *Server) registerTools() {
 			handler:     s.handleGetWorkers,
 		},
 		{
+			name: "get_capture_status",
+			description: "Report whether traffic is being captured right now: mode (continuous or on-demand), " +
+				"session state, expiry, worker readiness and a connected/capturing/paused worker rollup. Check it " +
+				"before concluding that missing traffic means nothing happened.",
+			inputSchema: noArgs(),
+			handler:     s.handleGetCaptureStatus,
+		},
+		{
 			name: "list_filter_fields",
 			description: "List every IFL filter field with its type, operators and most-seen values — call this before " +
 				"writing non-trivial filters.",

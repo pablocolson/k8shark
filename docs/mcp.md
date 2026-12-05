@@ -82,6 +82,7 @@ generates one by default), pass it with `--hub-token` or the
 | `list_entries` | Filtered entries with newest or slowest ordering and cursor pagination. |
 | `get_entry` | One entry's summary, or captured headers, bodies and raw samples with `detail=full`. |
 | `get_workers` | Per-node capture status: ring drops, TLS capture, paused state. |
+| `get_capture_status` | Whether anything is being captured now: `mode` (`continuous` when on-demand capture is disabled, else `on-demand` with session `state`, `expiresAt`, `idleTimeout`, desired/ready workers, `error`), a connected/capturing/paused worker rollup, `capturing`, and a `note`. Check before reading an empty result as "nothing happened". |
 | `list_filter_fields` | The IFL field catalog (call before writing non-trivial filters). |
 | `list_namespaces`, `list_workloads` | Observed namespaces/workloads to scope filters. |
 | `start_pcap` (`export_pcap`) | Exports buffered traffic as a synthesized PCAP. Available only with `--allow-capture`. Returns the path to `k8shark/captures/latest.pcap` in the user's cache; copy it elsewhere to keep it before another export replaces it. |
