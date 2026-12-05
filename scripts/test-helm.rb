@@ -52,3 +52,13 @@ custom = chart("--set", "worker.priorityClassName=system-node-critical,worker.te
 worker = pod(custom, "k8shark-worker")
 check(worker["priorityClassName"] == "system-node-critical" && worker["terminationGracePeriodSeconds"] == 0, "missing worker overrides")
 check(!pod(custom, "k8shark-hub").key?("priorityClassName"), "worker priority class must not affect the hub")
+
+json = chart("--set", "logFormat=json")
+%w[k8shark-hub k8shark-worker].each do |name|
+  default_args = pod(defaults, name).fetch("containers").first.fetch("args")
+  check(default_args.none? { |arg| arg.start_with?("--log-format=") }, "#{name} should leave the default text format to the binary")
+  json_args = pod(json, name).fetch("containers").first.fetch("args")
+  check(json_args.include?("--log-format=json"), "#{name} is missing the JSON log format flag")
+end
+_, errors, status = render("--set", "logFormat=yaml")
+check(!status.success? && errors.include?("logFormat must be text or json"), "invalid log format should fail rendering")

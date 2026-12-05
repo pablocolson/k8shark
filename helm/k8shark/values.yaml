@@ -356,3 +356,6 @@ metrics:
     additionalLabels: {}
 
 logLevel: info
+# logFormat: structured logs on stderr for the hub and worker (text or json).
+# text uses the binary's default and needs no flag, including on older images.
+logFormat: text

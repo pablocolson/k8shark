@@ -66,6 +66,9 @@ spec:
             - --node-ip=$(NODE_IP)
             - --iface={{ .Values.worker.iface }}
             - --log-level={{ .Values.logLevel }}
+            {{- with include "k8shark.logFormatArg" . }}
+            - {{ . }}
+            {{- end }}
             {{- if .Values.worker.demo }}
             - --demo
             {{- end }}

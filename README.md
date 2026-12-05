@@ -109,6 +109,9 @@ registry/tag, plus how to wire an `imagePullSecrets` for a private registry.
 | `k8shark mcp` | Run an MCP server exposing captured traffic to AI agents (`get_stats`, `list_entries`, `get_entry`, `get_traffic_summary`, `get_timeline`, `diff_traffic`, `find_error_clusters`, `get_workers`, `list_filter_fields`, `list_namespaces`, `list_workloads`). `--hub-token` when the hub requires auth; `--print-config` prints a ready-to-paste client config block. **Setup guide: [docs/mcp.md](docs/mcp.md).** |
 | `k8shark version` | Print the version. |
 
+Use `--log-format=json` for structured JSON logs (default: `text`). Logs
+always go to stderr, leaving stdout available for MCP's JSON-RPC messages.
+
 Cleanup keeps the namespace even with `--keep-namespace=false`; the legacy
 `--keep-namespace` flag remains accepted. **`k8shark clean --delete-namespace`
 deletes the entire namespace and ALL remaining resources**, including unrelated
@@ -141,6 +144,7 @@ verify a private-CA cert on its `wss://` hub connection).
 | `image.registry` | `ghcr.io/pcolson-inherent` | Image registry/repo prefix. |
 | `image.tag` | `latest` | Image tag — pin this for real deployments (`latest` + `IfNotPresent` silently no-ops on upgrade). |
 | `imagePullSecrets` | `[]` | Pull-secret names (e.g. `[{name: my-secret}]`) added to all three workloads, for a private `image.registry`. |
+| `logFormat` | `text` | Hub and worker log format on stderr. Set `json` for structured log ingestion. |
 | `hub.nodeSelector` / `worker.nodeSelector` / `front.nodeSelector` | `{}` | Per-component scheduling constraints (`affinity` and `tolerations` exist too). |
 | `priorityClassName` / `worker.priorityClassName` | `""` | Independent hub and worker priority classes; empty uses the cluster default. Set `worker.priorityClassName=system-node-critical` to match the plain manifest. |
 | `worker.tolerations` | `[{operator: Exists}]` | Defaults to tolerating every taint so the capture DaemonSet covers all nodes — narrow it to exclude nodes. |

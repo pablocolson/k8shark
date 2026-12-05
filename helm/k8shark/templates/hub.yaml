@@ -178,6 +178,9 @@ spec:
             - hub
             - --port={{ .Values.hub.port }}
             - --log-level={{ .Values.logLevel }}
+            {{- with include "k8shark.logFormatArg" . }}
+            - {{ . }}
+            {{- end }}
             {{- if .Values.capture.onDemand.enabled }}
             - --on-demand-capture
             - --capture-namespace={{ .Release.Namespace }}

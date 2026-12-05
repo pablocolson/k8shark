@@ -81,6 +81,9 @@ mount it read-write at `/var/lib/k8shark/export` in the hub container. The
 files are lost when the pod is replaced. `/metrics` reports
 `k8shark_hub_export_file_disabled 1` if an error disables file export.
 
+For JSON logs, add `--log-format=json` to the hub and worker container
+arguments. The default is text; both formats go to stderr.
+
 ## Verification checklist
 
 1. Pods are up, and the worker DaemonSet has one pod per node — including
