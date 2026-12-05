@@ -238,10 +238,15 @@ function OverviewTab({ entry }: { entry: Entry }) {
     push(rows, "status", rs.statusCode);
     push(rows, "content-type", rs.contentType);
   } else if (proto === "dns") {
+    const dns = rs.dns ?? rq.dns;
     push(rows, "question", rq.question);
     push(rows, "type", rq.dns?.questions?.[0]?.type);
     push(rows, "answer", rs.answer);
     push(rows, "rcode", rs.dns?.rcode);
+    const outcome = dns?.outcome;
+    push(rows, "outcome", outcome === "no-reply" ? "no reply observed" : outcome === "nodata" ? "no data" : outcome);
+    push(rows, "transport", dns?.transport);
+    push(rows, "truncated (TC)", dns?.transport ? (dns.truncated ? "yes" : "no") : undefined);
   } else if (proto === "redis" || proto === "valkey") {
     push(rows, "command", rq.command);
     push(rows, "db", rq.redis?.dbIndex);

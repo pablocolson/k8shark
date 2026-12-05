@@ -880,6 +880,28 @@ func fieldGetter(field string) func(*api.Entry) string {
 			}
 			return ""
 		}
+	case "dns.outcome", "dns.transport", "dns.truncated":
+		field := strings.ToLower(field)
+		return func(e *api.Entry) string {
+			d := e.Response.DNS
+			if d == nil {
+				d = e.Request.DNS
+			}
+			if d == nil {
+				return ""
+			}
+			switch field {
+			case "dns.outcome":
+				return d.Outcome
+			case "dns.transport":
+				return d.Transport
+			case "dns.truncated":
+				if d.Transport != "" { // older entries never recorded the TC bit
+					return strconv.FormatBool(d.Truncated)
+				}
+			}
+			return ""
+		}
 	case "redis.db":
 		return func(e *api.Entry) string {
 			if e.Request.Redis != nil {

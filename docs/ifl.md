@@ -97,6 +97,13 @@ Which operators a given field accepts depends on its **type**:
 | `dns.rcode` | enum |
 | `dns.type` | enum |
 | `dns.authoritative` `dns.recursionavailable` | enum |
+| `dns.outcome` | enum (`answer` `nxdomain` `servfail` `refused` `nodata` `no-reply` `other`) |
+| `dns.transport` | enum (`udp` `tcp`) |
+| `dns.truncated` | enum (`true` `false`; DNS header TC bit) |
+
+`nodata` is a complete `NOERROR` reply with no answer of the requested type.
+`no-reply` means no reply was observed in the capture; it does not establish a
+timeout. A truncated `NOERROR` reply has outcome `other`, not `nodata`.
 
 ### Redis / Valkey
 

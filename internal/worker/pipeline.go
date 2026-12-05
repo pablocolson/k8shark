@@ -50,8 +50,8 @@ type pipeline struct {
 	seq atomic.Uint64
 
 	mu         sync.Mutex
-	conns      map[string]*connState    // request/response pairing, keyed by canonical conn
-	dns        map[string]*dnsPending   // DNS query pairing, keyed by client+message-id
+	conns      map[string]*connState // request/response pairing, keyed by canonical conn
+	dns        map[dnsPairKey]*dnsPending
 	mongo      map[string]*mongoPending // MongoDB pairing, keyed by conn+requestID (see dissect_mongo.go)
 	kafka      map[string]*kafkaPending // Kafka pairing, keyed by conn+correlationID (see dissect_kafka.go)
 	maxPending int                      // per-map cap, set before capture starts
@@ -101,7 +101,7 @@ func newPipeline(s *sink, node, nodeIP string, log *slog.Logger) *pipeline {
 		nodeIP:         nodeIP,
 		log:            log,
 		conns:          map[string]*connState{},
-		dns:            map[string]*dnsPending{},
+		dns:            map[dnsPairKey]*dnsPending{},
 		mongo:          map[string]*mongoPending{},
 		kafka:          map[string]*kafkaPending{},
 		maxPending:     defaultMaxPending,
@@ -1117,13 +1117,68 @@ func wsOpcodeName(op byte) string {
 
 // --- DNS over UDP -----------------------------------------------------------
 
+type dnsPairKey struct {
+	clientIP, serverIP     string
+	clientPort, serverPort int
+	transport              string
+	id                     uint16
+}
+
+func dnsKey(client, server api.Endpoint, transport string, id uint16) dnsPairKey {
+	return dnsPairKey{client.IP, server.IP, client.Port, server.Port, transport, id}
+}
+
 type dnsPending struct {
-	question  string
-	questions []api.DNSQuestion
-	id        int
-	src, dst  api.Endpoint
-	ts        time.Time
-	raw       *api.RawView
+	req             api.Payload
+	questions       []dnsQuestion
+	src, dst        api.Endpoint
+	ts              time.Time
+	requireQuestion bool
+}
+
+type dnsQuestion struct {
+	name  string
+	typ   layers.DNSType
+	class layers.DNSClass
+}
+
+// DNS folds ASCII letters only; other octets in labels are significant.
+func dnsNameEqual(a string, b []byte) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	fold := func(c byte) byte {
+		if c >= 'A' && c <= 'Z' {
+			return c + ('a' - 'A')
+		}
+		return c
+	}
+	for i := range b {
+		if fold(a[i]) != fold(b[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func dnsQuestionsMatch(want []dnsQuestion, got []layers.DNSQuestion) bool {
+	if len(want) != len(got) {
+		return false
+	}
+	for i, q := range got {
+		if want[i].typ != q.Type || want[i].class != q.Class || !dnsNameEqual(want[i].name, q.Name) {
+			return false
+		}
+	}
+	return true
+}
+
+func dnsWireQuestions(qs []layers.DNSQuestion) []dnsQuestion {
+	out := make([]dnsQuestion, len(qs))
+	for i, q := range qs {
+		out[i] = dnsQuestion{name: string(q.Name), typ: q.Type, class: q.Class}
+	}
+	return out
 }
 
 // handleDNS processes a single UDP packet that carries a DNS layer. raw is
@@ -1137,48 +1192,69 @@ func (p *pipeline) handleDNS(netFlow gopacket.Flow, udp *layers.UDP, dns *layers
 		p.dnsQuery(
 			api.Endpoint{IP: srcIP, Port: int(udp.SrcPort)},
 			api.Endpoint{IP: dstIP, Port: int(udp.DstPort), Name: "dns"},
-			dns, raw)
+			"udp", dns, raw)
 		return
 	}
 	// Response: the client is now the destination.
-	p.dnsResponse(dstIP, int(udp.DstPort), dns, raw)
+	p.dnsResponse(
+		api.Endpoint{IP: dstIP, Port: int(udp.DstPort)},
+		api.Endpoint{IP: srcIP, Port: int(udp.SrcPort), Name: "dns"},
+		"udp", dns, raw)
 }
 
-// dnsQuery records a query awaiting its response, keyed by the client
-// endpoint plus the message ID. Shared by the UDP packet path (handleDNS)
-// and the TCP stream path (consumeDNSTCPID) so both transports pair through
-// the same pending map.
-func (p *pipeline) dnsQuery(client, server api.Endpoint, dns *layers.DNS, raw []byte) {
-	q := ""
-	if len(dns.Questions) > 0 {
-		q = string(dns.Questions[0].Name)
+func (p *pipeline) dnsQuery(client, server api.Endpoint, transport string, dns *layers.DNS, raw []byte) {
+	key := dnsKey(client, server, transport, dns.ID)
+	detail := &api.DNSDetail{ID: int(dns.ID), Questions: dnsQuestions(dns.Questions), Transport: transport, Truncated: dns.TC}
+	req := api.Payload{DNS: detail, Raw: rawViewFromBytes(raw, p.rawCap), Summary: "DNS query"}
+	if len(detail.Questions) > 0 {
+		q := detail.Questions[0]
+		req.Question, req.Summary = q.Name, q.Type+"? "+q.Name
 	}
+	pend := &dnsPending{req: req, questions: dnsWireQuestions(dns.Questions), src: client, dst: server, ts: time.Now()}
 	p.mu.Lock()
-	p.dns[dnsKey(client.IP, client.Port, dns.ID)] = &dnsPending{
-		question:  q,
-		questions: dnsQuestions(dns.Questions),
-		id:        int(dns.ID),
-		src:       client,
-		dst:       server,
-		ts:        time.Now(),
-		raw:       rawViewFromBytes(raw, p.rawCap),
+	previous := p.dns[key]
+	if previous != nil && dnsQuestionsMatch(previous.questions, dns.Questions) {
+		p.mu.Unlock()
+		return // retransmission of the same transaction
 	}
-	evictOverCapLocked(p.dns, p.maxPending, nil)
+	pend.requireQuestion = previous != nil
+	p.dns[key] = pend
+	evicted := evictOverCapLocked(p.dns, p.maxPending, nil)
 	p.mu.Unlock()
+	if previous != nil {
+		p.emitDNSNoReply(previous, "transaction ID reused; no reply observed")
+	}
+	if evicted != nil {
+		p.emitDNSNoReply(evicted, "pending query evicted; no reply observed")
+	}
 }
 
-// dnsResponse pairs a response with its pending query (looked up by the
-// client endpoint the response is headed to, plus the message ID) and emits
-// the finished entry.
-func (p *pipeline) dnsResponse(clientIP string, clientPort int, dns *layers.DNS, raw []byte) {
-	key := dnsKey(clientIP, clientPort, dns.ID)
+func (p *pipeline) dnsResponse(client, server api.Endpoint, transport string, dns *layers.DNS, raw []byte) {
+	key := dnsKey(client, server, transport, dns.ID)
 	p.mu.Lock()
 	pend := p.dns[key]
-	delete(p.dns, key)
-	p.mu.Unlock()
-	if pend == nil {
-		return
+	reason := pairingNoRequest
+	if pend != nil {
+		switch {
+		case len(dns.Questions) == 0 && pend.requireQuestion:
+			reason = "ambiguous transaction ID without echoed question"
+			pend = nil
+		case len(dns.Questions) != 0 && !dnsQuestionsMatch(pend.questions, dns.Questions):
+			reason = "echoed DNS question does not match"
+			pend = nil
+		default:
+			delete(p.dns, key)
+		}
 	}
+	p.mu.Unlock()
+
+	var questions []dnsQuestion
+	if pend != nil {
+		questions = pend.questions
+	} else if len(dns.Questions) > 0 {
+		questions = dnsWireQuestions(dns.Questions)
+	}
+	outcome, status := dnsOutcome(dns, questions)
 	answer := ""
 	for _, a := range dns.Answers {
 		if a.IP != nil {
@@ -1186,29 +1262,54 @@ func (p *pipeline) dnsResponse(clientIP string, clientPort int, dns *layers.DNS,
 			break
 		}
 	}
-	reqDetail := &api.DNSDetail{ID: pend.id, Questions: pend.questions}
 	respDetail := &api.DNSDetail{
 		ID:            int(dns.ID),
+		Questions:     dnsQuestions(dns.Questions),
 		Answers:       dnsRecords(dns.Answers),
 		Authority:     dnsRecords(dns.Authorities),
 		Additional:    dnsRecords(dns.Additionals),
 		Rcode:         dnsRcodeName(dns.ResponseCode),
 		Authoritative: dns.AA,
 		RecursionAvl:  dns.RA,
+		Outcome:       outcome,
+		Transport:     transport,
+		Truncated:     dns.TC,
 	}
-	now := time.Now()
-	p.sink.emit(&api.Entry{
+	summary := respDetail.Rcode
+	if outcome == "nodata" {
+		summary = "no data"
+	} else if dns.TC {
+		summary += " (truncated)"
+	}
+	entry := &api.Entry{
 		ID:          p.node + "-dns-" + strconv.FormatUint(p.seq.Add(1), 36),
 		Protocol:    api.ProtocolDNS,
-		Timestamp:   pend.ts,
-		ElapsedMs:   now.Sub(pend.ts).Milliseconds(),
+		Timestamp:   time.Now(),
 		Node:        p.node,
 		NodeIP:      p.nodeIP,
-		Source:      pend.src,
-		Destination: pend.dst,
-		Request:     api.Payload{Question: pend.question, Summary: "A? " + pend.question, DNS: reqDetail, Raw: pend.raw},
-		Response:    api.Payload{Answer: answer, Summary: dnsRcode(dns.ResponseCode), DNS: respDetail, Raw: rawViewFromBytes(raw, p.rawCap)},
-		Status:      dnsStatus(dns.ResponseCode),
+		Source:      client,
+		Destination: server,
+		Response:    api.Payload{Answer: answer, Summary: summary, DNS: respDetail, Raw: rawViewFromBytes(raw, p.rawCap)},
+		Status:      status,
+	}
+	if pend == nil {
+		entry.Pairing, entry.PairingReason = api.PairingUnpairedResponse, reason
+	} else {
+		entry.ElapsedMs = entry.Timestamp.Sub(pend.ts).Milliseconds()
+		entry.Timestamp, entry.Request = pend.ts, pend.req
+	}
+	p.sink.emit(entry)
+}
+
+func (p *pipeline) emitDNSNoReply(pend *dnsPending, reason string) {
+	if pend.req.DNS != nil {
+		pend.req.DNS.Outcome = "no-reply"
+	}
+	p.sink.emit(&api.Entry{
+		ID: p.node + "-dns-" + strconv.FormatUint(p.seq.Add(1), 36), Protocol: api.ProtocolDNS,
+		Timestamp: pend.ts, Node: p.node, NodeIP: p.nodeIP,
+		Source: pend.src, Destination: pend.dst, Request: pend.req, Status: "warning",
+		Pairing: api.PairingUnpairedRequest, PairingReason: reason,
 	})
 }
 
@@ -1258,10 +1359,10 @@ func (p *pipeline) consumeDNSTCPID(c connID, r io.Reader, isRequest bool) {
 			marked = true
 		}
 		if !dns.QR {
-			p.dnsQuery(cli, srv, &dns, msg)
+			p.dnsQuery(cli, srv, "tcp", &dns, msg)
 			continue
 		}
-		p.dnsResponse(cli.IP, cli.Port, &dns, msg)
+		p.dnsResponse(cli, srv, "tcp", &dns, msg)
 	}
 }
 
@@ -1303,9 +1404,9 @@ const defaultMaxPending = 100000
 // makes releasing the lock safe: between the scan and the delete the entry may
 // have been refreshed, or the key reused by a brand-new connection, and
 // neither must be reaped.
-func sweepStale[V any](mu *sync.Mutex, m map[string]V, expired func(V) bool) {
+func sweepStale[K comparable, V any](mu *sync.Mutex, m map[K]V, expired func(V) bool, onExpired func(V)) {
 	mu.Lock()
-	var stale []string
+	var stale []K
 	for k, v := range m {
 		if expired(v) {
 			stale = append(stale, k)
@@ -1318,22 +1419,30 @@ func sweepStale[V any](mu *sync.Mutex, m map[string]V, expired func(V) bool) {
 		if end > len(stale) {
 			end = len(stale)
 		}
+		var removed []V
 		mu.Lock()
 		for _, k := range stale[i:end] {
 			if v, ok := m[k]; ok && expired(v) {
 				delete(m, k)
+				if onExpired != nil {
+					removed = append(removed, v)
+				}
 			}
 		}
 		mu.Unlock()
+		for _, v := range removed {
+			onExpired(v)
+		}
 	}
 }
 
 // gc drops stale pending state so a lossy capture can't leak memory.
 func (p *pipeline) gc() {
 	cutoff := time.Now().Add(-30 * time.Second)
-	sweepStale(&p.mu, p.dns, func(d *dnsPending) bool { return d.ts.Before(cutoff) })
-	sweepStale(&p.mu, p.mongo, func(m *mongoPending) bool { return m.ts.Before(cutoff) })
-	sweepStale(&p.mu, p.kafka, func(m *kafkaPending) bool { return m.ts.Before(cutoff) })
+	sweepStale(&p.mu, p.dns, func(d *dnsPending) bool { return d.ts.Before(cutoff) },
+		func(d *dnsPending) { p.emitDNSNoReply(d, "no reply observed") })
+	sweepStale(&p.mu, p.mongo, func(m *mongoPending) bool { return m.ts.Before(cutoff) }, nil)
+	sweepStale(&p.mu, p.kafka, func(m *kafkaPending) bool { return m.ts.Before(cutoff) }, nil)
 
 	// Requests are append-ordered: once the oldest expires there is a hole,
 	// so even the newer requests on that connection are no longer pairable.
@@ -1391,13 +1500,6 @@ func flowEndpoints(netFlow, transport gopacket.Flow) (src, dst api.Endpoint) {
 	src = api.Endpoint{IP: netFlow.Src().String(), Port: portOf(transport.Src().String())}
 	dst = api.Endpoint{IP: netFlow.Dst().String(), Port: portOf(transport.Dst().String())}
 	return
-}
-
-// dnsKey keys a pending query by the client's source IP *and port* plus the
-// message ID: on ID+IP alone, two concurrent queries from the same IP
-// (hostNetwork pods, SNAT) with colliding IDs would mispair.
-func dnsKey(clientIP string, clientPort int, id uint16) string {
-	return clientIP + ":" + strconv.Itoa(clientPort) + "/" + strconv.Itoa(int(id))
 }
 
 func portOf(s string) int {
@@ -1827,13 +1929,6 @@ func truncate(s string, n int) string {
 	return s[:n] + "…"
 }
 
-func dnsRcode(c layers.DNSResponseCode) string {
-	if c == layers.DNSResponseCodeNoErr {
-		return "NOERROR"
-	}
-	return c.String()
-}
-
 // dnsRcodeName renders a response code with the canonical short DNS name (e.g.
 // "NXDOMAIN"), used for the DNSDetail.Rcode field and the dns.rcode filter.
 func dnsRcodeName(c layers.DNSResponseCode) string {
@@ -1914,9 +2009,28 @@ func dnsRecordData(rr layers.DNSResourceRecord) string {
 	}
 }
 
-func dnsStatus(c layers.DNSResponseCode) string {
-	if c == layers.DNSResponseCodeNoErr {
-		return "success"
+func dnsOutcome(dns *layers.DNS, questions []dnsQuestion) (outcome, status string) {
+	switch dns.ResponseCode {
+	case layers.DNSResponseCodeNXDomain:
+		return "nxdomain", "error"
+	case layers.DNSResponseCodeServFail:
+		return "servfail", "error"
+	case layers.DNSResponseCodeRefused:
+		return "refused", "error"
+	case layers.DNSResponseCodeNoErr:
+		if dns.TC || len(questions) == 0 {
+			return "other", "warning" // an incomplete reply is not proof of no data
+		}
+		const dnsTypeAny = 255
+		for _, q := range questions {
+			for _, a := range dns.Answers {
+				if (q.typ == a.Type || q.typ == dnsTypeAny) && (q.class == a.Class || q.class == layers.DNSClassAny) {
+					return "answer", "success"
+				}
+			}
+		}
+		return "nodata", "warning"
+	default:
+		return "other", "error"
 	}
-	return "error"
 }

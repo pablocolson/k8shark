@@ -66,6 +66,21 @@ describe("EntryDetail", () => {
     expect(screen.getByText(/detection only/i)).toBeInTheDocument();
   });
 
+  it("shows DNS transport and the truncation flag for an incomplete reply", () => {
+    const entry: Entry = {
+      ...httpEntry,
+      protocol: "dns",
+      status: "warning",
+      statusCode: 0,
+      request: { summary: "A? svc.local", question: "svc.local", dns: { transport: "udp" } },
+      response: { summary: "NOERROR (truncated)", dns: { rcode: "NOERROR", transport: "udp", truncated: true, outcome: "other" } },
+    };
+    render(<EntryDetail entry={entry} onClose={vi.fn()} />);
+    expect(screen.getByText("udp")).toBeInTheDocument();
+    expect(screen.getByText("truncated (TC)").nextSibling).toHaveTextContent("yes");
+    expect(screen.queryByText("no data")).not.toBeInTheDocument();
+  });
+
   it("calls onClose from the close button", async () => {
     const user = userEvent.setup();
     const onClose = vi.fn();

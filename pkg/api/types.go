@@ -206,6 +206,9 @@ type DNSDetail struct {
 	Rcode         string        `json:"rcode,omitempty"`
 	Authoritative bool          `json:"authoritative,omitempty"`
 	RecursionAvl  bool          `json:"recursionAvailable,omitempty"`
+	Outcome       string        `json:"outcome,omitempty"`
+	Transport     string        `json:"transport,omitempty"`
+	Truncated     bool          `json:"truncated,omitempty"` // DNS header TC bit
 }
 
 // RedisDetail is the rich RESP request/response extras.

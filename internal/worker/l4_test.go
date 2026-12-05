@@ -620,13 +620,14 @@ func TestGCSweepsStaleAndKeepsFresh(t *testing.T) {
 	p.mu.Lock()
 	for i := 0; i < n; i++ {
 		k := "stale-" + strconv.Itoa(i)
-		p.dns[k] = &dnsPending{ts: old}
+		p.dns[dnsPairKey{clientIP: k}] = &dnsPending{ts: old}
 		p.conns[k] = &connState{reqs: []*pendingReq{{ts: old}}}
 		p.pairingStreams[k] = &pairingStream{refs: 1, afPacket: 1}
 		p.mongo[k] = &mongoPending{ts: old}
 		p.kafka[k] = &kafkaPending{ts: old}
 	}
-	p.dns["fresh"] = &dnsPending{ts: fresh}
+	dnsFresh := dnsPairKey{clientIP: "fresh"}
+	p.dns[dnsFresh] = &dnsPending{ts: fresh}
 	p.conns["fresh"] = &connState{reqs: []*pendingReq{{ts: fresh}}}
 	p.mongo["fresh"] = &mongoPending{ts: fresh}
 	p.kafka["fresh"] = &kafkaPending{ts: fresh}
@@ -639,7 +640,7 @@ func TestGCSweepsStaleAndKeepsFresh(t *testing.T) {
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if len(p.dns) != 1 || p.dns["fresh"] == nil {
+	if len(p.dns) != 1 || p.dns[dnsFresh] == nil {
 		t.Errorf("p.dns = %d entries, want just the fresh one", len(p.dns))
 	}
 	if len(p.mongo) != 1 || p.mongo["fresh"] == nil {

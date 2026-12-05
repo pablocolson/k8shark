@@ -101,6 +101,9 @@ export interface DNSDetail {
   rcode?: string;
   authoritative?: boolean;
   recursionAvailable?: boolean;
+  outcome?: "answer" | "nxdomain" | "servfail" | "refused" | "nodata" | "no-reply" | "other";
+  transport?: "udp" | "tcp";
+  truncated?: boolean;
 }
 
 export interface RedisDetail {

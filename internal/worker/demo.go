@@ -144,18 +144,23 @@ func genEntry(rnd *rand.Rand, node, nodeIP string, seq int64) *api.Entry {
 		id := rnd.Intn(65535)
 		e.Request = api.Payload{
 			Question: q, Summary: "A? " + q,
-			DNS: &api.DNSDetail{ID: id, Questions: []api.DNSQuestion{{Name: q, Type: "A", Class: "IN"}}},
+			DNS: &api.DNSDetail{ID: id, Transport: "udp", Questions: []api.DNSQuestion{{Name: q, Type: "A", Class: "IN"}}},
 		}
-		if rnd.Intn(12) == 0 { // NXDOMAIN
+		switch rnd.Intn(12) {
+		case 0:
 			e.Response = api.Payload{Summary: "NXDOMAIN", DNS: &api.DNSDetail{
-				ID: id, Rcode: "NXDOMAIN", RecursionAvl: true,
+				ID: id, Rcode: "NXDOMAIN", Transport: "udp", Outcome: "nxdomain", RecursionAvl: true,
 				Authority: []api.DNSRecord{{Name: "cluster.local", Type: "SOA", TTL: 30, Data: "ns.dns.svc.cluster.local. hostmaster. 1 3600"}},
 			}}
 			e.Status, e.StatusCode = "error", 0
-		} else {
+		case 1:
+			e.Request.DNS.Outcome = "no-reply"
+			e.Pairing, e.PairingReason = api.PairingUnpairedRequest, "no reply observed"
+			e.Status, e.ElapsedMs = "warning", 0
+		default:
 			answer := fmt.Sprintf("10.0.%d.%d", rnd.Intn(4), rnd.Intn(255))
 			e.Response = api.Payload{Answer: answer, Summary: "answer", DNS: &api.DNSDetail{
-				ID: id, Rcode: "NOERROR", RecursionAvl: true,
+				ID: id, Rcode: "NOERROR", Transport: "udp", Outcome: "answer", RecursionAvl: true,
 				Answers: []api.DNSRecord{{Name: q, Type: "A", TTL: uint32(30 + rnd.Intn(300)), Data: answer}},
 			}}
 			e.Status, e.StatusCode = "success", 0
