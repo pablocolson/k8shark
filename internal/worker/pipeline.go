@@ -7,6 +7,7 @@ import (
 	"compress/gzip"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -1133,7 +1134,7 @@ func (p *pipeline) consumeDNSTCPID(c connID, r io.Reader, isRequest bool) {
 			return // stream ended mid-message
 		}
 		var dns layers.DNS
-		if err := dns.DecodeFromBytes(msg, gopacket.NilDecodeFeedback); err != nil {
+		if err := decodeDNS(&dns, msg); err != nil {
 			_, _ = io.Copy(io.Discard, r)
 			return // not DNS after all — drop the rest of this direction
 		}
@@ -1148,6 +1149,21 @@ func (p *pipeline) consumeDNSTCPID(c connID, r io.Reader, isRequest bool) {
 		}
 		p.dnsResponse(cli.IP, cli.Port, &dns, msg)
 	}
+}
+
+// decodeDNS is dns.DecodeFromBytes behind a recover. gopacket's DNS decoder
+// (v1.1.19) can panic on crafted input — a question name ending past the
+// message slices out of range — and DNS-over-TCP calls it directly on stream
+// bytes, unlike the packet path where gopacket.NewPacket already converts a
+// decoder panic into a DecodeFailure layer. Unrecovered, one malformed
+// message would kill the node's whole capture.
+func decodeDNS(dns *layers.DNS, msg []byte) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("dns decode panic: %v", r)
+		}
+	}()
+	return dns.DecodeFromBytes(msg, gopacket.NilDecodeFeedback)
 }
 
 // gcDeleteBatch bounds how many keys one sweep (gc here, flushFlows in
