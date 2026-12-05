@@ -104,12 +104,21 @@ func payloadBytes(p *api.Payload) int {
 		for _, c := range pg.Columns {
 			n += 40 + len(c.Name)
 		}
+		for _, r := range pg.Results {
+			n += 48 + len(r.Tag) + len(r.SQLState)
+		}
 		if e := pg.Error; e != nil {
 			n += len(e.Message) + len(e.Detail) + len(e.Hint) + len(e.Where)
 		}
 	}
-	if p.MySQL != nil {
-		n += len(p.MySQL.ErrorMessage)
+	if my := p.MySQL; my != nil {
+		n += len(my.Command) + len(my.SQLState) + len(my.ErrorMessage)
+		for _, r := range my.Results {
+			n += 64 + len(r.Kind)
+			for _, c := range r.Columns {
+				n += 32 + len(c.Name) + len(c.Type)
+			}
+		}
 	}
 	if m := p.Mongo; m != nil {
 		n += len(m.Command) + len(m.Collection) + len(m.Database) + len(m.ErrMsg)

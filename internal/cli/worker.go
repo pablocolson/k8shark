@@ -24,11 +24,16 @@ func workerCmd() *cobra.Command {
 				opts.HubToken = os.Getenv("K8SHARK_API_TOKEN")
 			}
 			if err := opts.ApplyCaptureProfile(cmd.Flags().Changed); err != nil {
+				log.Error("invalid capture options", "err", err)
 				return err
 			}
 			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
-			return worker.Run(ctx, log, opts)
+			if err := worker.Run(ctx, log, opts); err != nil {
+				log.Error("worker failed", "err", err)
+				return err
+			}
+			return nil
 		},
 	}
 	cmd.Flags().StringVar(&opts.HubURL, "hub", "ws://localhost:8898/ws/worker", "hub worker WebSocket URL")

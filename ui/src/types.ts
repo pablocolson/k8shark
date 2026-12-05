@@ -155,6 +155,7 @@ export interface PGError {
 }
 
 export interface PGDetail {
+  operation?: string;
   statementName?: string;
   portal?: string;
   params?: string[];
@@ -162,12 +163,29 @@ export interface PGDetail {
   tag?: string;
   error?: PGError;
   txStatus?: string;
+  rowsAffected?: number;
+  resultCount?: number;
+  results?: { tag?: string; rowsReturned?: number; rowsAffected?: number; sqlstate?: string }[];
 }
 
 export interface MySQLDetail {
   command?: string;
   errorCode?: number;
   errorMessage?: string;
+  sqlstate?: string;
+  resultState?: "complete" | "partial" | "error";
+  resultCount?: number;
+  rowsReturned?: number;
+  rowsAffected?: number;
+  results?: MySQLResult[];
+}
+
+export interface MySQLResult {
+  kind: "rows" | "ok" | "error";
+  rowsReturned?: number;
+  rowsAffected?: number;
+  columnCount?: number;
+  columns?: { name: string; type: string }[];
 }
 
 export interface MongoDetail {

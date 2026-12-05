@@ -175,7 +175,7 @@ brings back the payload values in the table's last row), `--raw-bytes=N` (also
 restores the header dump) and `--capture-headers=all`. `--body-bytes` only sets
 the size of bodies that are captured. The broader idea of a metadata-only mode
 with a maximum retention age is tracked in
-[#70](https://github.com/pablocolson/k8shark/issues/70).
+[#70](https://github.com/pcolson-inherent/k8shark/issues/70).
 
 ### Memory bounds
 

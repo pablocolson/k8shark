@@ -54,7 +54,7 @@ Which operators a given field accepts depends on its **type**:
 
 | Field | Type |
 |-------|------|
-| `protocol` | enum (`http` `dns` `redis` `valkey` `postgres` `amqp` `ws` `tcp` `udp` `icmp`) |
+| `protocol` | enum (`http` `dns` `redis` `valkey` `postgres` `mysql` `amqp` `ws` `tcp` `udp` `icmp`) |
 | `status` | enum (`success` `warning` `error`) |
 | `pairing` | enum (`unpaired-request` `unpaired-response`; absent for normal entries) |
 | `node` | string |
@@ -163,6 +163,27 @@ timeout. A truncated `NOERROR` reply has outcome `other`, not `nodata`.
 | `postgres.portal` | string |
 | `postgres.txstatus` | enum |
 | `postgres.rowcount` | number |
+
+`postgres.error` is the server SQLSTATE. `postgres.portal` matches the portal
+named by Execute. `postgres.txstatus` comes from the operation's own
+ReadyForQuery (`I` idle, `T` in transaction, `E` failed transaction); it is unset
+if that boundary was not observed. `postgres.rowcount` counts returned DataRows,
+not mutations. The response detail separately shows affected rows, a capped
+list of simple-query statement results, and errors even beyond that display cap.
+
+### MySQL / MariaDB
+
+| Field | Type |
+|-------|------|
+| `mysql.command` | enum |
+| `mysql.error` | number (server error code) |
+| `mysql.sqlstate` | string |
+| `mysql.resultState` | enum (`complete`, `partial`, `error`) |
+
+Use the shared `query` field for SQL text. A multi-result command has one entry
+with separate returned and affected row totals, plus bounded result and column
+previews. `partial` means capture could not confirm the end of the command;
+`error` means the server sent an ERR packet, possibly after returning rows.
 
 ### AMQP
 

@@ -161,7 +161,8 @@ func TestConsumePostgresRedactsBindParams(t *testing.T) {
 	req = append(req, pgMsg('P', []byte("s1\x00SELECT * FROM users WHERE email=$1 AND password=$2\x00\x00\x00"))...)
 	req = append(req, pgMsg('B', pgBindPayload("", "s1", []string{"alice@example.com", "hunter2"}))...)
 	req = append(req, pgMsg('E', []byte("\x00\x00\x00\x00\x00"))...)
-	resp := pgMsg('C', []byte("SELECT 1\x00"))
+	resp := append(pgMsg('1', nil), pgMsg('2', nil)...)
+	resp = append(resp, pgMsg('C', []byte("SELECT 1\x00"))...)
 
 	p.consumePostgres(rNet, rTr, strings.NewReader(string(req)), true)
 	p.consumePostgres(sNet, sTr, strings.NewReader(string(resp)), false)

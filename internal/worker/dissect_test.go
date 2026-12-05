@@ -287,8 +287,10 @@ func TestPostgresPairingEndToEnd(t *testing.T) {
 	req = append(req, pgMsg('Q', []byte("SELECT id FROM t\x00"))...)
 	// Parse: stmt "s1", query, then int16 numParams(0).
 	req = append(req, pgMsg('P', []byte("s1\x00UPDATE t SET x=1\x00\x00\x00"))...)
+	req = append(req, pgMsg('B', pgBindPayload("", "s1", nil))...)
 	// Execute: empty portal cstr + int32 maxRows(0).
 	req = append(req, pgMsg('E', []byte("\x00\x00\x00\x00\x00"))...)
+	req = append(req, pgMsg('S', nil)...)
 
 	// Responses: two DataRows + CommandComplete for the SELECT and the
 	// ReadyForQuery ending its simple-query cycle, then a CommandComplete for
@@ -298,7 +300,10 @@ func TestPostgresPairingEndToEnd(t *testing.T) {
 	resp = append(resp, pgMsg('D', []byte{0, 1})...)
 	resp = append(resp, pgMsg('C', []byte("SELECT 2\x00"))...)
 	resp = append(resp, pgMsg('Z', []byte("I"))...)
+	resp = append(resp, pgMsg('1', nil)...)
+	resp = append(resp, pgMsg('2', nil)...)
 	resp = append(resp, pgMsg('C', []byte("UPDATE 3\x00"))...)
+	resp = append(resp, pgMsg('Z', []byte("I"))...)
 
 	p.consumePostgres(rNet, rTr, strings.NewReader(string(req)), true)
 	p.consumePostgres(sNet, sTr, strings.NewReader(string(resp)), false)
@@ -460,12 +465,17 @@ func TestPostgresExtendedDetail(t *testing.T) {
 	req = append(req, pgStartup()...)
 	req = append(req, pgMsg('P', []byte("s1\x00SELECT id,email FROM users WHERE id=$1 AND name=$2\x00\x00\x00"))...)
 	req = append(req, pgMsg('B', pgBindPayload("", "s1", []string{"42", "bob"}))...)
+	req = append(req, pgMsg('D', []byte("P\x00"))...)
 	req = append(req, pgMsg('E', []byte("\x00\x00\x00\x00\x00"))...)
+	req = append(req, pgMsg('S', nil)...)
 
 	var resp []byte
+	resp = append(resp, pgMsg('1', nil)...)
+	resp = append(resp, pgMsg('2', nil)...)
 	resp = append(resp, pgMsg('T', pgRowDesc(pgCol{"id", 23}, pgCol{"email", 1043}))...)
 	resp = append(resp, pgMsg('D', []byte{0, 2})...)
 	resp = append(resp, pgMsg('C', []byte("SELECT 1\x00"))...)
+	resp = append(resp, pgMsg('Z', []byte("I"))...)
 
 	p.consumePostgres(rNet, rTr, strings.NewReader(string(req)), true)
 	p.consumePostgres(sNet, sTr, strings.NewReader(string(resp)), false)

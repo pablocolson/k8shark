@@ -257,9 +257,18 @@ func genEntry(rnd *rand.Rand, node, nodeIP string, seq int64) *api.Entry {
 		q := pgQueries[rnd.Intn(len(pgQueries))]
 		e.Protocol = api.ProtocolPostgres
 		e.Destination = api.Endpoint{IP: "10.0.2.22", Port: 5432, Name: "postgres", Namespace: "platform"}
+		if rnd.Intn(5) == 0 {
+			e.Request = api.Payload{Query: "BEGIN; UPDATE users SET active = true WHERE id = 42", Summary: "BEGIN; UPDATE users SET active = true WHERE id = 42"}
+			e.Response = api.Payload{Summary: "BEGIN; UPDATE 1", Postgres: &api.PGDetail{
+				Tag: "BEGIN; UPDATE 1", TxStatus: "T", RowsAffected: 1, ResultCount: 2,
+				Results: []api.PGResult{{Tag: "BEGIN"}, {Tag: "UPDATE 1", RowsAffected: 1}},
+			}}
+			e.Status = "success"
+			break
+		}
 		e.Request = api.Payload{
 			Query: q, Summary: q,
-			Postgres: &api.PGDetail{StatementName: "s" + strconv.Itoa(rnd.Intn(5)), Params: demoPGParams(q)},
+			Postgres: &api.PGDetail{Operation: pgExecute, StatementName: "s" + strconv.Itoa(rnd.Intn(5)), Params: demoPGParams(q)},
 			Raw:      demoRaw("Q\x00\x00\x00" + string(rune(len(q)+5)) + q + "\x00"),
 		}
 		if rnd.Intn(20) == 0 {
@@ -274,9 +283,13 @@ func genEntry(rnd *rand.Rand, node, nodeIP string, seq int64) *api.Entry {
 		} else {
 			rows := rnd.Intn(50)
 			tag := pgDemoTag(q, rows)
+			affected := pgAffectedRows(tag)
+			if affected > 0 {
+				rows = 0
+			}
 			e.Response = api.Payload{
 				Summary: tag, RowCount: rows,
-				Postgres: &api.PGDetail{Tag: tag, TxStatus: "I", Columns: demoPGColumns(q)},
+				Postgres: &api.PGDetail{Tag: tag, TxStatus: "I", Columns: demoPGColumns(q), RowsAffected: affected},
 			}
 			e.Status, e.StatusCode = "success", 0
 		}
@@ -591,16 +604,32 @@ func genMySQL(rnd *rand.Rand, e *api.Entry) {
 		Query: q, Summary: q,
 		MySQL: &api.MySQLDetail{Command: "COM_QUERY"},
 	}
+	if rnd.Intn(5) == 0 {
+		e.Request.Query, e.Request.Summary = "CALL report()", "CALL report()"
+		e.Response = api.Payload{Summary: "2 results (3 rows returned, 1 affected)", RowCount: 3, MySQL: &api.MySQLDetail{
+			ResultState: mysqlResultComplete, ResultCount: 2, RowsReturned: 3, RowsAffected: 1,
+			Results: []api.MySQLResult{
+				{Kind: "rows", RowsReturned: 3, ColumnCount: 1, Columns: []api.MySQLColumn{{Name: "id", Type: "LONG"}}},
+				{Kind: "ok", RowsAffected: 1},
+			},
+		}}
+		e.Status = "success"
+		return
+	}
 	if rnd.Intn(20) == 0 {
 		e.Response = api.Payload{
 			Summary: "ERROR 1146: Table 'shop.nope' doesn't exist",
-			MySQL:   &api.MySQLDetail{ErrorCode: 1146, ErrorMessage: "Table 'shop.nope' doesn't exist"},
+			MySQL: &api.MySQLDetail{
+				ErrorCode: 1146, ErrorMessage: "Table 'shop.nope' doesn't exist",
+				SQLState: "42S02", ResultState: mysqlResultError,
+			},
 		}
 		e.Status, e.StatusCode = "error", 0
 		return
 	}
 	rows := rnd.Intn(50)
-	e.Response = api.Payload{Summary: strconv.Itoa(rows) + " rows", RowCount: rows}
+	e.Response = api.Payload{Summary: strconv.Itoa(rows) + " rows", RowCount: rows,
+		MySQL: &api.MySQLDetail{ResultState: mysqlResultComplete, ResultCount: 1, RowsReturned: rows}}
 	e.Status, e.StatusCode = "success", 0
 }
 

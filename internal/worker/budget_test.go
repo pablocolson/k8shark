@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"strings"
@@ -165,6 +166,22 @@ func TestPendingBudgetReleasedOnEveryExit(t *testing.T) {
 		"fifo paired": func(p *pipeline) {
 			budgetRequest(p, budgetConn(40000), "/", 100)
 			budgetReply(p, budgetConn(40000), "ok")
+		},
+		"mysql reply": func(p *pipeline) {
+			reqNet, reqTr, respNet, respTr := flows(40000, mysqlPort)
+			p.consumeStream(reqNet, reqTr, bytes.NewReader(comQueryPacket("UPDATE t SET x=1")))
+			p.consumeStream(respNet, respTr, bytes.NewReader(mysqlReplies([]byte{0, 3, 0, 2, 0, 0, 0})))
+		},
+		"postgres failed cycle": func(p *pipeline) {
+			reqNet, reqTr, respNet, respTr := flows(40000, pgPort)
+			req := bytes.Join([][]byte{
+				pgMsg('B', pgBindPayload("bad", "missing", nil)),
+				pgMsg('E', []byte("bad\x00\x00\x00\x00\x00")),
+				pgMsg('S', nil),
+			}, nil)
+			resp := append(pgMsg('E', []byte("SERROR\x00C26000\x00Mmissing statement\x00\x00")), pgMsg('Z', []byte("I"))...)
+			p.consumePostgres(reqNet, reqTr, bytes.NewReader(req), true)
+			p.consumePostgres(respNet, respTr, bytes.NewReader(resp), false)
 		},
 		"fifo lost segment": func(p *pipeline) { budgetRequest(p, budgetConn(40000), "/", 100); p.purgePending(key) },
 		"fifo expired":      func(p *pipeline) { budgetRequest(p, budgetConn(40000), "/", 100); age(p); p.gc() },

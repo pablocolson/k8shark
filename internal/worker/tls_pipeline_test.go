@@ -251,6 +251,7 @@ func TestConsumeTLSServerSidePostgres(t *testing.T) {
 	// SSL_write on the server = what the server sent = responses. Starts with
 	// AuthenticationOk ('R'), the unambiguous backend opener, then the result.
 	writeResp := append([]byte{}, pgMsg('R', []byte{0, 0, 0, 0})...)
+	writeResp = append(writeResp, pgMsg('Z', []byte("I"))...) // startup is complete
 	writeResp = append(writeResp, pgMsg('C', []byte("SELECT 1\x00"))...)
 	writeResp = append(writeResp, pgMsg('Z', []byte("I"))...)
 

@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -28,11 +29,25 @@ const pgMaxPayload = 4 << 20
 // garbage forever.
 const pgMaxFrame = 1 << 30
 
-// pgMaxStmtQueries bounds the per-connection prepared-statement cache so a
-// connection that churns through many uniquely-named statements can't grow it
-// without limit. On overflow the cache is cleared (statements named afterward
-// simply won't resolve to their SQL text — a graceful degradation).
-const pgMaxStmtQueries = 256
+const (
+	pgMaxNames        = 256
+	pgMaxNameBytes    = 256
+	pgMaxColumns      = 128
+	pgMaxBatch        = 256
+	pgMaxCycleReplies = 256
+
+	pgParse        = "PARSE"
+	pgBind         = "BIND"
+	pgExecute      = "EXECUTE"
+	pgDescribeStmt = "DESCRIBE STATEMENT"
+	pgDescribePort = "DESCRIBE PORTAL"
+	pgCloseStmt    = "CLOSE STATEMENT"
+	pgClosePort    = "CLOSE PORTAL"
+	pgSync         = "SYNC"
+	pgSimple       = "" // simple Query has no extended operation
+	pgOutOfSync    = "PostgreSQL request/response out of sync"
+	pgSkipped      = "PostgreSQL skipped this operation after an error before Sync"
+)
 
 var errPGFrame = errors.New("postgres: bad frame length")
 
@@ -44,9 +59,8 @@ func (p *pipeline) consumePostgres(netFlow, transport gopacket.Flow, r io.Reader
 
 // consumePostgresID dissects one direction of a PostgreSQL connection.
 //
-// This covers the plaintext protocol: the frontend Simple Query ('Q') and the
-// extended-query Parse/Execute ('P'/'E'), paired FIFO with the backend's
-// CommandComplete ('C') / ErrorResponse ('E') / EmptyQueryResponse ('I').
+// This covers simple-query cycles and extended operations paired with their
+// backend acknowledgements, results and Sync boundary.
 // A TLS-wrapped connection can't be dissected by AF_PACKET and is dropped on
 // the first misframe; the decrypted stream reaches here instead via eBPF (see
 // tls_pipeline.go), same as HTTP.
@@ -70,200 +84,485 @@ func (p *pipeline) pgRequests(br *bufio.Reader, cr *capReader, key connTuple, sr
 	if err := skipLeadingUntyped(br); err != nil {
 		return
 	}
-	// Extended-query state carried from Parse -> Bind -> Execute.
-	lastQuery, lastStmt, lastPortal := "", "", ""
-	var lastParams []string
-	stmtQueries := map[string]string{} // prepared statement name -> query text
 	for {
-		// Only Query/Parse/Bind payloads are inspected; Execute and Terminate
-		// dispatch on the type byte alone, and CopyData etc. are skipped — so
-		// their payloads are discarded, never allocated.
-		typ, payload, err := readPGMessage(br, "QPB")
+		typ, payload, err := readPGMessage(br, "QPBEDC")
 		if err != nil {
 			return
 		}
+		var pl api.Payload
+		d := &api.PGDetail{}
 		switch typ {
 		case 'Q': // Simple Query
-			q := pgCStr(payload)
-			p.enqueueRequest(key, api.ProtocolPostgres, pgQueryPayload(q, rawOf(cr)), src, dst)
+			pl = pgQueryPayload(pgCStr(payload), rawOf(cr))
 		case 'P': // Parse (extended): stmtName\0 query\0 int16 nparams [oids...]
 			name, rest := pgSplitCStr(payload)
-			q, _ := pgSplitCStr(rest)
-			lastQuery, lastStmt = q, name
-			if name != "" {
-				if _, ok := stmtQueries[name]; !ok && len(stmtQueries) >= pgMaxStmtQueries {
-					stmtQueries = map[string]string{} // bounded cache: clear rather than grow unbounded
-				}
-				stmtQueries[name] = q
-			}
+			d.Operation, d.StatementName = pgParse, pgName(name)
+			pl = pgQueryPayload(pgCStr(rest), rawOf(cr))
 		case 'B': // Bind: portal\0 stmt\0 param-formats param-values result-formats
 			portal, stmt, params := pgParseBind(payload)
-			lastPortal, lastParams = portal, params
-			if stmt != "" {
-				lastStmt = stmt
-				if q, ok := stmtQueries[stmt]; ok {
-					lastQuery = q
-				}
-			}
-		case 'E': // Execute (extended)
-			q := lastQuery
-			if q == "" {
-				q = "EXECUTE"
-			}
-			params := lastParams
 			if p.redactPGParams {
 				params = redactedParams(len(params))
 			}
-			pl := pgQueryPayload(q, rawOf(cr))
-			pl.Postgres = &api.PGDetail{StatementName: lastStmt, Portal: lastPortal, Params: params}
-			p.enqueueRequest(key, api.ProtocolPostgres, pl, src, dst)
-			lastParams = nil // params belong to one execution
+			d.Operation, d.Portal, d.StatementName, d.Params = pgBind, pgName(portal), pgName(stmt), params
+		case 'E': // Execute: portal\0 int32 maxRows
+			d.Operation, d.Portal = pgExecute, pgName(pgCStr(payload))
+		case 'C', 'D': // Close / Describe: 'S' or 'P' followed by the name
+			if len(payload) == 0 {
+				continue
+			}
+			switch payload[0] {
+			case 'S':
+				d.Operation, d.StatementName = pgDescribeStmt, pgName(pgCStr(payload[1:]))
+				if typ == 'C' {
+					d.Operation = pgCloseStmt
+				}
+			case 'P':
+				d.Operation, d.Portal = pgDescribePort, pgName(pgCStr(payload[1:]))
+				if typ == 'C' {
+					d.Operation = pgClosePort
+				}
+			default:
+				continue
+			}
+		case 'S':
+			d.Operation = pgSync
 		case 'X': // Terminate
 			return
+		default: // Flush, CopyData, startup/streaming messages, etc.
+			continue
 		}
+		if d.Operation != pgSimple {
+			pl.Postgres = d
+			if pl.Summary == "" {
+				pl.Summary = d.Operation
+			}
+			if d.Operation == pgExecute || d.Operation == pgBind {
+				pl.Raw = rawOf(cr)
+			}
+		}
+		p.enqueueRequest(key, api.ProtocolPostgres, pl, src, dst)
+	}
+}
+
+// NUL cannot occur in a wire name. Use it to distinguish oversized names
+// (not cached) from the valid unnamed statement or portal.
+const pgUncachedName = "\x00"
+
+func pgName(name string) string {
+	if len(name) > pgMaxNameBytes {
+		return pgUncachedName
+	}
+	return name
+}
+
+type pgStatement struct {
+	query, summary string
+	truncated      bool
+	columns        []api.PGColumn
+}
+
+type pgPortal struct {
+	statement string
+	query     pgStatement
+	params    []string
+	columns   []api.PGColumn
+}
+
+type pgSession struct {
+	statements map[string]pgStatement
+	portals    map[string]pgPortal
+}
+
+// Only acknowledged operations change the cache. In particular a command
+// discarded after an error cannot overwrite a statement or portal.
+func (s *pgSession) acknowledge(req api.Payload, cols []api.PGColumn) {
+	d := req.Postgres
+	switch d.Operation {
+	case pgParse:
+		if d.StatementName == pgUncachedName {
+			return
+		}
+		if _, ok := s.statements[d.StatementName]; !ok && len(s.statements) == pgMaxNames {
+			clear(s.statements)
+		}
+		s.statements[d.StatementName] = pgStatement{query: req.Query, summary: req.Summary, truncated: req.Truncated}
+	case pgBind:
+		if d.Portal == pgUncachedName {
+			return
+		}
+		if _, ok := s.portals[d.Portal]; !ok && len(s.portals) == pgMaxNames {
+			clear(s.portals)
+		}
+		params := d.Params
+		// Retaining bindings across executions needs a tighter memory budget
+		// than inspecting a single Bind. Keep the existing per-value cap.
+		const maxPortalParams = 128
+		if len(params) > maxPortalParams {
+			params = slices.Clone(params[:maxPortalParams])
+		}
+		s.portals[d.Portal] = pgPortal{statement: d.StatementName, query: s.statements[d.StatementName], params: params}
+	case pgDescribeStmt:
+		if stmt, ok := s.statements[d.StatementName]; ok {
+			stmt.columns = cols
+			s.statements[d.StatementName] = stmt
+		}
+	case pgDescribePort:
+		if portal, ok := s.portals[d.Portal]; ok {
+			portal.columns = cols
+			s.portals[d.Portal] = portal
+		}
+	case pgCloseStmt:
+		delete(s.statements, d.StatementName)
+		for name, portal := range s.portals {
+			if portal.statement == d.StatementName {
+				delete(s.portals, name)
+			}
+		}
+	case pgClosePort:
+		delete(s.portals, d.Portal)
+	}
+}
+
+func (s *pgSession) resolveExecute(pr *pendingReq) []api.PGColumn {
+	d := pr.req.Postgres
+	if portal, ok := s.portals[d.Portal]; ok {
+		d.StatementName, d.Params = portal.statement, portal.params
+		if portal.query.query != "" {
+			pr.req.Query, pr.req.Summary, pr.req.Truncated = portal.query.query, portal.query.summary, portal.query.truncated
+		}
+		if portal.columns != nil {
+			return portal.columns
+		}
+		return portal.query.columns
+	}
+	return nil
+}
+
+func pgOperation(pr *pendingReq) string {
+	if pr.req.Postgres != nil {
+		return pr.req.Postgres.Operation
+	}
+	return pgSimple
+}
+
+// Take only a slot whose frontend operation can produce this backend reply.
+// As with the shared FIFO, do not resume pairing after an unexplained hole.
+func (p *pipeline) pgTake(flow responseFlow, want ...string) (*pendingReq, string) {
+	key := flow.key
+	for attempt := 0; ; attempt++ {
+		p.mu.Lock()
+		if reason := p.unsyncedLocked(key); reason != "" {
+			p.mu.Unlock()
+			return nil, reason
+		}
+		if cs := p.conns[key]; cs != nil && len(cs.reqs) > 0 {
+			pr := cs.reqs[0]
+			if slices.Contains(want, pgOperation(pr)) {
+				cs.reqs[0] = nil
+				cs.reqs = cs.reqs[1:]
+				p.releasePendingLocked(&pr.charge)
+				p.mu.Unlock()
+				return pr, ""
+			}
+			retired := p.invalidatePairingLocked(key, cs, pgOutOfSync)
+			p.mu.Unlock()
+			p.emitUnpairedRequests(key, retired, pgOutOfSync)
+			return nil, pgOutOfSync
+		}
+		stream := p.pairingStreams[key]
+		wait := stream == nil || stream.afPacket == 0
+		p.mu.Unlock()
+		if !wait || attempt >= completeResponsePairRetries {
+			return nil, pairingNoRequest
+		}
+		time.Sleep(completeResponsePairDelay)
+	}
+}
+
+// An extended-protocol error skips messages up to and including the next
+// Sync. ReadyForQuery proves that Sync was processed, not that any intervening
+// Execute ran. Only retire slots if we can locate that boundary.
+func (p *pipeline) pgFinishSync(flow responseFlow, extended, failed bool, session *pgSession) {
+	if !failed {
+		if req, _ := p.peekPendingRequest(flow.key); extended || (req.Postgres != nil && req.Postgres.Operation == pgSync) {
+			p.pgTake(flow, pgSync)
+		}
+		return
+	}
+	key := flow.key
+	var skipped []*pendingReq
+	for attempt := 0; ; attempt++ {
+		p.mu.Lock()
+		if p.unsyncedLocked(key) != "" {
+			p.mu.Unlock()
+			return
+		}
+		cs := p.conns[key]
+		if cs != nil {
+			i := slices.IndexFunc(cs.reqs, func(pr *pendingReq) bool { return pgOperation(pr) == pgSync })
+			if i >= 0 {
+				skipped = cs.reqs[:i:i]
+				for _, pr := range cs.reqs[:i+1] {
+					p.releasePendingLocked(&pr.charge)
+				}
+				cs.reqs[i] = nil
+				cs.reqs = cs.reqs[i+1:]
+				p.mu.Unlock()
+				break
+			}
+		}
+		stream := p.pairingStreams[key]
+		if (stream != nil && stream.afPacket > 0) || attempt >= completeResponsePairRetries {
+			var retired []*pendingReq
+			if cs != nil {
+				retired = p.invalidatePairingLocked(key, cs, pgOutOfSync)
+			} else if stream != nil {
+				stream.unsynced = pgOutOfSync
+			}
+			p.mu.Unlock()
+			p.emitUnpairedRequests(key, retired, pgOutOfSync)
+			return
+		}
+		p.mu.Unlock()
+		time.Sleep(completeResponsePairDelay)
+	}
+	for j, pr := range skipped {
+		switch pgOperation(pr) {
+		case pgExecute:
+			session.resolveExecute(pr)
+			fallthrough
+		case pgSimple:
+			p.emitUnpairedRequest(pr, pgSkipped, p.snapshotL4(key))
+		}
+		skipped[j] = nil
 	}
 }
 
 func (p *pipeline) pgResponses(br *bufio.Reader, cr *capReader, flow responseFlow) {
+	// SSLRequest's plaintext refusal is a single byte, not a typed message.
+	if lead, _ := br.Peek(2); len(lead) == 2 && lead[0] == 'N' && lead[1] != 0 {
+		_, _ = br.Discard(1)
+	}
 	if err := skipLeadingUntyped(br); err != nil {
 		return
 	}
+	session := pgSession{statements: map[string]pgStatement{}, portals: map[string]pgPortal{}}
 	rows := 0
+	var failed, syncFailed, extended, authenticating bool
 	var cols []api.PGColumn
-	txStatus := ""
-	// A simple Query ('Q') holding several statements ("BEGIN; UPDATE ...;
-	// COMMIT") gets one CommandComplete per statement but only one request
-	// slot, so completing on each 'C' would pop the following requests too
-	// (DIS-14). When the request being answered is a simple query, results are
-	// coalesced here and completed once at ReadyForQuery, the real end of the
-	// cycle. Extended-protocol Executes keep completing per result.
-	var batch []pgResult
-	complete := func(r pgResult) {
-		if req, ok := p.peekPendingRequest(flow.key); ok && req.Postgres == nil {
-			if len(batch) < pgMaxBatch {
-				batch = append(batch, r)
-				return
-			}
+	var batch pgReply
+	var replies []pgReply
+	emit := func(r pgReply, tx string) {
+		r.payload.Postgres.TxStatus = tx
+		if r.request != nil {
+			p.emitPair(flow.key, r.request, pendingResp{payload: r.payload, status: r.status})
+		} else {
+			p.emitUnpairedResponse(flow, pendingResp{payload: r.payload, status: r.status}, r.reason)
 		}
-		p.completeResponse(flow, r.payload, 0, r.status, time.Time{})
+	}
+	flush := func(tx string) {
+		for _, r := range replies {
+			emit(r, tx)
+		}
+		clear(replies)
+		replies = replies[:0]
 	}
 	for {
 		// DataRow ('D') is only counted, so its payload — the bulk of a big
 		// resultset — is discarded without allocating.
 		typ, payload, err := readPGMessage(br, "TZCE")
 		if err != nil {
-			if len(batch) > 0 {
-				// Stream ended (or misframed) before ReadyForQuery: still answer
-				// the query with what was seen.
-				p.completeResponse(flow, mergePGResults(batch), 0, batchStatus(batch), time.Time{})
+			flush("")
+			if batch.payload.Postgres != nil {
+				emit(batch, "")
 			}
 			return
 		}
 		switch typ {
-		case 'T': // RowDescription
-			cols = pgParseRowDescription(payload)
+		case 'R': // Authentication: its ReadyForQuery isn't a client command
+			authenticating = true
+		case '1', '2', '3':
+			var ops []string
+			switch typ {
+			case '1':
+				ops = []string{pgParse}
+			case '2':
+				ops = []string{pgBind}
+			case '3':
+				ops = []string{pgCloseStmt, pgClosePort}
+			}
+			if pr, _ := p.pgTake(flow, ops...); pr != nil {
+				extended = true
+				session.acknowledge(pr.req, nil)
+			}
+		case 'T', 'n': // RowDescription / NoData, also terminal replies to Describe
+			description := pgParseRowDescription(payload)
+			if req, _ := p.peekPendingRequest(flow.key); batch.payload.Postgres == nil && req.Postgres != nil &&
+				(req.Postgres.Operation == pgDescribeStmt || req.Postgres.Operation == pgDescribePort) {
+				if pr, _ := p.pgTake(flow, pgDescribeStmt, pgDescribePort); pr != nil {
+					extended = true
+					session.acknowledge(pr.req, description)
+				}
+			} else {
+				cols = description
+			}
 		case 'D': // DataRow
 			rows++
 		case 'Z': // ReadyForQuery: 1-byte transaction status (I|T|E)
-			if len(batch) > 0 {
-				p.completeResponse(flow, mergePGResults(batch), 0, batchStatus(batch), time.Time{})
-				batch = batch[:0]
+			tx := ""
+			if len(payload) == 1 && strings.ContainsRune("ITE", rune(payload[0])) {
+				tx = string(payload[0])
 			}
-			if len(payload) >= 1 {
-				txStatus = string(payload[0])
+			if authenticating {
+				authenticating = false
+			} else if batch.payload.Postgres != nil {
+				emit(batch, tx)
+				batch = pgReply{}
+			} else {
+				flush(tx)
+				if !syncFailed { // ErrorResponse already consumed the Sync
+					p.pgFinishSync(flow, extended, failed, &session)
+				}
 			}
-		case 'C': // CommandComplete: tag\0 e.g. "SELECT 5"
-			tag := pgCStr(payload)
-			summary := tag
-			if rows > 0 {
-				summary = tag + " (" + strconv.Itoa(rows) + " rows)"
+			failed, syncFailed, extended, rows, cols = false, false, false, 0, nil
+			if tx != "T" {
+				clear(session.portals)
 			}
-			complete(pgResult{api.Payload{
-				Summary:  summary,
-				RowCount: rows,
-				Raw:      rawOf(cr),
-				Postgres: &api.PGDetail{Tag: tag, Columns: cols, TxStatus: txStatus},
-			}, "success"})
+		case 'C', 'E', 'I', 's':
+			if authenticating || failed {
+				continue
+			}
+			r := pgOutcome(typ, payload, rows, cols, rawOf(cr))
 			rows, cols = 0, nil
-		case 'E': // ErrorResponse
-			complete(pgResult{api.Payload{
-				Summary:  pgErrorMessage(payload),
-				Raw:      rawOf(cr),
-				Postgres: &api.PGDetail{Error: pgParseError(payload), TxStatus: txStatus},
-			}, "error"})
-			rows, cols = 0, nil
-		case 'I': // EmptyQueryResponse
-			complete(pgResult{api.Payload{
-				Summary:  "empty query",
-				Raw:      rawOf(cr),
-				Postgres: &api.PGDetail{TxStatus: txStatus},
-			}, "success"})
-			rows, cols = 0, nil
-		case 's': // PortalSuspended: Execute hit its row limit; that Execute is answered
-			complete(pgResult{api.Payload{
-				Summary:  "portal suspended (" + strconv.Itoa(rows) + " rows)",
-				RowCount: rows,
-				Raw:      rawOf(cr),
-				Postgres: &api.PGDetail{Columns: cols, TxStatus: txStatus},
-			}, "success"})
-			rows, cols = 0, nil
+			if batch.payload.Postgres != nil {
+				batch.addStatement(r)
+				continue
+			}
+			switch typ {
+			case 'E':
+				r.request, r.reason = p.pgTake(flow, pgSimple, pgParse, pgBind, pgExecute,
+					pgCloseStmt, pgClosePort, pgDescribeStmt, pgDescribePort, pgSync)
+			case 's':
+				r.request, r.reason = p.pgTake(flow, pgExecute)
+			default:
+				r.request, r.reason = p.pgTake(flow, pgSimple, pgExecute)
+			}
+			if r.request == nil || pgOperation(r.request) == pgSimple {
+				if r.request != nil {
+					delete(session.statements, "") // simple Query destroys the unnamed statement
+					delete(session.portals, "")
+				}
+				batch.request, batch.reason = r.request, r.reason
+				batch.addStatement(r)
+				continue
+			}
+			switch pgOperation(r.request) {
+			case pgExecute:
+				described := session.resolveExecute(r.request)
+				if r.payload.Postgres.Columns == nil {
+					r.payload.Postgres.Columns = described
+				}
+			case pgParse:
+				if r.request.req.Postgres.StatementName == "" {
+					delete(session.statements, "")
+				}
+			case pgBind:
+				r.request.req.Postgres.Params = nil
+				if r.request.req.Postgres.Portal == "" {
+					delete(session.portals, "")
+				}
+			}
+			extended, syncFailed = true, pgOperation(r.request) == pgSync
+			failed = typ == 'E' && !syncFailed
+			if len(replies) == pgMaxCycleReplies {
+				// A client can issue unlimited Flush/Execute without Sync.
+				// Keep the results, but don't guess a transaction status.
+				flush("")
+			}
+			replies = append(replies, r)
 		}
 	}
 }
 
-// pgResult is one statement's outcome within a simple-query cycle.
-type pgResult struct {
+type pgReply struct {
+	request *pendingReq
+	reason  string
 	payload api.Payload
 	status  string
 }
 
-// pgMaxBatch bounds how many statement results one simple query coalesces;
-// past it results complete individually rather than growing without a 'Z'.
-const pgMaxBatch = 256
-
-// mergePGResults folds a simple query's per-statement results into the single
-// response its one request slot expects: tags joined in order ("BEGIN; UPDATE
-// 3; COMMIT"), rows summed, the last result set's columns, and the first
-// error (a failed statement aborts the rest of the query string).
-func mergePGResults(batch []pgResult) api.Payload {
-	if len(batch) == 1 {
-		return batch[0].payload
-	}
-	out := api.Payload{Postgres: &api.PGDetail{}}
-	summaries := make([]string, 0, len(batch))
-	tags := make([]string, 0, len(batch))
-	for _, r := range batch {
-		pl := r.payload
-		summaries = append(summaries, pl.Summary)
-		out.RowCount += pl.RowCount
-		out.Raw = pl.Raw
-		if d := pl.Postgres; d != nil {
-			if d.Tag != "" {
-				tags = append(tags, d.Tag)
-			}
-			if d.Columns != nil {
-				out.Postgres.Columns = d.Columns
-			}
-			if d.Error != nil && out.Postgres.Error == nil {
-				out.Postgres.Error = d.Error
-			}
-			if out.Postgres.TxStatus == "" {
-				out.Postgres.TxStatus = d.TxStatus
-			}
+func pgOutcome(typ byte, b []byte, rows int, cols []api.PGColumn, raw *api.RawView) pgReply {
+	d := &api.PGDetail{Columns: cols}
+	pl := api.Payload{RowCount: rows, Raw: raw, Postgres: d}
+	status := "success"
+	switch typ {
+	case 'C':
+		d.Tag = truncate(pgCStr(b), 160)
+		pl.Summary = d.Tag
+		d.RowsAffected = pgAffectedRows(d.Tag)
+		if rows > 0 {
+			pl.Summary += " (" + strconv.Itoa(rows) + " rows)"
 		}
+	case 'E':
+		d.Error = pgParseError(b)
+		pl.Summary, status = pgErrorSummary(d.Error), "error"
+	case 'I':
+		pl.Summary = "empty query"
+	case 's':
+		pl.Summary = "portal suspended (" + strconv.Itoa(rows) + " rows)"
 	}
-	out.Postgres.Tag = strings.Join(tags, "; ")
-	out.Summary = truncate(strings.Join(summaries, "; "), 160)
-	return out
+	return pgReply{payload: pl, status: status}
 }
 
-func batchStatus(batch []pgResult) string {
-	for _, r := range batch {
-		if r.status == "error" {
-			return "error"
+func pgAffectedRows(tag string) int {
+	cmd, _, _ := strings.Cut(tag, " ")
+	switch cmd {
+	case "INSERT", "UPDATE", "DELETE", "MERGE", "COPY", "MOVE":
+		i := strings.LastIndexByte(tag, ' ')
+		rows, err := strconv.Atoi(tag[i+1:])
+		if err == nil && rows > 0 {
+			return rows
 		}
 	}
-	return "success"
+	return 0
+}
+
+// Display is capped, but every statement still contributes to the outcome.
+func (r *pgReply) addStatement(next pgReply) {
+	pl := &r.payload
+	if pl.Postgres == nil {
+		pl.Postgres = &api.PGDetail{}
+		r.status = "success"
+	}
+	d, n := pl.Postgres, next.payload.Postgres
+	d.ResultCount++
+	pl.RowCount += next.payload.RowCount
+	d.RowsAffected += n.RowsAffected
+	pl.Raw = next.payload.Raw
+	if n.Columns != nil {
+		d.Columns = n.Columns
+	}
+	if n.Error != nil {
+		d.Error, r.status = n.Error, "error"
+	}
+	if len(d.Results) < pgMaxBatch {
+		result := api.PGResult{Tag: n.Tag, RowsReturned: next.payload.RowCount, RowsAffected: n.RowsAffected}
+		if n.Error != nil {
+			result.SQLState = n.Error.Code
+		}
+		d.Results = append(d.Results, result)
+		if n.Tag != "" {
+			d.Tag = pgJoinSummary(d.Tag, n.Tag)
+		}
+		pl.Summary = truncate(pgJoinSummary(pl.Summary, next.payload.Summary), 160)
+	}
+}
+
+func pgJoinSummary(a, b string) string {
+	if a == "" {
+		return b
+	}
+	return a + "; " + b
 }
 
 // readPGMessage reads one typed message: 1 type byte + int32 length (incl. the
@@ -445,7 +744,7 @@ func pgParseRowDescription(b []byte) []api.PGColumn {
 	if len(b) < 2 {
 		return nil
 	}
-	n := int(binary.BigEndian.Uint16(b[:2]))
+	n := min(int(binary.BigEndian.Uint16(b[:2])), pgMaxColumns)
 	b = b[2:]
 	if n <= 0 {
 		return nil
@@ -460,13 +759,12 @@ func pgParseRowDescription(b []byte) []api.PGColumn {
 		}
 		typeOID := int(binary.BigEndian.Uint32(b[6:10]))
 		b = b[18:]
-		cols = append(cols, api.PGColumn{Name: name, TypeOID: typeOID, Type: pgTypeName(typeOID)})
+		cols = append(cols, api.PGColumn{Name: strings.Clone(truncate(name, pgMaxNameBytes)), TypeOID: typeOID, Type: pgTypeName(typeOID)})
 	}
 	return cols
 }
 
-// pgParseError decodes an ErrorResponse payload into typed fields (a superset of
-// pgErrorMessage, which stays for the human-readable summary).
+// pgParseError decodes an ErrorResponse payload into bounded display fields.
 func pgParseError(b []byte) *api.PGError {
 	e := &api.PGError{}
 	rest := b
@@ -474,6 +772,7 @@ func pgParseError(b []byte) *api.PGError {
 		ft := rest[0]
 		val, r := pgSplitCStr(rest[1:])
 		rest = r
+		val = strings.Clone(truncate(val, 1024))
 		switch ft {
 		case 'S', 'V': // Severity (V is the non-localized form)
 			if e.Severity == "" {
@@ -561,30 +860,13 @@ func pgSplitCStr(b []byte) (string, []byte) {
 	return string(b[:i]), b[i+1:]
 }
 
-// pgErrorMessage extracts a readable message from an ErrorResponse payload,
-// which is a series of {type byte, cstr} fields terminated by a 0 byte.
-func pgErrorMessage(b []byte) string {
-	var msg, code, sev string
-	rest := b
-	for len(rest) > 0 && rest[0] != 0 {
-		ft := rest[0]
-		val, r := pgSplitCStr(rest[1:])
-		rest = r
-		switch ft {
-		case 'M':
-			msg = val
-		case 'C':
-			code = val
-		case 'S':
-			sev = val
-		}
+func pgErrorSummary(e *api.PGError) string {
+	out := truncate(e.Message, 160)
+	if e.Severity != "" {
+		out = e.Severity + ": " + out
 	}
-	out := msg
-	if sev != "" {
-		out = sev + ": " + out
-	}
-	if code != "" {
-		out += " (" + code + ")"
+	if e.Code != "" {
+		out += " (" + e.Code + ")"
 	}
 	if out == "" {
 		return "error"

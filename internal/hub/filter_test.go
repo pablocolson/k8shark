@@ -296,8 +296,12 @@ func TestCompileFilterMongoAndMySQL(t *testing.T) {
 		Protocol: api.ProtocolMySQL,
 		Status:   "error",
 		Request:  api.Payload{Query: "SELECT id FROM users", Summary: "SELECT id FROM users", MySQL: &api.MySQLDetail{Command: "COM_QUERY"}},
-		Response: api.Payload{Summary: "ERROR 1146", MySQL: &api.MySQLDetail{ErrorCode: 1146, ErrorMessage: "Table doesn't exist"}},
+		Response: api.Payload{Summary: "ERROR 1146", MySQL: &api.MySQLDetail{
+			ErrorCode: 1146, ErrorMessage: "Table doesn't exist", SQLState: "42S02", ResultState: "error",
+		}},
 	}
+	partial := &api.Entry{Protocol: api.ProtocolMySQL, Status: "warning",
+		Response: api.Payload{MySQL: &api.MySQLDetail{ResultState: "partial"}}}
 	cases := []struct {
 		e    *api.Entry
 		expr string
@@ -313,6 +317,11 @@ func TestCompileFilterMongoAndMySQL(t *testing.T) {
 		{mysql, `mysql.command == "COM_QUERY"`, true},
 		{mysql, `mysql.error == 1146`, true},
 		{mysql, `mysql.error > 1000`, true},
+		{mysql, `mysql.sqlstate == "42S02" and mysql.resultState == error`, true},
+		{mysql, `mysql.resultState == partial`, false},
+		{partial, `mysql.resultState == partial`, true},
+		{partial, `mysql.sqlstate == "42S02"`, false},
+		{mongo, `mysql.resultState == partial`, false},
 		{mysql, `query contains "users"`, true}, // shared SQL text field
 		{mysql, `sql contains "SELECT"`, true},
 	}
