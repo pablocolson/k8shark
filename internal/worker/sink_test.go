@@ -12,7 +12,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -297,31 +299,15 @@ func TestSinkShutdownInterruptsBlockedWrite(t *testing.T) {
 	writing := make(chan struct{})
 	release := make(chan struct{})
 	s := sinkTestHub(t, func(conn *websocket.Conn) {
-		if _, _, err := conn.ReadMessage(); err != nil { // hello
-			t.Errorf("read hello: %v", err)
-			return
-		}
-		_, r, err := conn.NextReader()
-		if err != nil {
-			t.Errorf("read entry header: %v", err)
-			return
-		}
-		if _, err := io.ReadFull(r, make([]byte, 1)); err != nil {
-			t.Errorf("read entry byte: %v", err)
+		if !readSinkEntryStart(t, conn) {
 			return
 		}
 		close(writing)
 		<-release
 	})
 	defer close(release)
-	conn, err := s.connect(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
+	conn := connectSinkForLargeWrite(t, s)
 	defer conn.Close()
-	if err := conn.UnderlyingConn().(*net.TCPConn).SetWriteBuffer(1024); err != nil {
-		t.Fatal(err)
-	}
 	s.emit(batchEntry("in-flight", 8<<20))
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -341,6 +327,167 @@ func TestSinkShutdownInterruptsBlockedWrite(t *testing.T) {
 	}
 	if s.sent.Load() != 0 {
 		t.Fatal("expected the in-flight write to be interrupted")
+	}
+}
+
+func readSinkEntryStart(t *testing.T, conn *websocket.Conn) bool {
+	t.Helper()
+	if _, _, err := conn.ReadMessage(); err != nil { // hello
+		t.Errorf("read hello: %v", err)
+		return false
+	}
+	_, r, err := conn.NextReader()
+	if err != nil {
+		t.Errorf("read entry header: %v", err)
+		return false
+	}
+	if _, err := io.ReadFull(r, make([]byte, 1)); err != nil {
+		t.Errorf("read entry byte: %v", err)
+		return false
+	}
+	return true
+}
+
+func connectSinkForLargeWrite(t *testing.T, s *sink) *websocket.Conn {
+	t.Helper()
+	conn, err := s.connect(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Force large frames to need multiple socket writes.
+	if err := conn.UnderlyingConn().(*net.TCPConn).SetWriteBuffer(1024); err != nil {
+		_ = conn.Close()
+		t.Fatal(err)
+	}
+	return conn
+}
+
+func TestSinkEmitDropsNewestOnFullBuffer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := newSink("", "", "n", discardLogger())
+		queued := batchEntry("already-buffered", 0)
+		for range cap(s.ch) {
+			s.emit(queued)
+		}
+		s.emit(batchEntry("newest", 0))
+		if s.dropped.Load() != 1 || len(s.ch) != cap(s.ch) {
+			t.Fatalf("dropped = %d, buffered = %d, want one drop and a full buffer", s.dropped.Load(), len(s.ch))
+		}
+		for range cap(s.ch) {
+			if got := <-s.ch; got != queued {
+				t.Fatalf("buffered entry replaced by %q", got.ID)
+			}
+		}
+	})
+}
+
+func TestSinkPumpRequeuesEntryAfterWriteFailure(t *testing.T) {
+	s := sinkTestHub(t, func(conn *websocket.Conn) {
+		if !readSinkEntryStart(t, conn) {
+			return
+		}
+		// Abort TCP mid-frame so the sender sees a real socket write error.
+		if err := conn.UnderlyingConn().(*net.TCPConn).SetLinger(0); err != nil {
+			t.Errorf("set linger: %v", err)
+		}
+	})
+	conn := connectSinkForLargeWrite(t, s)
+	defer conn.Close()
+	entry := batchEntry("retry", 8<<20)
+	s.emit(entry)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	s.pump(ctx, conn)
+	if ctx.Err() != nil {
+		t.Fatalf("pump did not exit after write failure: %v", ctx.Err())
+	}
+	select {
+	case got := <-s.ch:
+		if got != entry {
+			t.Fatalf("requeued a different entry: %q", got.ID)
+		}
+	default:
+		t.Fatal("pump did not requeue the in-flight entry")
+	}
+	if len(s.ch) != 0 || s.sent.Load() != 0 || s.dropped.Load() != 0 {
+		t.Fatalf("buffered = %d, sent = %d, dropped = %d after reading the requeued entry", len(s.ch), s.sent.Load(), s.dropped.Load())
+	}
+}
+
+func TestSinkRunReconnectsWithBackoff(t *testing.T) {
+	var calls atomic.Int32
+	attempts := make(chan time.Time, 3)
+	received := make(chan []byte, 1)
+	upgrader := websocket.Upgrader{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempt := calls.Add(1)
+		if attempt <= 3 {
+			attempts <- time.Now()
+		}
+		if attempt == 2 || attempt > 3 {
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			t.Errorf("upgrade attempt %d: %v", attempt, err)
+			return
+		}
+		defer conn.Close()
+		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		if _, _, err := conn.ReadMessage(); err != nil { // hello
+			t.Errorf("read hello on attempt %d: %v", attempt, err)
+			return
+		}
+		if attempt == 1 {
+			return // disconnect an idle client without waiting for its stats write
+		}
+		_, frame, err := conn.ReadMessage()
+		if err != nil {
+			t.Errorf("read entry after reconnect: %v", err)
+			return
+		}
+		received <- frame
+		_, _, _ = conn.ReadMessage() // wait for the worker's close frame
+	}))
+	defer srv.Close()
+
+	s := newSink("ws://"+srv.Listener.Addr().String(), "", "n", discardLogger())
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() { defer close(done); s.run(ctx) }()
+	defer func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Error("sink did not stop after cancellation")
+		}
+	}()
+
+	deadline := time.NewTimer(8 * time.Second)
+	defer deadline.Stop()
+	var previous time.Time
+	for i, delay := range []time.Duration{0, time.Second, 2 * time.Second} {
+		select {
+		case at := <-attempts:
+			if i > 0 && at.Sub(previous) < delay {
+				t.Fatalf("attempt %d arrived after %v, want at least %v", i+1, at.Sub(previous), delay)
+			}
+			previous = at
+		case <-deadline.C:
+			t.Fatalf("timed out waiting for connection attempt %d", i+1)
+		}
+	}
+	s.emit(batchEntry("after-reconnect", 0))
+	select {
+	case frame := <-received:
+		env := decodeFrame(t, frame)
+		if env.Type != api.MsgEntry || env.Entry == nil || env.Entry.ID != "after-reconnect" {
+			t.Fatalf("unexpected frame after reconnect: %s", frame)
+		}
+	case <-deadline.C:
+		t.Fatal("reconnected sink did not deliver an entry")
 	}
 }
 
