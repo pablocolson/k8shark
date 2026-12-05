@@ -431,13 +431,28 @@ type appSecStatus struct {
 	Enabled   bool   `json:"enabled"`
 	Endpoint  string `json:"endpoint,omitempty"`
 	LastError string `json:"lastError,omitempty"`
+	// Counters since hub start (also on /metrics): what was mirrored, what
+	// the bounded queue dropped, and verdicts/errors by kind.
+	Filter   string            `json:"filter,omitempty"`
+	Mirrored uint64            `json:"mirrored"`
+	Dropped  uint64            `json:"dropped"`
+	Verdicts map[string]uint64 `json:"verdicts,omitempty"`
+	Errors   map[string]uint64 `json:"errors,omitempty"`
 }
 
 func (m *appSecMirror) status() appSecStatus {
 	if m == nil {
 		return appSecStatus{}
 	}
-	st := appSecStatus{Enabled: true, Endpoint: m.opts.URL}
+	st := appSecStatus{Enabled: true, Endpoint: m.opts.URL, Filter: m.opts.Filter,
+		Mirrored: m.mirrored.Load(), Dropped: m.dropped.Load(),
+		Verdicts: make(map[string]uint64, len(appSecActions)), Errors: make(map[string]uint64, len(appSecErrorKinds))}
+	for _, action := range appSecActions {
+		st.Verdicts[action] = m.verdicts[action].Load()
+	}
+	for _, kind := range appSecErrorKinds {
+		st.Errors[kind] = m.errors[kind].Load()
+	}
 	if err := m.lastError.Load(); err != nil {
 		st.LastError = *err
 	}

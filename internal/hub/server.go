@@ -338,6 +338,7 @@ func (s *Server) handlerWithContext(ctx context.Context) http.Handler {
 	mux.HandleFunc("/ws", s.handleFront)
 	mux.HandleFunc("/api/entries", s.handleEntries)
 	mux.HandleFunc("/api/entry/", s.handleEntry)
+	mux.HandleFunc("GET /api/entry/{id}/comparison", s.handleEntryComparison)
 	mux.HandleFunc("/api/stats", s.handleStats)
 	mux.HandleFunc("/api/stats/history", s.handleStatsHistory)
 	mux.HandleFunc("/api/summary", s.handleSummary)
@@ -354,6 +355,7 @@ func (s *Server) handlerWithContext(ctx context.Context) http.Handler {
 	mux.HandleFunc("/api/policies", func(w http.ResponseWriter, r *http.Request) {
 		s.handlePolicies(ctx, w, r)
 	})
+	mux.HandleFunc("GET /api/policy-verdicts", s.handlePolicyVerdicts)
 	mux.HandleFunc("/api/appsec", s.handleAppSec)
 	mux.HandleFunc("GET /api/namespaces/flows", s.handleNamespaceFlows)
 	mux.HandleFunc("/api/fields", s.handleFields)
@@ -1780,7 +1782,7 @@ func (s *Server) handleTimeline(w http.ResponseWriter, r *http.Request) {
 	writeCachedJSON(w, body)
 }
 
-// handleGraph serves GET /api/graph?filter=&since=&until=&focus=&limit=&rank=&exactFocus=, aggregating
+// handleGraph serves GET /api/graph?filter=&since=&until=&focus=&limit=&rank=&exactFocus=&direction=&examples=, aggregating
 // the buffered entries into the service call graph: one directed src→dst edge
 // per node pair with counts, error/warning totals and latency percentiles.
 // focus restricts to edges touching one service, matched against either
@@ -1788,11 +1790,9 @@ func (s *Server) handleTimeline(w http.ResponseWriter, r *http.Request) {
 // rank defaults to volume and is applied before the edge cap.
 func (s *Server) handleGraph(w http.ResponseWriter, r *http.Request) {
 	query := r.URL.Query()
-	rank := query.Get("rank")
-	switch rank {
-	case "", "volume", "errors", "p95":
-	default:
-		http.Error(w, "rank must be volume, errors or p95", http.StatusBadRequest)
+	opts, err := parseGraphOptions(query)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 	limit := defaultGraphLimit
@@ -1812,9 +1812,10 @@ func (s *Server) handleGraph(w http.ResponseWriter, r *http.Request) {
 	key := "graph:" + r.URL.RequestURI()
 	body, err := s.cachedAgg(key, func() ([]byte, error) {
 		entries := s.store.recent(s.store.capacity, pred)
-		edges := serviceGraph(entries, query.Get("focus"), rank, query.Get("exactFocus") == "true")
+		edges, candidates := buildGraph(entries, opts)
 		return json.Marshal(graphResponse{
 			Edges: edges[:min(len(edges), limit)], TotalEdges: len(edges), Truncated: len(edges) > limit,
+			FocusCandidates: candidates,
 		})
 	})
 	if err != nil {

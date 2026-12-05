@@ -38,6 +38,10 @@ func validateToolArgs(schema, args map[string]any) error {
 			if values, ok := prop["enum"].([]string); ok && !slices.Contains(values, str) {
 				return fmt.Errorf("invalid %s %q (want one of %v)", key, str, values)
 			}
+		case "boolean":
+			if _, ok := value.(bool); !ok {
+				return fmt.Errorf("argument %q must be a boolean", key)
+			}
 		case "integer":
 			n, ok := value.(json.Number)
 			if !ok {
@@ -113,6 +117,25 @@ func toolOutputSchema(tool string) map[string]any {
 		add("coverage", "object")
 		add("totalClusters", "integer")
 		add("truncated", "boolean")
+	case "get_capture_status":
+		add("mode", "string")
+		add("state", "string")
+		add("capturing", "boolean")
+		add("workers", "object")
+	case "find_policy_verdicts":
+		add("hubble", "object")
+		add("coverage", "object")
+		add("matches", "array")
+		add("truncated", "boolean")
+	case "compare_http_examples":
+		add("failure", "object")
+		add("matchedOn", "array")
+		add("coverage", "object")
+	case "get_namespace_flows":
+		add("enabled", "boolean")
+		add("edges", "array")
+	case "get_appsec_status":
+		add("enabled", "boolean")
 	case "get_workers", "list_filter_fields":
 		add(outputWrapper(tool), "array")
 	case "start_pcap":

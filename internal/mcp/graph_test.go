@@ -121,3 +121,61 @@ func TestGetServiceGraphOversizedJSONIsToolError(t *testing.T) {
 		t.Fatalf("expected structured truncation error; decode=%v, result=%+v", err, out)
 	}
 }
+
+func TestGetServiceGraphDirectionAndCandidates(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		args      map[string]any
+		hubBody   string
+		wantQuery url.Values
+		wantErr   bool
+		want      []string
+		notWant   []string
+	}{
+		{name: "direction rank examples",
+			args:      map[string]any{"focus": "shop/api", "direction": "inbound", "rank_by": "errors", "include_examples": true},
+			hubBody:   `{"edges":[{"src":"shop/web","dst":"shop/api","exampleId":"e1","protocols":{"http":2}}],"totalEdges":1,"truncated":false}`,
+			wantQuery: url.Values{"focus": {"shop/api"}, "direction": {"inbound"}, "rank": {"errors"}, "examples": {"true"}, "limit": {"50"}},
+			want:      []string{`"exampleId": "e1"`, `"http": 2`}},
+		{name: "both is the default", args: map[string]any{"focus": "x", "direction": "both"},
+			hubBody: `{"edges":[],"totalEdges":0,"truncated":false}`, wantQuery: url.Values{"focus": {"x"}, "limit": {"50"}}},
+		{name: "ambiguous unqualified focus", args: map[string]any{"focus": "api"},
+			hubBody: `{"edges":[{"src":"a","dst":"b"}],"totalEdges":1,"truncated":false,"focusCandidates":[{"label":"shop/api","count":5},{"label":"billing/api","count":1}]}`,
+			want:    []string{`"ambiguous": true`, `"billing/api"`, `"edges": []`}, notWant: []string{`"src"`}},
+		{name: "qualified focus keeps edges", args: map[string]any{"focus": "shop/api"},
+			hubBody: `{"edges":[{"src":"a","dst":"b"}],"totalEdges":1,"truncated":false,"focusCandidates":[{"label":"shop/api","count":5},{"label":"shop/api-x","count":1}]}`,
+			want:    []string{`"src": "a"`}, notWant: []string{"focusCandidates", "ambiguous"}},
+		{name: "direction without focus", args: map[string]any{"direction": "outbound"}, wantErr: true, want: []string{"requires focus"}},
+		{name: "bad rank", args: map[string]any{"rank_by": "latency"}, wantErr: true, want: []string{"invalid rank_by"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, ts := fakeHub(func(w http.ResponseWriter, r *http.Request) {
+				for k := range tc.wantQuery {
+					if r.URL.Query().Get(k) != tc.wantQuery.Get(k) {
+						t.Errorf("query %s = %q, want %q", k, r.URL.Query().Get(k), tc.wantQuery.Get(k))
+					}
+				}
+				if tc.wantQuery != nil && len(r.URL.Query()) != len(tc.wantQuery) {
+					t.Errorf("query %v, want %v", r.URL.Query(), tc.wantQuery)
+				}
+				_, _ = w.Write([]byte(tc.hubBody))
+			}, "")
+			defer ts.Close()
+			m, isErr := callToolResult(t, s, "get_service_graph", tc.args)
+			text := resultText(t, m)
+			if isErr != tc.wantErr {
+				t.Fatalf("isErr=%v text=%s", isErr, text)
+			}
+			for _, w := range tc.want {
+				if !strings.Contains(text, w) {
+					t.Errorf("missing %s in %s", w, text)
+				}
+			}
+			for _, w := range tc.notWant {
+				if strings.Contains(text, w) {
+					t.Errorf("unexpected %s in %s", w, text)
+				}
+			}
+		})
+	}
+}

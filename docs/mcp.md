@@ -77,14 +77,19 @@ generates one by default), pass it with `--hub-token` or the
 |------|---------|
 | `get_stats` | Current totals: entries/sec, per-protocol and per-status counts, workers. |
 | `get_traffic_summary` | Aggregates per workload/namespace/field: volume, error rate, p50/p95/max latency. See how group counts work below. |
-| `get_service_graph` | Directed service dependencies, busiest first. `/api/graph` and the tool default to 50 edges (`limit` clamped to 1–500) and return `totalEdges` before the limit and `truncated` when edges were omitted. |
+| `get_service_graph` | Directed service dependencies. `/api/graph` and the tool default to 50 edges (`limit` clamped to 1–500) and return `totalEdges` before the limit and `truncated` when edges were omitted. Each edge has per-protocol counts. With `focus`, `direction` (`outbound`, `inbound`, `both`; REST `direction`) keeps edges leaving or entering that service. `rank_by` (`volume`, `errors`, `p95`; REST `rank`) orders edges before the limit, and `include_examples` (REST `examples=true`) adds one `exampleId` per edge: the newest error, else the newest entry. When an unqualified `focus` such as `api` matches several services, the hub reports `focusCandidates` and the tool returns `ambiguous: true` with the candidates instead of merged edges. |
 | `get_timeline` | Bucketed entries/errors/warnings over a time window, with the effective bucket width. |
 | `diff_traffic` | What changed between two time windows (volume, error-rate, p95 deltas per group). |
 | `find_error_clusters` | Error/warning entries grouped by signature, with example entry IDs. |
+| `find_policy_verdicts` | Cilium/Hubble verdicts (`GET /api/policy-verdicts`), optionally correlated with one captured entry. See below. |
+| `compare_http_examples` | A failing HTTP entry next to the nearest retained success on the same route (`GET /api/entry/{id}/comparison`). See below. |
 | `list_entries` | Filtered entries with newest or slowest ordering and cursor pagination. |
 | `get_entry` | One entry's summary, or captured headers, bodies and raw samples with `detail=full`. |
+| `get_namespace_flows` | Namespace crossings from `/api/namespaces/flows`: `via` (`direct`/`ingress`), expected or unexpected, signals, protocol and Cilium verdict counts, example IDs, coverage. `unexpected_only` keeps allow-list violations; `limit` (default 50, max 500) bounds edges (`truncated`). Returns `enabled: false` with a `reason` when isolation analysis (`--isolation`) is off. |
+| `get_appsec_status` | CrowdSec AppSec mirror (`/api/appsec`): enabled, endpoint, filter, mirrored/dropped counts, verdicts by action, errors by kind, last error. `enabled: false` with a `reason` when not configured. |
 | `get_workers` | Per-node capture status: ring drops, TLS capture, paused state. |
-| `list_filter_fields` | The IFL field catalog (call before writing non-trivial filters). |
+| `get_capture_status` | Whether anything is being captured now: `mode` (`continuous` when on-demand capture is disabled, else `on-demand` with session `state`, `expiresAt`, `idleTimeout`, desired/ready workers, `error`), a connected/capturing/paused worker rollup, `capturing`, and a `note`. Check before reading an empty result as "nothing happened". |
+| `list_filter_fields` | The IFL field catalog (call before writing non-trivial filters). `prefix` (e.g. `dns.`) narrows it; `include_values: false` drops the observed values. |
 | `list_namespaces`, `list_workloads` | Observed namespaces/workloads to scope filters. |
 | `start_pcap` (`export_pcap`) | Exports buffered traffic as a synthesized PCAP. Available only with `--allow-capture`. Returns the path to `k8shark/captures/latest.pcap` in the user's cache; copy it elsewhere to keep it before another export replaces it. |
 
@@ -123,6 +128,27 @@ same group counts once, and unknown groups are omitted. `groupCountMode:
 `groups[].count / totalContributions` for shares of grouped traffic when the
 denominator is nonzero: `totalContributions` sums all group counts before the
 group limit, so it can differ from `total`.
+
+## Prompts and resources
+
+`initialize` advertises the `prompts` and `resources` capabilities.
+
+- **Prompt `investigate_incident`** (`service` required, optionally
+  namespace-qualified; `since`, default `30m`; `symptom`) returns a short
+  triage workflow. It covers capture coverage, then traffic shape, error
+  clusters and changes, dependencies in both directions, one failure compared
+  with a success, Cilium drops and namespace crossings, AppSec, and a report
+  with coverage caveats. `service` must be a Kubernetes name and `since` a
+  valid time; invalid values return JSON-RPC error `-32602`.
+- **Resource `k8shark://ifl/quick-reference`** (`text/markdown`) gives the
+  filter syntax, then every field grouped by type and operators, with enum
+  domains inline. It is generated from the hub's live `/api/fields` catalog,
+  so new fields appear without an MCP change. Header fields are collapsed to
+  `request.header.<name>` / `response.header.<name>`.
+- **Resource template `k8shark://entry/{id}`** (`application/json`) returns
+  the compact entry record used by `list_entries`, with `status: "retained"`
+  and no bodies or headers. An evicted entry returns `status: "expired"` as a
+  normal result. An unknown URI returns error `-32002`.
 
 ## Notes
 
@@ -166,3 +192,60 @@ where the spans overlap, or `none` where they do not. It uses all retained
 traffic, independent of filters. `novelty` is `unknown` when either window has
 no coverage. A label of `appeared` or `disappeared` with partial coverage
 describes the retained data only.
+
+## Cilium drop evidence
+
+`find_policy_verdicts` calls `GET /api/policy-verdicts` (`entryId`, `filter`,
+`since`, `until`, `verdict`, `limit`). It searches the retained
+`protocol == cilium` entries that the hub streams from hubble-relay. With
+`entry_id`, it keeps only verdicts whose source and destination both agree
+with the entry by IP or namespace/workload, in either direction. The default
+time window is two minutes either side of the entry. Each match lists
+`matchedOn` (for example `src.port` when it is the same connection) and
+`timeDeltaMs`. Matches are ranked by agreement and then by time distance.
+An expired entry ID returns a tool error that says so.
+
+Each match has `verdict`, `direction`, `dropReason`, `policies` and
+`decidedBy`. `decidedBy` is one of:
+
+- `named-policy`: Cilium named a policy.
+- `default-deny`: a `POLICY_DENIED` drop with no rule allowing the flow.
+- `non-policy`: a drop for another reason, such as conntrack or routing.
+- `unknown`: Cilium gave no policy and no drop reason.
+
+A `DROPPED` verdict does not by itself mean a policy denied the flow.
+
+`coverage.result` classifies the answer:
+
+- `matched`
+- `no_observed_match`: Hubble is connected, and the window lies inside
+  `[collectedSince, now]`. `collectedSince` is the later of the current
+  stream's `hubble.connectedSince` and the oldest entry still in the ring.
+- `coverage_unknown`: Hubble is disabled, disconnected or idle, or the window
+  starts before verdicts were collected. `reason` gives the cause.
+
+Cilium emits verdicts for new flows and drops, so an allowed long-lived
+connection may have no verdict at all.
+
+## Comparing a failure with a success
+
+`compare_http_examples` (`failure_id`, `since`, `until`, `same_caller`) calls
+`GET /api/entry/{id}/comparison` (REST `sameCaller`). The hub finds the
+nearest retained HTTP entry in time that has the same destination, `Host`,
+method and path. The query string is ignored. The entry must be paired and
+successful (status below 400). With `same_caller`, it must also have the same
+source.
+
+The result contains:
+
+- `failure` and `success`: compact records.
+- `matchedOn` and `timeDeltaMs`.
+- `differences`: the query strings, caller, status code, latency, request
+  size, and header names present on only one side. Header values are not
+  compared.
+- `coverage`: the retained span and the counts of other same-route calls,
+  successes and failures.
+
+When no success exists, `success` is null and `reason` says whether every
+same-route call failed or there were no other calls. Only HTTP entries are
+supported; an expired ID returns a tool error.
