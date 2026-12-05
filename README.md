@@ -137,7 +137,7 @@ verify a private-CA cert on its `wss://` hub connection).
 
 | Value | Default | Description |
 |-------|---------|-------------|
-| `image.registry` | `ghcr.io/pablocolson` | Image registry/repo prefix. |
+| `image.registry` | `ghcr.io/pcolson-inherent` | Image registry/repo prefix. |
 | `image.tag` | `latest` | Image tag — pin this for real deployments (`latest` + `IfNotPresent` silently no-ops on upgrade). |
 | `imagePullSecrets` | `[]` | Pull-secret names (e.g. `[{name: my-secret}]`) added to all three workloads, for a private `image.registry`. |
 | `hub.nodeSelector` / `worker.nodeSelector` / `front.nodeSelector` | `{}` | Per-component scheduling constraints (`affinity` and `tolerations` exist too). |

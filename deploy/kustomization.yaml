@@ -3,8 +3,8 @@ kind: Kustomization
 resources: [k8shark.yaml]
 images:
   - name: __REGISTRY__/k8shark
-    newName: ghcr.io/pablocolson/k8shark
+    newName: ghcr.io/pcolson-inherent/k8shark
     newTag: v0.1.0
   - name: __REGISTRY__/k8shark-front
-    newName: ghcr.io/pablocolson/k8shark-front
+    newName: ghcr.io/pcolson-inherent/k8shark-front
     newTag: v0.1.0

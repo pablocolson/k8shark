@@ -14,8 +14,8 @@ instead of Helm. It is hardened for a **Talos Linux + Cilium** cluster.
 You must substitute both before applying, via one of the two paths below.
 
 **Images are built by CI** (`.github/workflows/ci.yml`): every push to `main`
-and every tag pushes `ghcr.io/pablocolson/k8shark` and
-`ghcr.io/pablocolson/k8shark-front` tagged `latest`, the commit short-SHA, and
+and every tag pushes `ghcr.io/pcolson-inherent/k8shark` and
+`ghcr.io/pcolson-inherent/k8shark-front` tagged `latest`, the commit short-SHA, and
 (on a tag) the tag itself — no manual `docker build`/`docker push` needed for
 a normal deploy. `make docker-build`/`docker-push` still exist for local
 iteration.
@@ -24,8 +24,8 @@ iteration.
 
 1. Edit `deploy/kustomization.yaml` and set `images[].newName` /
    `images[].newTag` to your registry and tag (defaults point at
-   `ghcr.io/pablocolson/k8shark:v0.1.0` and
-   `ghcr.io/pablocolson/k8shark-front:v0.1.0`).
+   `ghcr.io/pcolson-inherent/k8shark:v0.1.0` and
+   `ghcr.io/pcolson-inherent/k8shark-front:v0.1.0`).
 2. Apply:
 
    ```sh
@@ -41,7 +41,7 @@ sed 's|__REGISTRY__|<registry>|g; s|__TAG__|<tag>|g' deploy/k8shark.yaml | kubec
 ```
 
 Replace `<registry>` and `<tag>` with your actual registry/repo prefix and
-image tag (e.g. `ghcr.io/pablocolson`
+image tag (e.g. `ghcr.io/pcolson-inherent`
 and `v0.1.0`).
 
 ## Private registry / imagePullSecrets

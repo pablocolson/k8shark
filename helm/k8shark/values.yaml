@@ -1,7 +1,7 @@
 # Default values for k8shark.
 
 image:
-  registry: ghcr.io/pablocolson
+  registry: ghcr.io/pcolson-inherent
   # binary image runs both the hub and the worker
   binary: k8shark
   # front image is nginx serving the built dashboard
