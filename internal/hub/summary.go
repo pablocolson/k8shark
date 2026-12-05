@@ -1,6 +1,8 @@
 package hub
 
 import (
+	"cmp"
+	"slices"
 	"sort"
 	"time"
 
@@ -27,6 +29,8 @@ type summaryResponse struct {
 	Total              int            `json:"total"`
 	TotalContributions int64          `json:"totalContributions"`
 	GroupCountMode     string         `json:"groupCountMode"`
+	TotalGroups        int            `json:"totalGroups"`
+	Truncated          bool           `json:"truncated"`
 	Groups             []GroupSummary `json:"groups"`
 }
 
@@ -91,9 +95,14 @@ func endpointUnion(e *api.Entry, key func(*api.Endpoint) string) []string {
 	}
 }
 
-// summarize aggregates entries per groupBy key, sorted by count descending
-// (errors, then key, as tiebreaks) so the busiest groups come first.
-func summarize(entries []*api.Entry, groupBy string) []GroupSummary {
+// summarize aggregates entries per groupBy key and ranks every group.
+func summarize(entries []*api.Entry, groupBy, sortBy string, desc bool) []GroupSummary {
+	groups := aggregateGroups(entries, groupBy)
+	rankSummary(groups, sortBy, desc)
+	return groups
+}
+
+func aggregateGroups(entries []*api.Entry, groupBy string) []GroupSummary {
 	type acc struct {
 		GroupSummary
 		protocols map[string]struct{}
@@ -140,16 +149,45 @@ func summarize(entries []*api.Entry, groupBy string) []GroupSummary {
 		}
 		out = append(out, a.GroupSummary)
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Count != out[j].Count {
-			return out[i].Count > out[j].Count
-		}
-		if out[i].Errors != out[j].Errors {
-			return out[i].Errors > out[j].Errors
-		}
-		return out[i].Key < out[j].Key
-	})
 	return out
+}
+
+func rankSummary(groups []GroupSummary, sortBy string, desc bool) {
+	slices.SortFunc(groups, func(a, b GroupSummary) int {
+		var n int
+		switch sortBy {
+		case "count":
+			n = cmp.Compare(a.Count, b.Count)
+		case "errors":
+			n = cmp.Compare(a.Errors, b.Errors)
+		case "errorRate":
+			n = cmp.Compare(a.errorRate(), b.errorRate())
+		case "p95":
+			n = cmp.Compare(a.P95Ms, b.P95Ms)
+		case "p50":
+			n = cmp.Compare(a.P50Ms, b.P50Ms)
+		}
+		if n != 0 {
+			if desc {
+				return -n
+			}
+			return n
+		}
+		if n = cmp.Compare(b.Count, a.Count); n != 0 {
+			return n
+		}
+		if n = cmp.Compare(b.Errors, a.Errors); n != 0 {
+			return n
+		}
+		return cmp.Compare(a.Key, b.Key)
+	})
+}
+
+func (g GroupSummary) errorRate() float64 {
+	if g.Count == 0 {
+		return 0
+	}
+	return float64(g.Errors) / float64(g.Count)
 }
 
 // percentile reads the p-th percentile (nearest-rank) from a sorted slice.

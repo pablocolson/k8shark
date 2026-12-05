@@ -32,7 +32,7 @@ func TestSummarizeByWorkload(t *testing.T) {
 		mkEntry(now, api.ProtocolRedis, "success", 5, pay, api.Endpoint{IP: "10.0.0.3"}),
 	}
 
-	groups := summarize(entries, "workload")
+	groups := summarize(entries, "workload", "count", true)
 	byKey := map[string]GroupSummary{}
 	for _, g := range groups {
 		byKey[g.Key] = g
@@ -63,7 +63,7 @@ func TestSummarizeByNamespaceDedupesSelfCalls(t *testing.T) {
 	a := api.Endpoint{IP: "1", Namespace: "shop"}
 	b := api.Endpoint{IP: "2", Namespace: "shop"}
 	entries := []*api.Entry{mkEntry(now, api.ProtocolHTTP, "success", 1, a, b)}
-	groups := summarize(entries, "namespace")
+	groups := summarize(entries, "namespace", "count", true)
 	if len(groups) != 1 || groups[0].Key != "shop" || groups[0].Count != 1 {
 		t.Fatalf("groups = %+v, want one shop group with count 1", groups)
 	}
@@ -76,7 +76,7 @@ func TestSummarizePercentiles(t *testing.T) {
 	for i := int64(1); i <= 100; i++ {
 		entries = append(entries, mkEntry(now, api.ProtocolHTTP, "success", i, api.Endpoint{IP: "2"}, dst))
 	}
-	groups := summarize(entries, "dst.name")
+	groups := summarize(entries, "dst.name", "count", true)
 	if len(groups) != 1 {
 		t.Fatalf("got %d groups, want 1", len(groups))
 	}
@@ -170,5 +170,64 @@ func TestTimeline(t *testing.T) {
 	huge := timeline(nil, base, base.Add(24*time.Hour), time.Second)
 	if len(huge) != maxTimelineBuckets {
 		t.Errorf("got %d buckets, want cap %d", len(huge), maxTimelineBuckets)
+	}
+}
+
+func TestHandleSummaryRanksBeforeLimit(t *testing.T) {
+	s := New(discardLogger(), Options{})
+	now := time.Now().UTC().Truncate(time.Second)
+	for _, sample := range []struct {
+		key, status string
+		elapsed     int64
+		offset      time.Duration
+	}{
+		{"busy", "success", 5, 0},
+		{"busy", "success", 8, 0},
+		{"busy", "success", 15, 0},
+		{"slow", "error", 125, 0},
+		{"slow", "error", 300, 0},
+		{"rare", "error", 900, 0},
+		{"outside", "error", 5000, time.Minute},
+	} {
+		s.store.add(mkEntry(now.Add(sample.offset), api.ProtocolHTTP, sample.status, sample.elapsed,
+			api.Endpoint{}, api.Endpoint{Workload: sample.key}))
+	}
+	for _, tc := range []struct {
+		params string
+		key    string
+		groups int
+	}{
+		{"", "busy", 3},
+		{"&sort=errors", "slow", 3},
+		{"&sort=errorRate&minCount=3", "busy", 1},
+		{"&sort=count&minCount=3&order=asc", "rare", 3},
+		{"&sort=p95", "rare", 3},
+		{"&sort=p95&minCount=2", "slow", 2},
+		{"&sort=p50&order=asc", "busy", 3},
+		{"&sort=invalid", "", 0},
+		{"&order=invalid", "", 0},
+		{"&minCount=0", "", 0},
+		{"&minCount=1.5", "", 0},
+	} {
+		t.Run(tc.params, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			query := "/api/summary?groupBy=dst.workload&limit=1&since=" + now.Format(time.RFC3339) +
+				"&until=" + now.Add(time.Second).Format(time.RFC3339) + tc.params
+			s.handleSummary(rec, httptest.NewRequest(http.MethodGet, query, nil))
+			if tc.key == "" {
+				if rec.Code != http.StatusBadRequest {
+					t.Fatalf("status = %d, want 400: %s", rec.Code, rec.Body)
+				}
+				return
+			}
+			var got summaryResponse
+			if err := json.Unmarshal(rec.Body.Bytes(), &got); rec.Code != http.StatusOK || err != nil {
+				t.Fatalf("status = %d, decode = %v: %s", rec.Code, err, rec.Body)
+			}
+			if got.Total != 6 || got.TotalContributions != 6 || got.TotalGroups != tc.groups ||
+				got.Truncated != (tc.groups > 1) || len(got.Groups) != 1 || got.Groups[0].Key != tc.key {
+				t.Fatalf("unexpected summary: %+v", got)
+			}
+		})
 	}
 }

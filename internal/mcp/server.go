@@ -424,13 +424,16 @@ func (s *Server) registerTools() {
 			inputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"group_by": map[string]any{"type": "string", "description": groupByDesc},
-					"filter":   map[string]any{"type": "string", "description": filterDesc},
-					"since":    sinceProp,
-					"until":    untilProp,
+					"group_by":  map[string]any{"type": "string", "description": groupByDesc},
+					"filter":    map[string]any{"type": "string", "description": filterDesc},
+					"since":     sinceProp,
+					"until":     untilProp,
+					"sort":      map[string]any{"type": "string", "enum": []string{"count", "errors", "errorRate", "p95", "p50"}, "description": "Rank all groups by this metric (default count)."},
+					"order":     map[string]any{"type": "string", "enum": []string{"asc", "desc"}, "description": "Sort direction (default desc)."},
+					"min_count": map[string]any{"type": "integer", "description": "Minimum samples for rate and percentile rankings (default 1)."},
 					"limit": map[string]any{
 						"type":        "number",
-						"description": "Maximum groups to return (default 25, busiest first).",
+						"description": "Maximum groups to return after ranking (MCP default 25).",
 					},
 				},
 			},
@@ -703,6 +706,14 @@ func (s *Server) handleTrafficSummary(ctx context.Context, args map[string]any) 
 		q.Set("filter", f)
 	}
 	setTimeArgs(q, args)
+	for _, key := range []string{"sort", "order"} {
+		if v := argString(args, key); v != "" {
+			q.Set(key, v)
+		}
+	}
+	if _, ok := args["min_count"]; ok {
+		q.Set("minCount", strconv.Itoa(argInt(args, "min_count", 1)))
+	}
 	limit := argInt(args, "limit", 25)
 	q.Set("limit", strconv.Itoa(limit))
 	return s.getPretty(ctx, "/api/summary?"+q.Encode(), "summary")

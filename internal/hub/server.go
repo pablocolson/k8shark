@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1438,6 +1439,17 @@ func sortedKeys[V any](m map[string]V) []string {
 	return out
 }
 
+func positiveQueryInt(q url.Values, key string, fallback int) (int, error) {
+	if !q.Has(key) {
+		return fallback, nil
+	}
+	n, err := strconv.Atoi(q.Get(key))
+	if err != nil || n < 1 {
+		return 0, fmt.Errorf("invalid %s: want a positive integer", key)
+	}
+	return n, nil
+}
+
 func clampInt(n, lo, hi int) int {
 	if n < lo {
 		return lo
@@ -1486,11 +1498,30 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unknown groupBy field: "+groupBy, http.StatusBadRequest)
 		return
 	}
-	limit := 50
-	if v := r.URL.Query().Get("limit"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil {
-			limit = clampInt(n, 1, 1000)
-		}
+	limit, err := positiveQueryInt(r.URL.Query(), "limit", 50)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	limit = min(limit, 1000)
+	sortBy := r.URL.Query().Get("sort")
+	switch sortBy {
+	case "":
+		sortBy = "count"
+	case "count", "errors", "errorRate", "p95", "p50":
+	default:
+		http.Error(w, "unknown summary sort: "+sortBy, http.StatusBadRequest)
+		return
+	}
+	desc, err := sortOrder(r)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	minCount, err := positiveQueryInt(r.URL.Query(), "minCount", 1)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
 	}
 	pred, err := s.queryPredicate(r)
 	if err != nil {
@@ -1500,7 +1531,7 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 	key := "summary:" + r.URL.RequestURI()
 	body, err := s.cachedAgg(key, func() ([]byte, error) {
 		entries := s.store.recent(s.store.capacity, pred)
-		groups := summarize(entries, groupBy)
+		groups := summarize(entries, groupBy, sortBy, desc)
 		mode := "fieldValue"
 		if groupBy == "workload" || groupBy == "namespace" {
 			mode = "distinctEndpoints"
@@ -1509,9 +1540,13 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 		for _, group := range groups {
 			contributions += group.Count
 		}
+		if sortBy == "errorRate" || sortBy == "p95" || sortBy == "p50" {
+			groups = slices.DeleteFunc(groups, func(g GroupSummary) bool { return g.Count < int64(minCount) })
+		}
 		return json.Marshal(summaryResponse{
 			GroupBy: groupBy, Total: len(entries), TotalContributions: contributions,
-			GroupCountMode: mode, Groups: groups[:min(len(groups), limit)],
+			GroupCountMode: mode, TotalGroups: len(groups), Truncated: len(groups) > limit,
+			Groups: groups[:min(len(groups), limit)],
 		})
 	})
 	if err != nil {

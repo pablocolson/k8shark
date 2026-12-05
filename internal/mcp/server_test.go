@@ -3,6 +3,7 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -225,5 +226,22 @@ func TestCapText(t *testing.T) {
 	}
 	if !utf8.ValidString(got[:notice]) {
 		t.Errorf("truncated prefix is not valid UTF-8: %q", got[:notice])
+	}
+}
+
+func TestTrafficSummaryRankingArgs(t *testing.T) {
+	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		if r.URL.Path != "/api/summary" || q.Get("sort") != "p95" ||
+			q.Get("order") != "asc" || q.Get("minCount") != "4" || q.Get("since") != "15m" {
+			t.Errorf("unexpected request %s", r.URL)
+		}
+		_, _ = io.WriteString(w, `{"groups":[],"totalGroups":0,"truncated":false}`)
+	}))
+	defer hub.Close()
+	m, isErr := callToolResult(t, New(hub.URL, "", false, discardLogger()), "get_traffic_summary",
+		map[string]any{"sort": "p95", "order": "asc", "min_count": 4, "since": "15m"})
+	if isErr || !strings.Contains(resultText(t, m), "totalGroups") {
+		t.Fatal(m)
 	}
 }

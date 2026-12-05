@@ -107,3 +107,9 @@ group limit, so it can differ from `total`.
   command, don't write to its stdout.
 - The `initialize` result includes `instructions` steering agents toward the
   cheap aggregate tools first — no extra prompting needed.
+
+Rank summaries with `sort=count|errors|errorRate|p95|p50` and
+`order=desc|asc`. For rate and percentile rankings, `min_count` (REST
+`minCount`) excludes groups with fewer samples. `totalGroups` counts eligible
+groups and `truncated` indicates that the group limit omitted some. The REST
+default is 50 groups and the tool defaults to 25.
