@@ -290,14 +290,14 @@ func (p *pipeline) mysqlFinish(flow responseFlow, pr *pendingReq, reply *mysqlRe
 		cs.reqs[0] = nil
 		cs.reqs = cs.reqs[1:]
 		p.mu.Unlock()
-		p.emitPair(key, pr, pl, 0, status, time.Time{})
+		p.emitPair(key, pr, pendingResp{payload: pl, status: status})
 		return
 	}
 	p.mu.Unlock()
 	if reason == "" {
 		reason = pairingNoRequest
 	}
-	p.emitUnpairedResponse(flow, pl, 0, status, time.Time{}, reason)
+	p.emitUnpairedResponse(flow, pendingResp{payload: pl, status: status}, reason)
 }
 
 type mysqlPackets struct {

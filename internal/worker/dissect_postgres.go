@@ -351,9 +351,9 @@ func (p *pipeline) pgResponses(br *bufio.Reader, cr *capReader, flow responseFlo
 	emit := func(r pgReply, tx string) {
 		r.payload.Postgres.TxStatus = tx
 		if r.request != nil {
-			p.emitPair(flow.key, r.request, r.payload, 0, r.status, time.Time{})
+			p.emitPair(flow.key, r.request, pendingResp{payload: r.payload, status: r.status})
 		} else {
-			p.emitUnpairedResponse(flow, r.payload, 0, r.status, time.Time{}, r.reason)
+			p.emitUnpairedResponse(flow, pendingResp{payload: r.payload, status: r.status}, r.reason)
 		}
 	}
 	flush := func(tx string) {
