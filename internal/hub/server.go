@@ -539,15 +539,16 @@ func (s *Server) handleWorker(w http.ResponseWriter, r *http.Request) {
 	// row is this connection's registry row, resolved once at hello so the
 	// per-entry bookkeeping below is two atomic stores rather than a map
 	// lookup under a global mutex. nil until hello arrives (a pre-hello
-	// connection isn't tracked at all — see workerRow).
+	// connection isn't tracked at all — see workerRowLocked).
 	var row *workerEntry
 	defer func() {
-		s.workerUpdate(node, func(wi *workerInfo) { wi.Connected = false })
 		s.wmu.Lock()
-		// Only remove if this connection's channel is still the registered
-		// one — a reconnect for the same node may have already replaced it.
+		// A reconnect may already own the channel and registry status.
 		if s.workerConns[node] == send {
 			delete(s.workerConns, node)
+			if row != nil {
+				row.info.Connected = false
+			}
 		}
 		s.wmu.Unlock()
 		close(send)
@@ -569,14 +570,14 @@ func (s *Server) handleWorker(w http.ResponseWriter, r *http.Request) {
 				version := env.Hello.Version
 				s.log.Info("worker connected", "node", node, "version", version)
 				now := time.Now()
-				row = s.workerRow(node)
-				s.workerUpdate(node, func(wi *workerInfo) {
-					wi.Version = version
-					wi.Connected = true
-					wi.ConnectedAt = now
-					wi.LastSeen = now
-				})
 				s.wmu.Lock()
+				row = s.workerRowLocked(node)
+				if row != nil {
+					row.info.Version = version
+					row.info.Connected = true
+					row.info.ConnectedAt = now
+					row.info.LastSeen = now
+				}
 				s.workerConns[node] = send
 				s.wmu.Unlock()
 			}
@@ -809,26 +810,22 @@ func (s *Server) captureTick(ctx context.Context, now time.Time) {
 
 // workerUpdate applies fn to node's registry row, creating it on first sight.
 // A pre-hello connection ("unknown" node) is not tracked. This is the cold
-// path (connect/disconnect, periodic worker stats) — the per-entry counters go
+// path for periodic worker stats — the per-entry counters go
 // through workerEntry's atomics instead, see handleWorker.
 func (s *Server) workerUpdate(node string, fn func(*workerInfo)) {
-	if we := s.workerRow(node); we != nil {
-		s.wmu.Lock()
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	if we := s.workerRowLocked(node); we != nil {
 		fn(&we.info)
-		s.wmu.Unlock()
 	}
 }
 
-// workerRow returns node's registry row, creating it on first sight, or nil
-// for an untracked ("" / pre-hello "unknown") node. handleWorker resolves the
-// row once at hello and then updates its atomics directly, so the per-entry
-// path costs neither a map lookup nor wmu.
-func (s *Server) workerRow(node string) *workerEntry {
+// workerRowLocked returns or creates node's registry row under wmu. A
+// pre-hello ("unknown") or empty node is not tracked.
+func (s *Server) workerRowLocked(node string) *workerEntry {
 	if node == "" || node == "unknown" {
 		return nil
 	}
-	s.wmu.Lock()
-	defer s.wmu.Unlock()
 	we := s.workers[node]
 	if we == nil {
 		we = &workerEntry{info: workerInfo{Node: node}}
