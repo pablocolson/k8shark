@@ -1,0 +1,59 @@
+import { render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { PoliciesView } from "./PoliciesView";
+import { EntryDetail } from "./EntryDetail";
+import type { Entry } from "../types";
+
+const policies = {
+  hubble: { enabled: true, relay: "hubble-relay:80", connected: true, streaming: true, flows: 7 },
+  policies: [
+    { kind: "CiliumNetworkPolicy", namespace: "shop", name: "allow-frontend", key: "shop/allow-frontend", selector: "app=api",
+      ingressRules: 1, egressRules: 0, ingressDenyRules: 0, egressDenyRules: 0, inInventory: true, allowed: 5, denied: 0, audit: 0,
+      lastSeen: new Date().toISOString() },
+    { kind: "implicit", name: "(default deny)", key: "(default deny)", ingressRules: 0, egressRules: 0, ingressDenyRules: 0,
+      egressDenyRules: 0, inInventory: false, allowed: 0, denied: 2, audit: 0 },
+    { kind: "CiliumClusterwideNetworkPolicy", name: "legacy", key: "legacy", ingressRules: 2, egressRules: 0, ingressDenyRules: 0,
+      egressDenyRules: 0, inInventory: true, allowed: 0, denied: 0, audit: 0 },
+  ],
+};
+
+describe("PoliciesView", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("lists policies with live counts and pivots to their flows", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify(policies), { status: 200 })));
+    const onApply = vi.fn();
+    render(<PoliciesView onApply={onApply} />);
+    expect(await screen.findByText("shop/allow-frontend")).toBeTruthy();
+    expect(screen.getByText(/hubble live/)).toBeTruthy();
+
+    await userEvent.click(screen.getByText("shop/allow-frontend"));
+    expect(onApply).toHaveBeenCalledWith('protocol == cilium and policy.name == "shop/allow-frontend"');
+
+    await userEvent.click(screen.getByRole("button", { name: "unused" }));
+    expect(screen.getByText("legacy")).toBeTruthy();
+    expect(screen.queryByText("shop/allow-frontend")).toBeNull();
+  });
+});
+
+describe("EntryDetail cilium verdict", () => {
+  it("shows the verdict and the deciding policy", async () => {
+    const e: Entry = {
+      id: "c1", protocol: "cilium", timestamp: "2026-01-01T00:00:00Z", elapsedMs: 0, node: "node-a",
+      src: { ip: "10.0.0.1", port: 40000, name: "frontend-7d9", namespace: "shop" },
+      dst: { ip: "10.0.0.2", port: 8080, name: "api-5c4", namespace: "shop" },
+      request: { summary: "TCP shop/frontend-7d9:40000 → shop/api-5c4:8080 (egress)" },
+      response: { summary: "DROPPED: POLICY_DENIED by shop/deny-api" },
+      status: "error", statusCode: 0,
+      policy: { verdict: "DROPPED", direction: "egress", event: "drop", dropReason: "POLICY_DENIED",
+        deniedBy: [{ kind: "CiliumNetworkPolicy", namespace: "shop", name: "deny-api" }] },
+    };
+    const onApply = vi.fn();
+    render(<EntryDetail entry={e} onClose={() => {}} onApply={onApply} />);
+    expect(screen.getByText("POLICY_DENIED")).toBeTruthy();
+    expect(screen.getByText("shop/deny-api")).toBeTruthy();
+    await userEvent.click(screen.getByRole("button", { name: "flows" }));
+    expect(onApply).toHaveBeenCalledWith('policy.name == "shop/deny-api"');
+  });
+});

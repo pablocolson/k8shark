@@ -38,6 +38,15 @@ IfNotPresent
 {{- end -}}
 {{- end -}}
 
+{{- define "k8shark.logFormatArg" -}}
+{{- $format := default "text" .Values.logFormat | toString -}}
+{{- if eq $format "json" -}}
+--log-format=json
+{{- else if ne $format "text" -}}
+{{- fail (printf "logFormat must be text or json, got %q" $format) -}}
+{{- end -}}
+{{- end -}}
+
 {{/*
 k8shark.hubGoMemLimit: the hub container's GOMEMLIMIT, in bytes, as 80% of
 hub.resources.limits.memory. GOMEMLIMIT is a *soft* ceiling — the GC ramps up

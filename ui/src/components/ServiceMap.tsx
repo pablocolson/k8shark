@@ -161,8 +161,10 @@ function loopPath(x: number, y: number): string {
 export function ServiceMap({
   entries,
   onNodeClick,
+  fixedRange = false,
 }: {
   entries: Entry[];
+  fixedRange?: boolean;
   onNodeClick?: (clause: string) => void;
 }) {
   const [windowSize, setWindowSize] = useState<number>(800);
@@ -178,19 +180,21 @@ export function ServiceMap({
   const [rebuildTick, setRebuildTick] = useState(0);
 
   useEffect(() => {
+    if (fixedRange) return;
     const id = setInterval(() => {
       if (entriesRef.current !== builtFromRef.current) setRebuildTick((t) => t + 1);
     }, REBUILD_INTERVAL_MS);
     return () => clearInterval(id);
-  }, []);
+  }, [fixedRange]);
 
+  const snapshot = fixedRange ? entries : null;
   const { nodes, edges, maxCount } = useMemo(() => {
     builtFromRef.current = entriesRef.current;
-    return buildGraph(entriesRef.current, windowSize);
+    return snapshot ? buildGraph(snapshot, snapshot.length) : buildGraph(entriesRef.current, windowSize);
     // rebuildTick is the whole point: it, not the entries identity, is what
     // paces the (expensive) re-aggregation. A window change rebuilds at once.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [rebuildTick, windowSize]);
+  }, [rebuildTick, snapshot, windowSize]);
   const pos = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes]);
 
   const nsList = useMemo(() => [...new Set(nodes.map((n) => n.ns))].sort(), [nodes]);
@@ -251,12 +255,13 @@ export function ServiceMap({
   const hideTooltip = useCallback(() => setHover(null), []);
 
   if (nodes.length === 0) {
-    return <div className="map-empty">No traffic yet — the service map builds itself from live flows.</div>;
+    return <div className="map-empty">{fixedRange ? "No traffic in this range." : "No traffic yet — the service map builds itself from live flows."}</div>;
   }
 
   return (
     <div className="map-wrap">
       <div className="map-toolbar">
+        {fixedRange ? <span className="label">{entries.length} loaded entries in range</span> : <>
         <span className="label">window</span>
         <div className="view-switch">
           {WINDOW_OPTIONS.map((w) => (
@@ -265,6 +270,7 @@ export function ServiceMap({
             </button>
           ))}
         </div>
+        </>}
         <span className="map-toolbar-hint">{nodes.length} services · {edges.length} links · scroll to zoom, drag to pan</span>
         <button type="button" className="toggle" onClick={() => setVb(VB_DEFAULT)}>
           reset view
@@ -453,7 +459,7 @@ const MapNode = memo(function MapNode({
     ["errors", `${n.errIn} (${errPct}%)`],
   ];
   const tt = (ev: React.MouseEvent) => onShowTooltip(ev, n.label, rows);
-  const activate = () => onNodeClick?.(endpointClause(n));
+  const activate = () => onNodeClick?.(endpointClause({ ...n, namespace: n.ns }));
   // Mouse users get the rich hover tooltip; keyboard/AT users get the same
   // numbers folded into the accessible name instead, since a cursor-anchored
   // tooltip has no meaningful position on focus.

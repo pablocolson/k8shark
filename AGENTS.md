@@ -1,0 +1,270 @@
+# AGENTS.md
+
+Guidance for AI agents working in this repository.
+
+## What this is
+
+**k8shark** — a from-scratch, Kubeshark-style network-observability tool for Kubernetes. A single Go binary
+captures L7 traffic across a cluster (userspace **AF_PACKET**, plus optional **eBPF uprobes** for TLS-encrypted
+traffic), reconstructs it into request/response **entries**, and streams them to a real-time React dashboard.
+Module: `github.com/pablocolson/k8shark`.
+
+> This is an **original MVP**, not a fork of Kubeshark. It reproduces Kubeshark's shape and workflow (worker
+> DaemonSet → hub → live filtered dashboard) but is written from scratch — see the "Scope vs. Kubeshark"
+> section in `README.md`. Do not copy code from the Kubeshark project; only files under this repo are
+> authoritative for how this codebase works.
+
+## Architecture
+
+One binary, role chosen by sub-command (same image ships everywhere):
+
+```
+node ─▶ worker (DaemonSet) ──entries (WS)──▶ hub (Deployment) ──entries+stats (WS)──▶ front (React/nginx)
+        AF_PACKET + eBPF TLS capture          in-mem ring buffer                       live table, detail,
+        TCP reassembly                        REST + WebSocket                         service map, IFL bar
+        L7 dissect → api.Entry                server-side IFL filter + k8s enrichment
+```
+
+- **worker** (`k8shark worker`): gopacket AF_PACKET capture → `tcpassembly` TCP reassembly → L7 dissectors →
+  paired `api.Entry` → hub over WebSocket. Optional `--enable-tls` attaches eBPF uprobes to OpenSSL/boringssl
+  (`internal/worker/ebpf/`) to also capture decrypted TLS traffic, fed through the same dissectors. Falls back
+  to a synthetic **demo** feed only when `--demo` is passed explicitly (never silently, even if live capture
+  fails — a broken capture should be loud, not disguised as traffic).
+- **hub** (`k8shark hub`): bounded in-memory ring buffer, REST API, WebSocket fan-out to front clients,
+  server-side IFL filtering, `/metrics` (Prometheus text), and best-effort k8s IP→pod/service name enrichment
+  (`internal/hub/k8s.go`, no-op outside a cluster).
+- **front** (`ui/`): Vite + React + TS, served by nginx in-cluster (nginx proxies `/api` and `/ws` to the hub).
+- **CLI**: `tap` (helm-install + port-forward + open browser), `clean`, `proxy`, `console`, `hub`, `worker`,
+  `mcp`, `version`.
+- **hubble** (optional, `--hubble-relay`): the hub itself streams Cilium PolicyVerdict/Drop events from
+  hubble-relay (`internal/hub/hubble.go`, hand-rolled gRPC over net/http h2c + `pbwire.go`, no grpc/protobuf
+  deps) into `protocol == cilium` entries with `Entry.Policy`; `/api/policies` (`policies.go`) joins them with
+  the CNP/CCNP/NetworkPolicy inventory. Viewer-gated (no stream while nobody is watching) unless
+  `--hubble-always-on`.
+- **mcp** (`k8shark mcp`): hand-rolled JSON-RPC-over-stdio MCP server (stdlib only, no SDK) that exposes the
+  hub's data to AI agents (tool list under "Features" below). Aggregations run hub-side (`/api/summary`,
+  `/api/error-clusters`, `/api/traffic/diff`, `/api/timeline`, `/api/graph`, `/api/workers`); the MCP mostly
+  relays.
+
+## Features (inventory)
+
+Everything below is on `main`. Keep this list in sync when you add, change or remove a
+user-visible capability.
+
+### Capture (worker DaemonSet)
+- **AF_PACKET capture** (Linux, cgo) with a kernel BPF port filter, TPACKET_V3 ring, kernel drop counters
+  (`ringPackets`/`ringDrops`), IPv4 + IPv6 (incl. ICMPv6), dedup of packets seen twice on `any`.
+- **TCP reassembly** (gopacket `tcpassembly`) with bounded memory, loss detection (`tcpLossEvents`) that purges
+  pending pairing state instead of mispairing.
+- **eBPF TLS capture** (`--enable-tls`): uprobes on OpenSSL/BoringSSL `SSL_read`/`SSL_write`, CO-RE, needs BTF;
+  degrades to AF_PACKET-only on failure. Go `crypto/tls` not hooked yet (`--enable-go-tls` reserved).
+- **Pcap replay** (`--pcap-file`): run a capture file through the dissectors, any OS.
+- **Demo feed** (`--demo`, opt-in only — never a silent fallback).
+- **Pause/resume** from the hub (closes/reopens the AF_PACKET socket); **self-restart** if a running AF_PACKET
+  source dies (pod exits, Kubernetes restarts it); **bounded shutdown drain** (≤2 s) of queued entries.
+- **Redaction**: credential headers, sensitive query params, Redis `AUTH`/`HELLO`/`CONFIG SET requirepass`,
+  optional Postgres bind params (`--redact-pg-params`); the **raw hex view is scrubbed too** (HTTP, RESP,
+  Postgres password/bind, MySQL auth, AMQP SASL, Kafka SASL, Mongo SASL), length-preserving.
+- Capture tuning: `--body-bytes`, `--raw-bytes` (<0 disables raw), `--capture-bodies`, `--iface`, custom ports
+  (`--http-ports`, `--redis-ports`, `--valkey-ports`, `--amqp-ports`).
+
+### Protocols dissected (`pkg/api` `Protocol*`)
+- **HTTP/1.x** (methods, status, headers, bodies with bounded gzip/deflate decoding, HEAD and 1xx handling,
+  TTFB, W3C `traceparent` / `x-request-id` correlation → `trace.id`, WebSocket upgrade → `ws` frames).
+- **DNS** over UDP and TCP (question/answers, rcode, flags), keyed by both endpoints + transport + ID with the
+  echoed question checked; `dns.outcome` (answer/nxdomain/servfail/refused/nodata/no-reply/other),
+  `dns.transport`, `dns.truncated`; unanswered queries reported as "no reply observed" (not "timeout").
+- **Honest FIFO pairing**: when a pending request is lost (backlog overflow, connection eviction, or no answer
+  within 30 s on a closed stream / 10 min on a live one), the connection stops pairing and entries are emitted
+  as `unpaired-request` / `unpaired-response` with a reason (`pairing` filter field, UI badge) — never attached
+  to the wrong request.
+- **Redis / Valkey** (RESP2/RESP3, pipelines, pub/sub pushes, `SELECT` db tracking; Valkey by port).
+- **PostgreSQL** (simple + extended query, portals, bind params, row counts, SQLSTATE errors, tx status,
+  multi-statement simple queries coalesced at ReadyForQuery, PortalSuspended).
+- **MySQL/MariaDB** (COM_QUERY, prepared statements incl. PREPARE_OK definition blocks, result sets, errors).
+- **MongoDB** (OP_MSG / OP_QUERY / OP_REPLY, command, collection, database, ok/errmsg).
+- **Kafka** (correlation-id pairing, API key/version, topic, client id; Produce errors per partition,
+  consumer-group RPC outcomes and group ids; `decodeState` decoded/partial/unknown — undecoded outcomes get a
+  neutral status, never "success").
+- **AMQP 0-9-1** (standalone sender→receiver method events with channel, delivery tag, ack/nack/reject scope,
+  requeue, redelivered; publish/deliver bodies).
+- **Generic L4**: TCP/UDP flows and ICMP, with L2/L3/L4 metadata (TTL, MSS, window, flags, retransmits, RTT,
+  bytes/packets per side, TLS SNI).
+- **Cilium verdicts** (`protocol == cilium`): see Hubble below.
+- Content-sniff dispatch for decrypted TLS streams and non-standard ports.
+
+### Hub
+- **Ring buffer** bounded by entry count and serialized-byte budget; immutable entries, late corrections by
+  copy-and-swap.
+- **IFL filter language** (`internal/hub/filter.go`, reference in `docs/ifl.md`): `== != contains matches
+  startswith in > < >= <=`, `and/or/not`, parentheses, CIDR containment on IP fields, typed numeric
+  comparisons, unknown field = compile error. ~90 fields (catalog in `internal/hub/facets.go`, values for
+  autocomplete via `/api/fields`).
+- **k8s enrichment**: IP → pod/Service name, namespace, workload (ReplicaSet → Deployment), late re-enrichment
+  of entries seen before their pod; paused while on-demand capture is stopped.
+- **REST API**: `/api/entries` (filter, `since`/`until` half-open, cursor pagination, `sort=elapsedMs`),
+  `/api/entry/{id}`, `/api/stats`, `/api/stats/history`, `/api/summary` (group by workload/namespace/
+  `http_route`/any field, ranked by `count|errors|errorRate|p95|p50` before `limit`, `minCount`),
+  `/api/error-clusters` (namespace-qualified signatures, baseline seen/absent/unknown), `/api/traffic/diff`
+  (two windows or `lookback`, coverage-aware novelty), `/api/timeline`, `/api/graph` (service graph, bounded),
+  `/api/pcap` (synthesized pcap), `/api/workers`, `/api/fields`, `/api/policies`, `/api/appsec`,
+  `/api/namespaces/flows`, capture session endpoints.
+- **WebSocket fan-out** to dashboards with live server-side filters (`MsgFilter`), shared batch bytes per
+  distinct filter, slow-client drop accounting.
+- **Auth**: separate API (read), worker (ingest) and admin (mutations) bearer tokens; WebSocket bearer via
+  `Sec-WebSocket-Protocol`; same-origin CORS + `--allow-origin`; **cross-site mutation guard** (Origin /
+  Sec-Fetch-Site); loud WARN + Helm NOTES when running unauthenticated; optional TLS (`--tls-cert/--tls-key`).
+- **On-demand capture sessions**: the hub schedules/unschedules the worker DaemonSet (reserved nodeSelector,
+  GitOps/Argo CD compatible), expiring sessions, **idle auto-stop** when nobody uses the dashboard/API/MCP.
+- **Continuous export**: JSONL file (rotating, writable volume in Helm, `k8shark_hub_export_file_disabled`) and
+  batched webhook.
+- **Hubble integration** (`--hubble-relay`, h2c or TLS/mTLS, hand-rolled gRPC): streams Cilium PolicyVerdict +
+  Drop events while someone is watching; `/api/policies` joins CNP/CCNP/NetworkPolicy inventory with live
+  allowed/denied/audit counters (incl. implicit default-deny).
+- **Self-observability**: `/metrics` (Prometheus text: ingest, buffer, fan-out drops, export, per-worker
+  connected/capture_live/drops, enrichment failures), `/healthz`.
+- **CrowdSec AppSec mirror** (`crowdsec.appsec.*`, off by default): asynchronous, bounded, detection-only
+  mirroring of captured HTTP to an AppSec endpoint using the remediation-component protocol; verdict attached
+  to the entry as `appsec.action` (late copy-and-swap update), `/api/appsec` status, metrics; requires a
+  notification-only CrowdSec profile for pod/service CIDRs — see `docs/crowdsec-appsec.md`.
+- **Namespace isolation** (`isolation.*`, off by default): classifies entries into namespace crossings —
+  `direct` or `ingress` hairpin (DNS query / HTTP Host / TLS SNI for an Ingress or Traefik IngressRoute host,
+  connection to the ingress LB IP, or `X-Forwarded-For` from the ingress controller) — with an allowlist
+  (`expected`), `crossing.*` filter fields, `/api/namespaces/flows`, bounded
+  `k8shark_namespace_crossing_total{src_namespace,dst_namespace,via,expected}` and optional PrometheusRule
+  alerts. `cilium.hubble.alwaysOn` keeps direct-crossing detection running without viewers or workers. See
+  `docs/namespace-isolation.md`.
+
+### Dashboard (`ui/`)
+- **List**: virtualized live table, pause/resume, protocol pills and status chips, entry detail (overview,
+  request/response, headers, bodies with JSON rendering, raw hex, L4 metadata, Cilium verdict panel), copy as
+  cURL, pin + **Compare** two entries (body diff), permalinks.
+- **Shared incident scope**: one Live/fixed time range (presets, editable bounds, URL-backed) across List, Top,
+  Map and Failures; **drill-downs add removable filter chips** (`(base) and (chip)…`) instead of replacing the query;
+  "open whole trace" with one-click restore of the previous scope.
+- **Filter bar**: IFL with autocomplete (fields, operators, observed values), recent filters, examples.
+- **Timeline** with brush-to-range; **Top** (server-ranked groups by calls/errors/error %/p50/p95 with
+  min-samples, "slowest requests"); **Map** (service graph); **Policies** (Cilium); **Namespaces** (crossing
+  matrix, ingress hairpins, policy readiness).
+- **Compare windows**: server-ranked volume, error-rate, and p95 changes by workload, namespace, or HTTP
+  route, with retained coverage and one-click switching between windows in List drill-downs.
+- **Failures**: ranked error/warning signatures, baseline status and retained coverage, and scoped examples.
+- Badges for unpaired entries and non-allow AppSec verdicts; DNS, Kafka (decode state, error partition, group)
+  and AMQP (direction, channel, ack scope) details in entry detail.
+- **Explained empty/stale states** (capture off, workers starting, no matches, request failed, stale Top).
+- **Capture controls**: start/stop on-demand sessions with duration, "capture off" state, auto-off notice.
+- **Exports**: JSON, CSV, pcap (hub-synthesized).
+- Light/dark theme, keyboard navigation, resizable detail panel.
+
+### MCP server (`k8shark mcp`, stdio JSON-RPC, no SDK)
+- Tools: `get_stats`, `list_entries` (bounded JSON pages, `nextCursor`, `sort: newest|slowest`), `get_entry`
+  (`detail: summary|full`), `get_traffic_summary` (ranked), `get_service_graph` (bounded, `totalEdges`),
+  `diff_traffic` (hub-side, coverage-aware), `find_error_clusters` (hub-side, baseline), `get_timeline`
+  (auto-coarsened buckets), `get_workers`, `list_filter_fields`, `list_namespaces`, `list_workloads`, gated
+  `start_pcap`/`export_pcap` (`--allow-capture`, single rolling `latest.pcap`).
+- Argument validation (unknown/mistyped args → tool error), structured results for capable clients, logs on
+  stderr only. Guide: `docs/mcp.md`.
+
+### CLI
+- `tap` (Helm install from the embedded chart + port-forward + browser, auto-generates an API token unless
+  `--no-auth`), `clean`, `proxy`, `console`, `hub`, `worker`, `mcp`, `version`; global `--log-level`,
+  `--log-format=text|json`.
+
+### Deployment & operations
+- **Helm chart** (`helm/k8shark`, embedded in the binary): tokens, TLS, NetworkPolicy, PDB, ServiceMonitor,
+  priority classes, worker grace period, GOMEMLIMIT derived from limits, on-demand capture
+  (`capture.onDemand.*` incl. `idleTimeout`), Hubble (`cilium.hubble.*` incl. `alwaysOn`), CrowdSec AppSec
+  (`crowdsec.appsec.*`), namespace isolation + alerts (`isolation.*`), export, `logFormat`, images from
+  `ghcr.io/pcolson-inherent`.
+- **Plain manifests** (`deploy/`, kustomize) kept in sync by `make deploy-manifest-check`.
+- **CI**: Go vet/test (-race)/golangci-lint, fuzz smoke on every dissector and IFL, UI build/lint/tests, Helm
+  lint + render tests (`scripts/test-helm.rb`), Trivy image scan, kind e2e smoke (demo), informational
+  benchmarks, image publish on `main`; **nightly kind e2e with real AF_PACKET capture**.
+
+## Repo layout
+
+| Path | What |
+|---|---|
+| `cmd/k8shark/main.go` | entrypoint → `internal/cli` |
+| `internal/cli/*.go` | cobra command tree (one file per command) |
+| `internal/hub/{server,store,filter,k8s}.go` | hub server, ring buffer, IFL filter language, k8s enrichment |
+| `internal/worker/worker.go` | capture loop + `route()` (packet → assembler / DNS / L4) |
+| `internal/worker/pipeline.go` | protocol-agnostic req/resp pairing (`enqueueRequest`/`completeResponse`, `connKey`) |
+| `internal/worker/dissect_*.go` | per-protocol dissectors (redis, postgres, amqp, l4) + `dissect_test.go` |
+| `internal/worker/capture/` | AF_PACKET source (`afpacket_linux.go`, cgo/linux) + non-linux stub |
+| `internal/worker/ebpf/` | eBPF TLS uprobe capture (CO-RE, Linux-only) — `--enable-tls` |
+| `internal/worker/demo.go` | synthetic traffic generator (`--demo` only) |
+| `internal/mcp/server.go` | MCP JSON-RPC server |
+| `pkg/api/types.go` | **wire contract** shared by worker/hub/front (`Entry`, `Payload`, `Endpoint`, `Stats`, `Envelope`) |
+| `ui/src/` | React front (`App.tsx`, `useHub.ts`, `types.ts`, `components/*.tsx`, `styles.css`) |
+| `helm/k8shark/` | Helm chart (embedded into the binary via `helm/embed.go` for `k8shark tap`) |
+| `deploy/` | standalone plain-manifest deploy example (no Helm) |
+| `build/*.Dockerfile`, `Makefile` | container images + build/dev targets |
+
+## Build, test, run
+
+Use the Makefile. Key targets: `build`, `ui`, `dev`, `test`, `helm-lint`, `docker-build`, `docker-push`, `clean`.
+
+```bash
+make dev        # build UI + run hub (serving the UI) + a demo worker → http://localhost:8898  (no cluster needed)
+make test       # go unit tests
+make build      # native binary → bin/k8shark
+make ui         # React build → ui/dist
+```
+
+- **`ui/dist` is served by the hub** via `k8shark hub --serve-ui ui/dist` (that's what `make dev` does), so you
+  can exercise the whole app locally without Kubernetes.
+- Verify runtime changes by driving the real flow (worker → hub → front / MCP) and observing — not only tests.
+
+## ⚠️ Gotchas (read before building/running)
+
+- **macOS:** the Go internal linker can omit `LC_UUID` on some toolchain/OS combinations, causing binaries to
+  crash with `missing LC_UUID load command`. The Makefile already handles it: `build` uses
+  `-ldflags="-linkmode=external"` **and** ad-hoc `codesign`. For tests, run
+  `go test -ldflags="-linkmode=external" ./...` (the `test` target does this). None of this affects
+  Linux/container builds.
+- **Toolchain:** builds pin `GOTOOLCHAIN=local`. Don't bump the `go`/`toolchain` directive above what's
+  installed unless you intend to pull a newer toolchain.
+- **Live capture is Linux-only + cgo:** `gopacket/afpacket` uses cgo + kernel headers, so it **only compiles on
+  Linux** (build the worker image via `docker build -f build/k8shark.Dockerfile`, not cross-compile from
+  macOS). On macOS the worker auto-falls back to demo mode **only if `--demo` was passed**; otherwise it logs
+  an error and stays idle. `go build ./...` on macOS excludes the afpacket file.
+- **eBPF TLS capture is Linux-only, needs BTF + privileges:** `--enable-tls` requires `/sys/kernel/btf/vmlinux`
+  and BPF/PERFMON/SYS_ADMIN/SYS_RESOURCE/SYS_PTRACE capabilities (see `helm/k8shark/values.yaml`
+  `worker.tls.enabled`). It degrades gracefully — if it can't load/attach, the worker logs a warning and
+  continues on AF_PACKET alone. Go's `crypto/tls` is not hooked yet (only OpenSSL/boringssl).
+
+## Protocols & dispatch
+
+Dissected today: **HTTP/1.x (+ WebSocket), DNS (UDP/TCP), Redis/Valkey (RESP2/RESP3, incl. pub/sub), Postgres,
+MySQL, MongoDB, Kafka, AMQP 0-9-1, generic L4 (tcp/udp flows + icmp)** — see "Features" above. `route()` in
+`worker.go`: TCP → `tcpassembly` → `consumeStream()` dispatches by **server port** (6379 Redis, 5432 Postgres,
+3306 MySQL, 27017 MongoDB, 9092 Kafka, 5672 AMQP, 53 DNS-over-TCP, configurable extra ports, else content
+sniff / HTTP); UDP → DNS handler or generic UDP flow; ICMP →
+per-packet entry. Any TCP conn that produced an L7 entry is flagged (`markL7`) so it isn't also emitted as a
+generic L4 flow. eBPF-decrypted TLS streams dispatch by content-sniff instead of port (see
+`internal/worker/tls_pipeline.go`), since there's no port to key on once the traffic is already decrypted.
+
+Adding a protocol: write `internal/worker/dissect_<proto>.go` with a `consume<Proto>` that calls
+`enqueueRequest`/`completeResponse` (or emits standalone for async protocols); wire it in `consumeStream`; add
+the `Protocol` const + any `Payload` fields in `pkg/api/types.go`; add filter fields in `internal/hub/filter.go`;
+add a UI colour + `EntryDetail` case + demo traffic. Add real-bytes unit tests in `dissect_test.go`.
+
+## IFL — the filter language
+
+`internal/hub/filter.go` compiles an IFL expression to a predicate (recursive-descent parser, depth- and
+length-bounded against pathological input). Fields resolved via `fieldGetter()` (e.g. `protocol`,
+`elapsedMs`, `http.method`, `response.status`, `src.name`, `dst.namespace`, `dst.workload`, `request.path`,
+`redis.command`, `postgres.query`, `bytes`, `packets`, `flags`). Operators: `== != contains > < >= <=`;
+boolean `and`/`or`/`not`; a bare token = full-text match. **Unknown field names are a compile error** (never
+a silent match-nothing) — so `fieldGetter` returns nil for unknown fields, and every catalog entry must have
+a getter (see `TestFieldCatalogMatchesGetter`). Filtering runs **hub-side** (REST `?filter=` plus optional
+`?since=`/`?until=`, and the front WebSocket, live via a `MsgFilter` control frame). Keep `fieldGetter` and
+the front autocomplete (`internal/hub/facets.go`, `/api/fields`) in sync when adding a field.
+
+## Conventions
+
+- Logging: `log/slog`. **The `mcp` command must log only to stderr** (stdout is the JSON-RPC channel).
+- `pkg/api` changes are **additive**, `json:",omitempty"`, nil-safe — old entries must still deserialize.
+- Match surrounding style; keep comments at the density of the file you're editing.
+- Commit/push only when asked; branch off `main` for PRs.

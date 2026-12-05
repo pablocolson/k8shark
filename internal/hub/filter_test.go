@@ -197,6 +197,7 @@ func TestCompileFilterAMQP(t *testing.T) {
 		Request: api.Payload{
 			Class: "Basic", Method: "Publish", Exchange: "orders", RoutingKey: "new",
 			Queue: "payments", DeliveryTag: 42, Summary: "PUBLISH orders/new",
+			AMQP: &api.AMQPDetail{Channel: new(uint16(7)), Redelivered: new(false)},
 		},
 	}
 	cases := []struct {
@@ -211,6 +212,8 @@ func TestCompileFilterAMQP(t *testing.T) {
 		{`amqp.deliverytag == 42`, true},
 		{`amqp.class == "Basic"`, true},
 		{`amqp.method == "Publish"`, true},
+		{`amqp.channel >= 7 and amqp.redelivered == false`, true},
+		{`amqp.requeue == false`, false}, // inapplicable isn't false
 		{`amqp.exchange == "other"`, false},
 		{"orders", true}, // full-text via exchange
 	}
@@ -325,6 +328,36 @@ func TestCompileFilterKafka(t *testing.T) {
 	pred, _ := CompileFilter(`kafka.topic == "orders"`)
 	if pred(&api.Entry{Protocol: api.ProtocolHTTP}) {
 		t.Error("kafka.topic matched a non-Kafka entry")
+	}
+}
+
+func TestCompileFilterKafkaOutcome(t *testing.T) {
+	tests := []struct {
+		expr string
+		want []bool // unknown, partial, success, error
+	}{
+		{`kafka.decodeState in (unknown, partial)`, []bool{true, true, false, false}},
+		{`kafka.errorCode >= 0`, []bool{false, false, true, true}},
+		{`kafka.errorCode == 0`, []bool{false, false, true, false}},
+		{`kafka.groupId == shop and kafka.errorCode == 23`, []bool{false, false, false, true}},
+	}
+	states := []api.KafkaDecodeState{api.KafkaUnknown, api.KafkaPartial, api.KafkaDecoded, api.KafkaDecoded}
+	for _, tt := range tests {
+		pred, err := CompileFilter(tt.expr)
+		if err != nil {
+			t.Errorf("CompileFilter(%q): %v", tt.expr, err)
+			continue
+		}
+		for i, state := range states {
+			e := &api.Entry{Protocol: api.ProtocolKafka, Response: api.Payload{Kafka: &api.KafkaDetail{DecodeState: state}}}
+			if i == 3 {
+				e.Request.Kafka = &api.KafkaDetail{GroupID: "shop"}
+				e.Response.Kafka.ErrorCode = 23
+			}
+			if got := pred(e); got != tt.want[i] {
+				t.Errorf("%s on Kafka state %s (code %d) = %v, want %v", tt.expr, state, e.Response.Kafka.ErrorCode, got, tt.want[i])
+			}
+		}
 	}
 }
 
@@ -453,6 +486,32 @@ func TestCompileFilterErrors(t *testing.T) {
 	for _, expr := range []string{`protocol == `, `( protocol == "http"`, `"unterminated`} {
 		if _, err := CompileFilter(expr); err == nil {
 			t.Errorf("expected error for %q, got nil", expr)
+		}
+	}
+}
+
+func TestCompileFilterDNSObservation(t *testing.T) {
+	tests := []struct {
+		filter string
+		entry  *api.Entry
+		want   bool
+	}{
+		{`dns.outcome == "no-reply" and pairing == "unpaired-request" and dns.transport == "udp"`,
+			&api.Entry{Protocol: api.ProtocolDNS, Pairing: api.PairingUnpairedRequest,
+				Request: api.Payload{DNS: &api.DNSDetail{Outcome: "no-reply", Transport: "udp"}}}, true},
+		{`dns.transport == "tcp" and dns.truncated == true`,
+			&api.Entry{Protocol: api.ProtocolDNS, Request: api.Payload{DNS: &api.DNSDetail{Transport: "tcp"}},
+				Response: api.Payload{DNS: &api.DNSDetail{Transport: "tcp", Truncated: true}}}, true},
+		{`dns.truncated == false`, &api.Entry{Protocol: api.ProtocolDNS,
+			Response: api.Payload{DNS: &api.DNSDetail{Rcode: "NOERROR"}}}, false},
+	}
+	for _, tt := range tests {
+		pred, err := CompileFilter(tt.filter)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := pred(tt.entry); got != tt.want {
+			t.Errorf("%s matched = %v, want %v", tt.filter, got, tt.want)
 		}
 	}
 }

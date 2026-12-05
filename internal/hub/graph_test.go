@@ -2,6 +2,7 @@ package hub
 
 import (
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -139,6 +140,52 @@ func TestHandleGraph(t *testing.T) {
 	}
 	if e := out.Edges[1]; e.Src != "shop/payment" || e.Dst != "10.0.0.3" {
 		t.Errorf("edges[1] = %+v, want shop/payment→10.0.0.3 (IP fallback)", e)
+	}
+}
+
+func TestHandleGraphLimitsEdges(t *testing.T) {
+	s := New(discardLogger(), Options{})
+	now := time.Now()
+	src := api.Endpoint{Workload: "web"}
+	top := api.Endpoint{Workload: "top"}
+	for i := range 500 {
+		s.store.add(mkEntry(now, api.ProtocolHTTP, "success", 1, src, api.Endpoint{Workload: fmt.Sprintf("api-%03d", i)}))
+	}
+	for range 2 {
+		s.store.add(mkEntry(now, api.ProtocolHTTP, "success", 1, src, top))
+	}
+	for _, tc := range []struct {
+		query string
+		n     int
+		total int
+	}{
+		{"", 50, 501},
+		{"?limit=2", 2, 501},
+		{"?limit=-1", 1, 501},
+		{"?limit=999", 500, 501},
+		{"?limit=1&focus=top", 1, 1},
+		{"?focus=missing", 0, 0},
+	} {
+		t.Run(tc.query, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			s.handleGraph(rec, httptest.NewRequest(http.MethodGet, "/api/graph"+tc.query, nil))
+			var out graphResponse
+			if err := json.Unmarshal(rec.Body.Bytes(), &out); rec.Code != http.StatusOK || err != nil {
+				t.Fatalf("status = %d, decode = %v: %s", rec.Code, err, rec.Body.String())
+			}
+			if out.Edges == nil || len(out.Edges) != tc.n || out.TotalEdges != tc.total || out.Truncated != (tc.n < tc.total) {
+				t.Fatalf("edges = %d, totalEdges = %d, truncated = %t; want %d/%d/%t (edges must be an array)",
+					len(out.Edges), out.TotalEdges, out.Truncated, tc.n, tc.total, tc.n < tc.total)
+			}
+			if tc.n > 0 && (out.Edges[0].Dst != top.Workload || out.Edges[0].Count != 2) {
+				t.Fatalf("first edge = %+v, want busiest edge to %s", out.Edges[0], top.Workload)
+			}
+		})
+	}
+	rec := httptest.NewRecorder()
+	s.handleGraph(rec, httptest.NewRequest(http.MethodGet, "/api/graph?limit=bogus", nil))
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("invalid limit status = %d, want 400", rec.Code)
 	}
 }
 

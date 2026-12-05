@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -48,26 +49,41 @@ const (
 // containment rather than string equality. An empty expression matches
 // everything.
 func CompileFilter(expr string) (Predicate, error) {
+	pred, scoped, err := compileFilter(expr)
+	if !scoped || err != nil {
+		return pred, err
+	}
+	return func(e *api.Entry) bool {
+		for _, c := range e.Crossings {
+			if crossingMatches(e, c, pred) {
+				return true
+			}
+		}
+		return len(e.Crossings) == 0 && pred(e)
+	}, nil
+}
+
+func compileFilter(expr string) (Predicate, bool, error) {
 	expr = strings.TrimSpace(expr)
 	if expr == "" {
-		return func(*api.Entry) bool { return true }, nil
+		return func(*api.Entry) bool { return true }, false, nil
 	}
 	if len(expr) > maxFilterLen {
-		return nil, fmt.Errorf("filter too long (%d bytes, max %d)", len(expr), maxFilterLen)
+		return nil, false, fmt.Errorf("filter too long (%d bytes, max %d)", len(expr), maxFilterLen)
 	}
 	toks, err := lex(expr)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	p := &parser{toks: toks}
 	pred, err := p.parseOr()
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if p.pos != len(p.toks) {
-		return nil, fmt.Errorf("unexpected token %q", p.cur().val)
+		return nil, false, fmt.Errorf("unexpected token %q", p.cur().val)
 	}
-	return pred, nil
+	return pred, p.crossing, nil
 }
 
 // --- lexer -----------------------------------------------------------------
@@ -167,9 +183,10 @@ func lex(s string) ([]token, error) {
 // --- parser (recursive descent) --------------------------------------------
 
 type parser struct {
-	toks  []token
-	pos   int
-	depth int // recursion depth guard (nested parens / chained "not")
+	crossing bool // evaluate the whole expression against one crossing at a time
+	toks     []token
+	pos      int
+	depth    int // recursion depth guard (nested parens / chained "not")
 }
 
 func (p *parser) cur() token {
@@ -269,6 +286,7 @@ func (p *parser) parsePrimary() (Predicate, error) {
 
 func (p *parser) parseComparison() (Predicate, error) {
 	field := p.cur().val
+	p.crossing = p.crossing || strings.HasPrefix(strings.ToLower(field), "crossing.")
 	p.pos++
 	op := p.cur().val
 	p.pos++
@@ -334,6 +352,21 @@ func (p *parser) parseComparison() (Predicate, error) {
 	// nearly every entry). != is therefore built from the "==" matcher and
 	// negated as a whole.
 	fieldLower := strings.ToLower(field)
+	if fieldLower == "crossing.signal" {
+		matchOp := op
+		if op == "!=" {
+			matchOp = "=="
+		}
+		match, err := valueMatcher(field, matchOp, val)
+		if err != nil {
+			return nil, err
+		}
+		pred, err := buildFieldPredicate(field, match)
+		if op == "!=" && err == nil {
+			return func(e *api.Entry) bool { return !pred(e) }, nil
+		}
+		return pred, err
+	}
 	if fieldLower == "namespace" || fieldLower == "ns" {
 		matchOp := op
 		if op == "!=" {
@@ -443,6 +476,11 @@ func (p *parser) parseInList() ([]string, error) {
 // contains already use above), any other field its single resolved value.
 func buildFieldPredicate(field string, match func(actual string) bool) (Predicate, error) {
 	fieldLower := strings.ToLower(field)
+	if fieldLower == "crossing.signal" {
+		return func(e *api.Entry) bool {
+			return len(e.Crossings) > 0 && slices.ContainsFunc(e.Crossings[0].Signals, match)
+		}, nil
+	}
 	if fieldLower == "namespace" || fieldLower == "ns" {
 		return func(e *api.Entry) bool {
 			return match(e.Source.Namespace) || match(e.Destination.Namespace)
@@ -468,10 +506,14 @@ func buildFieldPredicate(field string, match func(actual string) bool) (Predicat
 // compare they'd otherwise fall to — no *.ip field's real value is ever itself
 // a CIDR literal, so this can't misfire against a legitimate exact-match use.
 // Ordering comparisons need a numeric want; anything else is a compile error
-// (see below). Everything else compares case-insensitively as a string.
+// (see below). Entry IDs and HTTP route keys compare literally.
 func valueMatcher(field, op, want string) (func(actual string) bool, error) {
 	switch op {
 	case "==", "!=":
+		switch strings.ToLower(field) {
+		case "entry.id", "http_route":
+			return func(actual string) bool { return (actual == want) == (op == "==") }, nil
+		}
 		if _, ipnet, err := net.ParseCIDR(want); err == nil {
 			if op == "!=" {
 				return func(actual string) bool {
@@ -547,7 +589,7 @@ func valueMatcher(field, op, want string) (func(actual string) bool, error) {
 func numericFieldGetter(field string) func(*api.Entry) (float64, bool) {
 	switch strings.ToLower(field) {
 	case "elapsedms", "elapsed", "latency":
-		return func(e *api.Entry) (float64, bool) { return float64(e.ElapsedMs), true }
+		return func(e *api.Entry) (float64, bool) { return float64(e.ElapsedMs), e.Pairing == "" }
 	case "src.port":
 		return func(e *api.Entry) (float64, bool) { return float64(e.Source.Port), true }
 	case "dst.port":
@@ -582,6 +624,11 @@ func numericFieldGetter(field string) func(*api.Entry) (float64, bool) {
 				return 0, false
 			}
 			return float64(e.Response.MySQL.ErrorCode), true
+		}
+	case "kafka.errorcode":
+		return func(e *api.Entry) (float64, bool) {
+			code, ok := kafkaErrorCode(e)
+			return float64(code), ok
 		}
 	case "l4.ttl":
 		return func(e *api.Entry) (float64, bool) {
@@ -641,6 +688,13 @@ func numericFieldGetter(field string) func(*api.Entry) (float64, bool) {
 		}
 	case "amqp.deliverytag", "deliverytag":
 		return func(e *api.Entry) (float64, bool) { return float64(e.Request.DeliveryTag), true }
+	case "amqp.channel":
+		return func(e *api.Entry) (float64, bool) {
+			if a := e.Request.AMQP; a != nil && a.Channel != nil {
+				return float64(*a.Channel), true
+			}
+			return 0, false
+		}
 	case "postgres.rowcount", "rowcount":
 		return func(e *api.Entry) (float64, bool) { return float64(e.Response.RowCount), true }
 	case "http.ttfbms":
@@ -721,14 +775,23 @@ func fieldGetter(field string) func(*api.Entry) string {
 			}
 			return e.Destination.Namespace
 		}
+	case "entry.id":
+		return func(e *api.Entry) string { return e.ID }
 	case "protocol":
 		return func(e *api.Entry) string { return string(e.Protocol) }
 	case "node":
 		return func(e *api.Entry) string { return e.Node }
 	case "status":
 		return func(e *api.Entry) string { return e.Status }
+	case "pairing":
+		return func(e *api.Entry) string { return e.Pairing }
 	case "elapsedms", "elapsed", "latency":
-		return func(e *api.Entry) string { return strconv.FormatInt(e.ElapsedMs, 10) }
+		return func(e *api.Entry) string {
+			if e.Pairing != "" {
+				return ""
+			}
+			return strconv.FormatInt(e.ElapsedMs, 10)
+		}
 	case "src.ip":
 		return func(e *api.Entry) string { return e.Source.IP }
 	case "src.port":
@@ -749,6 +812,8 @@ func fieldGetter(field string) func(*api.Entry) string {
 		return func(e *api.Entry) string { return e.Destination.Namespace }
 	case "dst.workload":
 		return func(e *api.Entry) string { return e.Destination.Workload }
+	case "http_route":
+		return httpRouteKey
 	case "http.method", "request.method", "method":
 		return func(e *api.Entry) string { return e.Request.Method }
 	case "http.path", "request.path", "path":
@@ -777,6 +842,71 @@ func fieldGetter(field string) func(*api.Entry) string {
 		return func(e *api.Entry) string { return e.Request.Flags }
 	case "summary":
 		return func(e *api.Entry) string { return e.Request.Summary + " " + e.Response.Summary }
+	case "appsec.action":
+		return func(e *api.Entry) string {
+			if e.AppSec != nil {
+				return e.AppSec.Action
+			}
+			return ""
+		}
+	case "crossing.src":
+		return crossingGetter(func(c api.NamespaceCrossing) string { return c.Src })
+	case "crossing.dst":
+		return crossingGetter(func(c api.NamespaceCrossing) string { return c.Dst })
+	case "crossing.via":
+		return crossingGetter(func(c api.NamespaceCrossing) string { return c.Via })
+	case "crossing.expected":
+		return crossingGetter(func(c api.NamespaceCrossing) string { return strconv.FormatBool(c.Expected) })
+	case "crossing.signal":
+		return crossingGetter(func(c api.NamespaceCrossing) string {
+			if len(c.Signals) != 0 {
+				return c.Signals[0]
+			}
+			return ""
+		})
+	case "policy.verdict", "verdict":
+		return func(e *api.Entry) string {
+			if e.Policy != nil {
+				return e.Policy.Verdict
+			}
+			return ""
+		}
+	case "policy.name":
+		// The deciding policy as namespace/name (bare name when cluster-wide):
+		// the denying one on a drop, else the first allowing one.
+		return func(e *api.Entry) string {
+			if e.Policy == nil {
+				return ""
+			}
+			if len(e.Policy.DeniedBy) > 0 {
+				return e.Policy.DeniedBy[0].Key()
+			}
+			if len(e.Policy.AllowedBy) > 0 {
+				return e.Policy.AllowedBy[0].Key()
+			}
+			return ""
+		}
+	case "policy.direction":
+		return func(e *api.Entry) string {
+			if e.Policy != nil {
+				return e.Policy.Direction
+			}
+			return ""
+		}
+	case "policy.dropreason":
+		return func(e *api.Entry) string {
+			if e.Policy != nil {
+				return e.Policy.DropReason
+			}
+			return ""
+		}
+	case "policy.matchtype":
+		return func(e *api.Entry) string {
+			if e.Policy != nil {
+				return e.Policy.MatchType
+			}
+			return ""
+		}
 	case "trace.id", "traceid":
 		// EXT-3: end-to-end correlation id (traceparent trace-id / x-request-id
 		// / x-correlation-id) extracted into the top-level Entry.TraceID.
@@ -808,6 +938,28 @@ func fieldGetter(field string) func(*api.Entry) string {
 		return func(e *api.Entry) string {
 			if e.Request.DNS != nil && len(e.Request.DNS.Questions) > 0 {
 				return e.Request.DNS.Questions[0].Type
+			}
+			return ""
+		}
+	case "dns.outcome", "dns.transport", "dns.truncated":
+		field := strings.ToLower(field)
+		return func(e *api.Entry) string {
+			d := e.Response.DNS
+			if d == nil {
+				d = e.Request.DNS
+			}
+			if d == nil {
+				return ""
+			}
+			switch field {
+			case "dns.outcome":
+				return d.Outcome
+			case "dns.transport":
+				return d.Transport
+			case "dns.truncated":
+				if d.Transport != "" { // older entries never recorded the TC bit
+					return strconv.FormatBool(d.Truncated)
+				}
 			}
 			return ""
 		}
@@ -893,6 +1045,27 @@ func fieldGetter(field string) func(*api.Entry) string {
 			}
 			return ""
 		}
+	case "kafka.groupid":
+		return func(e *api.Entry) string {
+			if e.Request.Kafka != nil {
+				return e.Request.Kafka.GroupID
+			}
+			return ""
+		}
+	case "kafka.decodestate":
+		return func(e *api.Entry) string {
+			if e.Response.Kafka != nil {
+				return string(e.Response.Kafka.DecodeState)
+			}
+			return ""
+		}
+	case "kafka.errorcode":
+		return func(e *api.Entry) string {
+			if code, ok := kafkaErrorCode(e); ok {
+				return strconv.Itoa(code)
+			}
+			return ""
+		}
 	case "l4.ttl":
 		return func(e *api.Entry) string { return l4Int(e, func(l *api.L4Info) int { return l.TTL }) }
 	case "l4.retransmits":
@@ -946,6 +1119,27 @@ func fieldGetter(field string) func(*api.Entry) string {
 		return func(e *api.Entry) string { return e.Request.Queue }
 	case "amqp.deliverytag", "deliverytag":
 		return func(e *api.Entry) string { return strconv.FormatUint(e.Request.DeliveryTag, 10) }
+	case "amqp.channel":
+		return func(e *api.Entry) string {
+			if a := e.Request.AMQP; a != nil && a.Channel != nil {
+				return strconv.Itoa(int(*a.Channel))
+			}
+			return ""
+		}
+	case "amqp.requeue":
+		return func(e *api.Entry) string {
+			if a := e.Request.AMQP; a != nil && a.Requeue != nil {
+				return strconv.FormatBool(*a.Requeue)
+			}
+			return ""
+		}
+	case "amqp.redelivered":
+		return func(e *api.Entry) string {
+			if a := e.Request.AMQP; a != nil && a.Redelivered != nil {
+				return strconv.FormatBool(*a.Redelivered)
+			}
+			return ""
+		}
 	case "amqp.correlationid", "amqp.correlation-id":
 		return func(e *api.Entry) string { return e.Request.CorrelationID }
 	case "amqp.replyto", "amqp.reply-to":
@@ -1058,6 +1252,14 @@ func fieldGetter(field string) func(*api.Entry) string {
 
 // l4Int reads an int field off e.L4, returning "" (not "0") when L4 is absent so
 // numeric comparisons don't spuriously match on missing data.
+func kafkaErrorCode(e *api.Entry) (int, bool) {
+	k := e.Response.Kafka
+	if k == nil || (k.ErrorCode == 0 && k.DecodeState != api.KafkaDecoded) {
+		return 0, false
+	}
+	return k.ErrorCode, true
+}
+
 func l4Int(e *api.Entry, get func(*api.L4Info) int) string {
 	if e.L4 == nil {
 		return ""

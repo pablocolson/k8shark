@@ -13,7 +13,8 @@ export type Protocol =
   | "ws"
   | "tcp"
   | "udp"
-  | "icmp";
+  | "icmp"
+  | "cilium";
 
 export interface Endpoint {
   ip: string;
@@ -100,6 +101,9 @@ export interface DNSDetail {
   rcode?: string;
   authoritative?: boolean;
   recursionAvailable?: boolean;
+  outcome?: "answer" | "nxdomain" | "servfail" | "refused" | "nodata" | "no-reply" | "other";
+  transport?: "udp" | "tcp";
+  truncated?: boolean;
 }
 
 export interface RedisDetail {
@@ -155,8 +159,20 @@ export interface KafkaDetail {
   apiVersion?: number;
   topic?: string;
   clientId?: string;
+  groupId?: string;
   errorCode?: number;
   correlationId?: number;
+  decodeState?: "decoded" | "partial" | "unknown";
+  errorTopic?: string;
+  errorPartition?: number;
+}
+
+export interface AMQPDetail {
+  channel?: number;
+  deliveryTag?: string;
+  multiple?: boolean;
+  requeue?: boolean;
+  redelivered?: boolean;
 }
 
 export interface Payload {
@@ -179,6 +195,7 @@ export interface Payload {
   queue?: string;
   deliveryTag?: number;
   class?: string;
+  amqp?: AMQPDetail;
   // WebSocket (post-101 frames)
   wsOpcode?: string;
   // L4 flows
@@ -211,11 +228,39 @@ export interface Entry {
   response: Payload;
   status: "success" | "warning" | "error" | "";
   statusCode: number;
+  pairing?: "unpaired-request" | "unpaired-response";
+  pairingReason?: string;
   l4?: L4Info;
   seq?: number;
   // EXT-3: end-to-end correlation id (traceparent trace-id / x-request-id /
   // x-correlation-id), when the request carried one. Filter via trace.id.
   traceId?: string;
+  // Cilium policy verdict, on protocol "cilium" entries streamed from Hubble.
+  policy?: PolicyVerdict;
+  appsec?: AppSecVerdict;
+}
+
+export interface AppSecVerdict {
+  action: "allow" | "ban" | "captcha" | "challenge" | "other" | "error";
+  httpStatus?: number;
+  checkedAt: string;
+}
+
+export interface PolicyRef {
+  kind?: string;
+  namespace?: string;
+  name: string;
+}
+
+export interface PolicyVerdict {
+  verdict: string; // FORWARDED | DROPPED | AUDIT | ERROR ...
+  direction?: "ingress" | "egress";
+  event?: "policy-verdict" | "drop";
+  matchType?: string;
+  dropReason?: string;
+  l4?: string;
+  allowedBy?: PolicyRef[];
+  deniedBy?: PolicyRef[];
 }
 
 export interface Stats {
@@ -304,4 +349,62 @@ export interface FieldMeta {
 
 export interface FieldsResponse {
   fields: FieldMeta[];
+}
+
+// GET /api/error-clusters (internal/hub/error_clusters.go).
+export interface ErrorCluster {
+  signature: string;
+  signatureVersion: number;
+  protocol: Protocol;
+  dstNamespace: string;
+  dstWorkload: string;
+  status: "error" | "warning";
+  statusCode: number;
+  summary: string;
+  count: number;
+  baselineCount: number;
+  baselineStatus: "seen" | "absent_in_retained_baseline" | "unknown";
+  firstSeen: string;
+  lastSeen: string;
+  exampleIds: string[];
+}
+
+export interface ErrorClustersResponse {
+  clusters: ErrorCluster[];
+  totalClusters: number;
+  truncated: boolean;
+  scannedEntries: number;
+  coverage: { oldestRetained: string | null; newestRetained: string | null };
+}
+
+// GET /api/traffic/diff (internal/hub/diff.go).
+export interface TrafficDiffWindows {
+  baseline: { since: string; until: string };
+  current: { since: string; until: string };
+}
+
+export type WindowCoverage = "none" | "partial" | "full";
+
+export interface TrafficDiffMetrics {
+  count: number;
+  errors: number;
+  errorRate: number;
+  p50: number;
+  p95: number;
+}
+
+export interface TrafficDiffGroup {
+  key: string;
+  baseline: TrafficDiffMetrics;
+  current: TrafficDiffMetrics;
+  delta: TrafficDiffMetrics;
+  novelty: "appeared" | "disappeared" | "unknown" | "both";
+}
+
+export interface TrafficDiffResponse {
+  windows: TrafficDiffWindows;
+  coverage: { baseline: WindowCoverage; current: WindowCoverage };
+  groups: TrafficDiffGroup[];
+  totalGroups: number;
+  truncated: boolean;
 }

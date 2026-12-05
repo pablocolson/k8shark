@@ -32,6 +32,9 @@ A single Go binary provides three roles, selected by sub-command:
 ## Features
 
 - **Real-time L7 traffic** — HTTP, DNS, Redis/Valkey (RESP2/RESP3, incl. pub/sub), Postgres, AMQP 0-9-1, and generic TCP/UDP/ICMP flows, paired request↔response with latency.
+  AMQP methods are standalone sender→receiver events: the detail shows the channel, delivery tag and applicable acknowledgment/requeue/redelivery flags, without inferring delivery-to-ack latency.
+  Kafka reports an outcome as `decoded` when it observes a definite error or verifies all applicable error codes. `partial` means it read some codes but hit the scan limit or an unreadable field before verifying success; `unknown` means no outcome was decoded. Both use an empty status, so they still count as traffic but not as successes, warnings or errors. Use `kafka.decodeState`, `kafka.errorCode` (zero only for decoded success) and `kafka.groupId` to filter these entries.
+  FIFO dissectors show requests and responses separately when a pending-queue gap makes pairing unreliable.
 - **Userspace capture** — `AF_PACKET` via gopacket, TCP reassembly, no kernel modules or libpcap dependency.
 - **Optional eBPF TLS capture** — uprobes on `SSL_read`/`SSL_write` (OpenSSL/boringssl) decrypt HTTPS/TLS traffic in-process, before/after encryption, without a private key. Runs alongside AF_PACKET; degrades gracefully (logs a warning, keeps plaintext capture) if the kernel lacks BTF or the process lacks privileges.
 - **k8s endpoint enrichment** — the hub resolves captured `ip:port` to a pod or Service name (and namespace) when running in-cluster; a no-op outside a cluster.
@@ -44,9 +47,16 @@ A single Go binary provides three roles, selected by sub-command:
   ```
   Operators: `== != contains > < >= <=`, plus `matches` (regex), `startswith`, `in (…)`, boolean `and / or / not`, parentheses. Depth- and length-bounded against pathological input. **Full field + operator reference: [docs/ifl.md](docs/ifl.md).**
 - **Entry detail** — method/path/host/status, headers, body snippet, raw hex view, source→destination endpoints with k8s names.
+- **Cilium policies in action** — with `cilium.hubble.enabled`, the hub streams Cilium's policy verdicts and policy drops from hubble-relay: each one becomes a `protocol == cilium` entry naming the CNP/CCNP that allowed or denied it, and the **Policies** tab lists every CNP / CCNP / NetworkPolicy with live allowed/denied counts (unused policies included).
 - **Live service map** — service-to-service graph built from live flows.
 - **Live stats** — total entries, entries/sec, worker count, per-protocol breakdown; click a protocol pill to filter by it.
 - **Self-observable** — `/metrics` (Prometheus text) and `/healthz` on the hub.
+  The hub exposes `k8shark_worker_capture_live{node="…"}` as 1 when a connected worker
+  last reported an active packet source (reports arrive every 10 seconds). Paused
+  AF_PACKET capture, demo mode, and TLS-only capture all report 0. If an active
+  AF_PACKET source fails, the worker exits so Kubernetes can restart the pod.
+- **Worker shutdown** — If the hub connection is open, the worker has up to two
+  seconds to send queued entries and a normal WebSocket close frame.
 - **Demo mode** — synthetic traffic generator (`--demo`, opt-in only) so the dashboard is populated for a first look, without privileged capture. A broken real capture never silently falls back to demo traffic — it logs an error and stays idle instead.
 
 ## Quick start
@@ -105,8 +115,11 @@ registry/tag, plus how to wire an `imagePullSecrets` for a private registry.
 | `k8shark console` | Stream component logs (`--component hub\|worker\|front`). |
 | `k8shark hub` | Run the hub server (used by the hub container). `--port`, `--serve-ui <dir>` for local dev. |
 | `k8shark worker` | Run the node worker (used by the worker DaemonSet). See flags below. |
-| `k8shark mcp` | Run an MCP server exposing captured traffic to AI agents (`get_stats`, `list_entries`, `get_entry`, `get_traffic_summary`, `get_timeline`, `diff_traffic`, `find_error_clusters`, `get_workers`, `list_filter_fields`, `list_namespaces`, `list_workloads`). `--hub-token` when the hub requires auth; `--print-config` prints a ready-to-paste client config block. **Setup guide: [docs/mcp.md](docs/mcp.md).** |
+| `k8shark mcp` | Run an MCP server exposing captured traffic to AI agents (`get_stats`, `list_entries`, `get_entry`, `get_traffic_summary`, `get_service_graph`, `get_timeline`, `diff_traffic`, `find_error_clusters`, `get_workers`, `list_filter_fields`, `list_namespaces`, `list_workloads`). `--hub-token` when the hub requires auth; `--print-config` prints a ready-to-paste client config block. **Setup guide: [docs/mcp.md](docs/mcp.md).** |
 | `k8shark version` | Print the version. |
+
+Use `--log-format=json` for structured JSON logs (default: `text`). Logs
+always go to stderr, leaving stdout available for MCP's JSON-RPC messages.
 
 Cleanup keeps the namespace even with `--keep-namespace=false`; the legacy
 `--keep-namespace` flag remains accepted. **`k8shark clean --delete-namespace`
@@ -124,6 +137,10 @@ headers, on by default), `--enable-tls` / `--proc-root` (eBPF TLS capture),
 `--pcap-file` (replay a pcap file through the dissectors instead of live
 capture — offline analysis, works on any OS), `--hub-token` (hub auth).
 
+Each worker caps its connection, DNS, MongoDB and Kafka request-pairing maps
+at 100,000 keys each. When a map fills, adding a new key evicts an arbitrary
+pending entry, so some requests may go unpaired during a burst.
+
 Hub flags of note: `--buffer` (in-memory entry ring size), `--buffer-bytes` (serialized JSON history budget; not RSS), `--api-token`
 (require a bearer token on `/api` and the WebSocket endpoints; also read from
 `$K8SHARK_API_TOKEN`), `--worker-token` / `--admin-token` (distinct
@@ -137,11 +154,14 @@ verify a private-CA cert on its `wss://` hub connection).
 
 | Value | Default | Description |
 |-------|---------|-------------|
-| `image.registry` | `ghcr.io/pablocolson` | Image registry/repo prefix. |
+| `image.registry` | `ghcr.io/pcolson-inherent` | Image registry/repo prefix. |
 | `image.tag` | `latest` | Image tag — pin this for real deployments (`latest` + `IfNotPresent` silently no-ops on upgrade). |
 | `imagePullSecrets` | `[]` | Pull-secret names (e.g. `[{name: my-secret}]`) added to all three workloads, for a private `image.registry`. |
+| `logFormat` | `text` | Hub and worker log format on stderr. Set `json` for structured log ingestion. |
 | `hub.nodeSelector` / `worker.nodeSelector` / `front.nodeSelector` | `{}` | Per-component scheduling constraints (`affinity` and `tolerations` exist too). |
+| `priorityClassName` / `worker.priorityClassName` | `""` | Independent hub and worker priority classes; empty uses the cluster default. Set `worker.priorityClassName=system-node-critical` to match the plain manifest. |
 | `worker.tolerations` | `[{operator: Exists}]` | Defaults to tolerating every taint so the capture DaemonSet covers all nodes — narrow it to exclude nodes. |
+| `worker.terminationGracePeriodSeconds` | `10` | Seconds Kubernetes gives each worker to terminate before forcing it to stop. |
 | `hub.port` | `8898` | Hub listen port. |
 | `hub.replicas` | `1` | Hub replica count (state is per-pod; there is no shared backing store). |
 | `hub.bufferSize` | `0` | Entry ring size (`0` = 10000). ~10s of history at 1k entries/s — raise for busy clusters. |
@@ -149,6 +169,7 @@ verify a private-CA cert on its `wss://` hub connection).
 | `hub.workerToken` | `""` | Distinct token required on `/ws/worker` (entry ingest); the worker DaemonSet picks it up automatically. Falls back to `apiToken`. |
 | `hub.adminToken` | `""` | Distinct token required on mutating API calls (capture pause/resume), also grants reads. Falls back to `apiToken`. |
 | `hub.tls.enabled` | `false` | Serve the hub over HTTPS/wss from `hub.tls.secretName` (a `kubernetes.io/tls` Secret, cert-manager compatible). Workers, the front proxy, probes and scrape config all switch automatically. |
+| `hub.export.file` | `""` | Rotating JSONL file, e.g. `/var/lib/k8shark/export/entries.jsonl`. Must be directly under `/var/lib/k8shark/export`, a writable volume lost when the hub pod is replaced. Alert on `k8shark_hub_export_file_disabled == 1` in `/metrics` to detect failures. |
 | `pdb.enabled` | `true` | PodDisruptionBudget protecting the hub during node drains. |
 | `worker.demo` | `false` | Generate synthetic traffic instead of capturing (opt-in only). |
 | `worker.iface` | `""` | Capture interface (`""` = any). |
@@ -205,6 +226,43 @@ and gate-based ownership rules together, with capture stopped.
 Do not ignore the whole pod specification: image, resources, and all other
 Helm scheduling configuration remain GitOps-managed.
 
+A running session stops by itself after `capture.onDemand.idleTimeout`
+(default 10m) without any dashboard, API or MCP client, and while capture is
+stopped the hub also pauses its cluster-wide pod/service re-list — with
+capture off, k8shark costs nothing on the nodes.
+
+### Cilium network policies (Hubble)
+
+```bash
+helm upgrade k8shark helm/k8shark --reuse-values \
+  --set cilium.hubble.enabled=true \
+  --set cilium.hubble.relayAddress=hubble-relay.kube-system.svc.cluster.local:80
+```
+
+The hub (not the workers) opens one gRPC stream to hubble-relay, filtered to
+PolicyVerdict and Drop events, by default only while someone is viewing.
+Set `cilium.hubble.alwaysOn=true` to keep streaming without viewers. It needs read
+access to `ciliumnetworkpolicies`, `ciliumclusterwidenetworkpolicies` and
+`networkpolicies` (added to its ClusterRole by the chart) for the inventory.
+Filter fields: `policy.verdict`, `policy.name` (`namespace/name`, bare name
+for cluster-wide), `policy.direction`, `policy.dropReason`, `policy.matchType`.
+Policy names in verdicts need Cilium ≥ 1.15; a relay with TLS takes
+`cilium.hubble.tls.*` (a client cert Secret in the k8shark namespace).
+
+### CrowdSec AppSec
+
+The optional hub mirror sends selected reconstructed HTTP requests to CrowdSec
+AppSec during capture and annotates entries with `appsec.action`. It never
+blocks traffic. See the [AppSec setup guide](docs/crowdsec-appsec.md) for Helm
+settings and the notification-only profile needed to protect internal IPs.
+
+### Namespace isolation
+
+Enable `isolation.enabled` for the **Namespaces** dashboard, cross-namespace
+counters and suspected ingress hairpin detection. See the [namespace isolation
+guide](docs/namespace-isolation.md) for audit-first rollout, alerting and
+coverage limits.
+
 ## Protocols dissected
 
 HTTP · DNS · Redis/Valkey (RESP2/RESP3, incl. pub/sub) · Postgres · AMQP
@@ -227,6 +285,7 @@ make docker-build    # both container images for $PLATFORM (default linux/amd64)
 make docker-buildx   # multi-arch build + push (linux/amd64,linux/arm64)
 make helm-lint       # lint the chart
 make test            # Go unit tests
+make bench           # hub and worker benchmarks with allocation reporting
 ```
 
 > **Live capture requires Linux.** `AF_PACKET` (and its cgo build) only exist

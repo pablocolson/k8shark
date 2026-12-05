@@ -87,7 +87,7 @@ func BenchmarkTrackTCPPacket(b *testing.B) {
 // captured head has already frozen — i.e. every entry after the first on a
 // long-lived connection.
 func BenchmarkCapReaderRaw(b *testing.B) {
-	cr := newCapReader(strings.NewReader(strings.Repeat("x", 1<<16)), 512)
+	cr := newCapReader(strings.NewReader(strings.Repeat("x", 1<<16)), 512, nil)
 	buf := make([]byte, 1024)
 	for i := 0; i < 8; i++ {
 		_, _ = cr.Read(buf)

@@ -60,6 +60,43 @@ func (f *fakeTLSSource) Close() error {
 	return nil
 }
 
+func TestConsumeTLSOrientsAMQPByRecordDirection(t *testing.T) {
+	for _, localBroker := range []bool{false, true} {
+		name := "client-side"
+		if localBroker {
+			name = "broker-side"
+		}
+		t.Run(name, func(t *testing.T) {
+			s := newSink("", "", "n", discardLogger())
+			p := newPipeline(s, "n", "1.2.3.4", discardLogger())
+			src := newFakeTLSSource()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			go p.consumeTLS(ctx, src)
+
+			// Broker stream starts with Connection.Start, then confirms a publish.
+			start := amqpFrame(amqpFrameMethod, 0, amqpMethod(amqpClassConnection, 10, []byte("\x00\x09\x00\x00\x00\x00\x00\x00\x00\x05PLAIN\x00\x00\x00\x05en_US")))
+			ack := amqpFrame(amqpFrameMethod, 9, amqpMethod(amqpClassBasic, 80, []byte("\x00\x00\x00\x00\x00\x00\x00\x01\x00")))
+			rec := ebpf.TLSRecord{PID: 1, TID: 2, ConnID: 9, SrcIP: "10.1.2.3", DstIP: "10.4.5.6", SrcPort: 44000, DstPort: 5671, Direction: ebpf.TLSDirRead}
+			if localBroker {
+				rec.SrcIP, rec.DstIP = rec.DstIP, rec.SrcIP
+				rec.SrcPort, rec.DstPort = rec.DstPort, rec.SrcPort
+				rec.Direction = ebpf.TLSDirWrite
+			}
+			rec.Data = append(start, ack...)
+			src.ch <- rec
+			select {
+			case entry := <-s.ch:
+				if entry.Protocol != api.ProtocolAMQP || entry.Request.Method != "Ack" || entry.Source.IP != "10.4.5.6" || entry.Source.Port != 5671 || entry.Destination.IP != "10.1.2.3" || entry.Destination.Port != 44000 {
+					t.Errorf("unexpected broker confirm: %+v", entry)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("no entry for decrypted broker confirm")
+			}
+		})
+	}
+}
+
 // TestConsumeTLSPairsDecryptedHTTP is the core acceptance case for the eBPF
 // TLS layer: a fake Source streams canned HTTP (one SSL_write
 // carrying the request, one SSL_read carrying the response, same ConnID) and
@@ -124,8 +161,9 @@ func TestConsumeTLSDispatchesDecryptedPostgres(t *testing.T) {
 	// Request side (SSL_write): StartupMessage (skipped) + Simple Query.
 	req := append([]byte{}, startupMessage()...)
 	req = append(req, pgMsg('Q', []byte("SELECT id FROM t\x00"))...)
-	// Response side (SSL_read): CommandComplete pairs with the query.
-	resp := pgMsg('C', []byte("SELECT 1\x00"))
+	// Response side (SSL_read): CommandComplete + ReadyForQuery end the
+	// simple-query cycle and pair with the query.
+	resp := append(pgMsg('C', []byte("SELECT 1\x00")), pgMsg('Z', []byte("I"))...)
 
 	src.ch <- ebpf.TLSRecord{PID: 5, TID: 9, ConnID: 77, Direction: ebpf.TLSDirWrite, Data: req}
 	src.ch <- ebpf.TLSRecord{PID: 5, TID: 9, ConnID: 77, Direction: ebpf.TLSDirRead, Data: resp}
@@ -214,6 +252,7 @@ func TestConsumeTLSServerSidePostgres(t *testing.T) {
 	// AuthenticationOk ('R'), the unambiguous backend opener, then the result.
 	writeResp := append([]byte{}, pgMsg('R', []byte{0, 0, 0, 0})...)
 	writeResp = append(writeResp, pgMsg('C', []byte("SELECT 1\x00"))...)
+	writeResp = append(writeResp, pgMsg('Z', []byte("I"))...)
 
 	src.ch <- ebpf.TLSRecord{PID: 8, TID: 3, ConnID: 55, Direction: ebpf.TLSDirWrite, Data: writeResp}
 	src.ch <- ebpf.TLSRecord{PID: 8, TID: 3, ConnID: 55, Direction: ebpf.TLSDirRead, Data: readReq}

@@ -25,29 +25,27 @@ import (
 //
 // The MVP surfaces, for every request, the api_key name + api_version +
 // client_id, and (for Produce/Fetch/Metadata on the common non-flexible
-// versions) the first topic name; on the response side it surfaces the
-// error_code where cheaply parseable.
-//
-// Versioning caveat: Kafka's "flexible versions" (KIP-482 — tagged fields plus
-// varint/compact strings) start at a different api_version per api_key. This
-// dissector best-effort decodes the older/common non-flexible versions and, for
-// flexible or unknown ones, still pairs by correlation_id and still surfaces
-// api_key/api_version/client_id, but cleanly SKIPS deep body parsing rather than
-// misreading compact-encoded bytes. All reads are bounded and never panic on a
-// truncated or garbled frame.
+// versions) the first topic name. Response outcomes and group IDs are decoded
+// only for known layouts, including their flexible encodings (KIP-482).
 
 // Kafka api_keys the MVP deep-parses (topics / top-level error_code). All other
 // keys are still surfaced by name, just without body extraction.
 const (
-	apiKeyProduce  = 0
-	apiKeyFetch    = 1
-	apiKeyMetadata = 3
+	apiKeyProduce         = 0
+	apiKeyFetch           = 1
+	apiKeyMetadata        = 3
+	apiKeyOffsetCommit    = 8
+	apiKeyOffsetFetch     = 9
+	apiKeyFindCoordinator = 10
+	apiKeyJoinGroup       = 11
+	apiKeyHeartbeat       = 12
+	apiKeySyncGroup       = 14
+	apiKeyAPIVersions     = 18
 )
 
 // Per-api_key api_version at which the request/response body switches to the
-// flexible (tagged-fields / compact) encoding. At or above these versions we
-// don't deep-parse the body (topic / error_code), only the fixed-position
-// header fields (which stay non-compact). See KIP-482.
+// flexible (tagged-fields / compact) encoding. The request topic parser only
+// handles the classic layouts.
 const (
 	kafkaProduceFlexible  = 9
 	kafkaFetchFlexible    = 12
@@ -60,29 +58,18 @@ const (
 	// larger is treated as a misframed / non-Kafka / TLS-wrapped stream and ends
 	// the direction.
 	kafkaMaxFrame = 100 << 20
-	// kafkaScanBytes bounds how much of a frame body we materialize to read the
-	// header + first topic name; the rest (bulk record batches on a Produce, the
-	// fetched records on a Fetch) is discarded, not allocated, so a large frame
-	// costs a bounded prefix.
-	//
-	// 8 KiB is sized from what the parsers actually reach into, not from the
-	// frame size. Deepest request reach (Produce v3-v8, the worst case in
-	// kafkaRequestTopic): header 8 B + client_id (2+n) + transactional_id (2+n)
-	// + acks/timeout 6 B + topics count 4 B + topic name (2+n) — and Kafka caps
-	// topic names at 249 chars, leaving ~3.7 KiB of slack for EACH of the two
-	// ids, whose real-world length is tens of bytes (Fetch reaches even less:
-	// a <=25 B fixed prefix + the topic name). Deepest response reach
-	// (kafkaProduceFirstError) is ~270 B. A megabyte of scan buffer per frame
-	// was buying nothing but allocator pressure on Produce/Fetch-heavy nodes.
+	// Only materialize a bounded prefix for metadata. In particular, do not
+	// allocate or parse bulk record batches; missing outcome bytes are neutral.
 	kafkaScanBytes = 8 << 10
 )
 
 // kafkaPending is a request awaiting its response, keyed by conn+correlation_id.
 type kafkaPending struct {
-	apiKey     string
+	apiKey     int
 	apiVersion int
 	topic      string
 	clientID   string
+	groupID    string
 	corrID     int32
 	summary    string
 	src, dst   api.Endpoint
@@ -94,7 +81,7 @@ type kafkaPending struct {
 // client -> server (requests); the other direction carries responses. Both feed
 // the same correlation_id-keyed pairing map.
 func (p *pipeline) consumeKafkaID(c connID, r io.Reader, isRequest bool) {
-	r, cr := p.capture(r)
+	r, cr := p.capture(r, p.rawScrubberFor(api.ProtocolKafka, isRequest))
 	br := bufio.NewReader(r)
 	key := c.key()
 	if isRequest {
@@ -155,10 +142,11 @@ func (p *pipeline) kafkaRequests(br *bufio.Reader, cr *capReader, key string, sr
 		name := kafkaAPIKeyName(apiKey)
 		topic := kafkaRequestTopic(apiKey, apiVersion, body)
 		p.kafkaStore(key, corrID, &kafkaPending{
-			apiKey:     name,
+			apiKey:     apiKey,
 			apiVersion: apiVersion,
 			topic:      topic,
 			clientID:   clientID,
+			groupID:    kafkaRequestGroupID(apiKey, apiVersion, body),
 			corrID:     corrID,
 			summary:    kafkaSummary(name, apiVersion, topic),
 			src:        src,
@@ -186,6 +174,7 @@ func (p *pipeline) kafkaResponses(br *bufio.Reader, cr *capReader, key string) {
 func (p *pipeline) kafkaStore(key string, corrID int32, pend *kafkaPending) {
 	p.mu.Lock()
 	p.kafka[kafkaKey(key, corrID)] = pend
+	evictOverCapLocked(p.kafka, p.maxPending, nil)
 	p.mu.Unlock()
 }
 
@@ -198,13 +187,16 @@ func (p *pipeline) kafkaComplete(key string, corrID int32, body []byte, raw *api
 	if pend == nil {
 		return // no matching request (capture started mid-connection)
 	}
-	errCode, haveErr := kafkaResponseError(pend.apiKey, pend.apiVersion, body)
-	status, summary := "success", "ok"
-	var respDetail *api.KafkaDetail
-	if haveErr && errCode != 0 {
+	respDetail := kafkaResponseOutcome(pend.apiKey, pend.apiVersion, body)
+	status, summary := "", "outcome unknown"
+	switch {
+	case respDetail.ErrorCode != 0:
 		status = "error"
-		summary = "error " + strconv.Itoa(errCode)
-		respDetail = &api.KafkaDetail{ErrorCode: errCode}
+		summary = "error " + strconv.Itoa(respDetail.ErrorCode)
+	case respDetail.DecodeState == api.KafkaDecoded:
+		status, summary = "success", "ok"
+	case respDetail.DecodeState == api.KafkaPartial:
+		summary = "outcome partially decoded"
 	}
 	now := time.Now()
 	p.sink.emit(&api.Entry{
@@ -220,17 +212,18 @@ func (p *pipeline) kafkaComplete(key string, corrID int32, body []byte, raw *api
 			Summary: pend.summary,
 			Raw:     pend.raw,
 			Kafka: &api.KafkaDetail{
-				APIKey:        pend.apiKey,
+				APIKey:        kafkaAPIKeyName(pend.apiKey),
 				APIVersion:    pend.apiVersion,
 				Topic:         pend.topic,
 				ClientID:      pend.clientID,
+				GroupID:       pend.groupID,
 				CorrelationID: pend.corrID,
 			},
 		},
 		Response: api.Payload{
 			Summary: summary,
 			Raw:     raw,
-			Kafka:   respDetail,
+			Kafka:   &respDetail,
 		},
 		Status: status,
 	})
@@ -252,8 +245,7 @@ func kafkaSummary(apiKey string, apiVersion int, topic string) string {
 
 // kafkaClientIDAndBody reads the request header's client_id (a NULLABLE_STRING:
 // INT16 length, -1 = null) and returns it plus the remaining bytes (the request
-// body for non-flexible versions; for flexible request headers the tagged
-// fields sit between here and the body, but those versions aren't deep-parsed).
+// body for classic versions; flexible request headers have tagged fields here).
 // A truncated length yields ("", nil) so the caller simply doesn't parse a
 // topic — the header (api_key/version/correlation_id) was already captured.
 func kafkaClientIDAndBody(rest []byte) (string, []byte) {
@@ -262,10 +254,10 @@ func kafkaClientIDAndBody(rest []byte) (string, []byte) {
 	}
 	n := int(int16(binary.BigEndian.Uint16(rest[0:2])))
 	rest = rest[2:]
-	if n < 0 { // null client_id
+	if n == -1 { // null client_id
 		return "", rest
 	}
-	if n > len(rest) {
+	if n < 0 || n > len(rest) {
 		return "", nil
 	}
 	return string(rest[:n]), rest[n:]
@@ -366,53 +358,6 @@ func kafkaRequestTopic(apiKey, apiVersion int, body []byte) string {
 	default:
 		return ""
 	}
-}
-
-// kafkaResponseError best-effort extracts an error_code from a response body
-// where it sits at a cheaply-reachable position: the top-level error_code of an
-// ApiVersions response (its header is always v0, so this works on every
-// version), or the first partition's error_code of a non-flexible Produce
-// response. Other api_keys / flexible versions return (0, false) — the pairing
-// still completes as a success.
-func kafkaResponseError(apiKey string, apiVersion int, body []byte) (int, bool) {
-	switch apiKey {
-	case "ApiVersions":
-		// error_code is the first field of the body (INT16).
-		if len(body) >= 2 {
-			return int(int16(binary.BigEndian.Uint16(body[0:2]))), true
-		}
-	case "Produce":
-		if apiVersion < kafkaProduceFlexible {
-			return kafkaProduceFirstError(body)
-		}
-	}
-	return 0, false
-}
-
-// kafkaProduceFirstError reads the first partition's error_code from a
-// non-flexible Produce response body: responses array (INT32 count) of
-// {name: STRING, partition_responses: array (INT32 count) of
-// {index: INT32, error_code: INT16, ...}}. Bounds-checked throughout.
-func kafkaProduceFirstError(body []byte) (int, bool) {
-	b := body
-	if len(b) < 4 {
-		return 0, false
-	}
-	respCount := int32(binary.BigEndian.Uint32(b[0:4]))
-	b = b[4:]
-	if respCount <= 0 {
-		return 0, false
-	}
-	_, b, ok := kafkaReadNullableString(b) // topic name
-	if !ok || len(b) < 4 {
-		return 0, false
-	}
-	partCount := int32(binary.BigEndian.Uint32(b[0:4]))
-	b = b[4:]
-	if partCount <= 0 || len(b) < 6 { // partition index(INT32) + error_code(INT16)
-		return 0, false
-	}
-	return int(int16(binary.BigEndian.Uint16(b[4:6]))), true
 }
 
 // kafkaAPIKeyName renders a Kafka api_key number as its protocol name. Unknown

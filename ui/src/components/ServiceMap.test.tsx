@@ -37,13 +37,13 @@ describe("ServiceMap", () => {
     expect(screen.getByText("shop")).toBeInTheDocument(); // legend
   });
 
-  it("calls onNodeClick with a name-based filter clause on click", async () => {
+  it("calls onNodeClick with a namespace-qualified filter clause on click", async () => {
     const user = userEvent.setup();
     const onNodeClick = vi.fn();
     render(<ServiceMap entries={[entry({ id: "a" })]} onNodeClick={onNodeClick} />);
 
     await user.click(screen.getByRole("button", { name: /frontend\.shop/i }));
-    expect(onNodeClick).toHaveBeenCalledWith('dst.name == "frontend" or src.name == "frontend"');
+    expect(onNodeClick).toHaveBeenCalledWith('(dst.name == "frontend" and dst.namespace == "shop") or (src.name == "frontend" and src.namespace == "shop")');
   });
 
   it("falls back to an ip-based clause when the node has no resolved name", async () => {
@@ -63,7 +63,7 @@ describe("ServiceMap", () => {
 
     screen.getByRole("button", { name: /frontend\.shop/i }).focus();
     await user.keyboard("{Enter}");
-    expect(onNodeClick).toHaveBeenCalledWith('dst.name == "frontend" or src.name == "frontend"');
+    expect(onNodeClick).toHaveBeenCalledWith('(dst.name == "frontend" and dst.namespace == "shop") or (src.name == "frontend" and src.namespace == "shop")');
   });
 
   it("renders a self-loop count instead of dropping a service's calls to itself", () => {

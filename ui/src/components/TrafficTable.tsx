@@ -110,15 +110,28 @@ function cellContent(key: string, e: Entry): ReactNode {
         </span>
       );
     case "status":
-      return <StatusBadge entry={e} />;
+      return e.pairing ? <span className="pairing-badge" title={e.pairingReason}>unpaired</span> : <StatusBadge entry={e} />;
     case "summary":
-      return e.request.summary || "—";
+      {
+        const summary = (e.pairing === "unpaired-response" ? e.response.summary : e.request.summary) || "—";
+        if (e.appsec && e.appsec.action !== "allow") {
+          return (
+            <>
+              <span className="proto-badge appsec-badge" title="CrowdSec AppSec verdict (not enforced)">
+                AppSec: {e.appsec.action}
+              </span>{" "}
+              {summary}
+            </>
+          );
+        }
+        return summary;
+      }
     case "source":
       return endpoint(e.src);
     case "destination":
       return endpoint(e.dst);
     case "latency":
-      return `${e.elapsedMs}ms`;
+      return e.pairing ? "—" : `${e.elapsedMs}ms`;
     case "time":
       return time(e.timestamp);
     case "node":
@@ -142,6 +155,10 @@ interface Props {
   pinnedIds: Set<string>;
   onTogglePin: (e: Entry) => void;
   onCompare: () => void;
+  onReturnToRecent?: () => void;
+  onRefreshRanking?: () => void;
+  emptyState?: ReactNode;
+  olderError?: string | null;
 }
 
 export const TrafficTable = memo(function TrafficTable({
@@ -154,6 +171,10 @@ export const TrafficTable = memo(function TrafficTable({
   pinnedIds,
   onTogglePin,
   onCompare,
+  onReturnToRecent,
+  onRefreshRanking,
+  emptyState,
+  olderError,
 }: Props) {
   const [visible, setVisible] = useState<Set<string>>(loadVisibleColumns);
   const [sort, setSort] = useState<SortState | null>(null);
@@ -378,6 +399,13 @@ export const TrafficTable = memo(function TrafficTable({
     <div className="table-wrap-outer">
       <div className="table-toolbar">
         <ColumnPicker visible={visible} onToggle={toggleColumn} />
+        {onReturnToRecent && (
+          <>
+            <span className="table-toolbar-hint">Slowest requests · highest latency first</span>
+            <button type="button" className="chip" onClick={onRefreshRanking}>Refresh ranking</button>
+            <button type="button" className="chip" onClick={onReturnToRecent}>Return to recent entries</button>
+          </>
+        )}
         {pinnedIds.size > 0 && (
           <button type="button" className="chip" onClick={onCompare} disabled={pinnedIds.size !== 2}>
             {pinnedIds.size === 2 ? "compare pinned (2)" : `pinned ${pinnedIds.size}/2 — pick one more`}
@@ -421,9 +449,9 @@ export const TrafficTable = memo(function TrafficTable({
                   <th
                     key={c.key}
                     className={c.className}
-                    onClick={c.sortKey ? () => onHeaderClick(c.sortKey!) : undefined}
-                    aria-sort={active ? (sort!.dir === "asc" ? "ascending" : "descending") : undefined}
-                    style={c.sortKey ? { cursor: "pointer" } : undefined}
+                    onClick={c.sortKey && !onReturnToRecent ? () => onHeaderClick(c.sortKey!) : undefined}
+                    aria-sort={onReturnToRecent && c.sortKey === "latency" ? "descending" : active ? (sort!.dir === "asc" ? "ascending" : "descending") : undefined}
+                    style={c.sortKey && !onReturnToRecent ? { cursor: "pointer" } : undefined}
                   >
                     {c.label}
                     {active && <span className="sort-arrow">{sort!.dir === "asc" ? " ▲" : " ▼"}</span>}
@@ -435,7 +463,7 @@ export const TrafficTable = memo(function TrafficTable({
           <tbody>
             {entries.length === 0 && (
               <tr className="empty">
-                <td colSpan={colSpan}>Waiting for traffic… (workers stream matching entries here in real time)</td>
+                <td colSpan={colSpan}>{emptyState ?? "Waiting for traffic…"}</td>
               </tr>
             )}
             {paddingTop > 0 && (
@@ -462,15 +490,18 @@ export const TrafficTable = memo(function TrafficTable({
                 <td colSpan={colSpan} style={{ height: paddingBottom, padding: 0, border: "none" }} />
               </tr>
             )}
-            {entries.length > 0 && (
+            {entries.length > 0 && !onReturnToRecent && (
               <tr className="load-older">
                 <td colSpan={colSpan}>
                   {noMoreHistory ? (
                     <span className="load-older-note">no more history</span>
                   ) : (
-                    <button type="button" className="chip" onClick={onLoadOlder} disabled={loadingOlder}>
-                      {loadingOlder ? "loading…" : "load older"}
-                    </button>
+                    <>
+                      {olderError && <span className="older-error" role="alert">Request failed. {olderError}</span>}
+                      <button type="button" className="chip" onClick={onLoadOlder} disabled={loadingOlder}>
+                        {loadingOlder ? "loading…" : olderError ? "Retry loading older" : "load older"}
+                      </button>
+                    </>
                   )}
                 </td>
               </tr>
@@ -564,7 +595,7 @@ function StatusBadge({ entry }: { entry: Entry }) {
   if (entry.protocol === "http") {
     return <span className={`code st-${entry.status}`}>{entry.statusCode || "—"}</span>;
   }
-  return <span className={`code st-${entry.status}`}>{entry.status || "ok"}</span>;
+  return <span className={`code st-${entry.status}`}>{entry.status || (entry.protocol === "kafka" ? "unknown" : "ok")}</span>;
 }
 
 function endpoint(ep: { name?: string; ip: string; port: number; namespace?: string }): string {

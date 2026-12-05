@@ -56,19 +56,16 @@ export const Timeline = memo(function Timeline({ filter, onRangeSelect }: Props)
     setDrag((d) => (d ? { ...d, end: indexAt(e.clientX) } : d));
   };
   const endDrag = () => {
-    setDrag((d) => {
-      if (d) {
-        const lo = Math.min(d.start, d.end);
-        const hi = Math.max(d.start, d.end);
-        const since = buckets[lo]?.start;
-        const untilBucket = buckets[hi];
-        if (since && untilBucket) {
-          const until = new Date(new Date(untilBucket.start).getTime() + bucketSeconds * 1000).toISOString();
-          onRangeSelect(since, until);
-        }
-      }
-      return null;
-    });
+    if (!drag) return;
+    const lo = Math.min(drag.start, drag.end);
+    const hi = Math.max(drag.start, drag.end);
+    const since = buckets[lo]?.start;
+    const untilBucket = buckets[hi];
+    if (since && untilBucket) {
+      const until = new Date(Date.parse(untilBucket.start) + bucketSeconds * 1000).toISOString();
+      onRangeSelect(since, until);
+    }
+    setDrag(null);
   };
 
   const showTooltip = (e: React.MouseEvent, bucket: TimelineBucket) => {

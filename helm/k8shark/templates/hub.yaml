@@ -55,6 +55,25 @@ rules:
   - apiGroups: ["apps"]
     resources: ["replicasets"]
     verbs: ["get", "list"]
+  {{- if .Values.cilium.hubble.enabled }}
+  # /api/policies inventory: the policies Cilium enforces, read-only.
+  - apiGroups: ["cilium.io"]
+    resources: ["ciliumnetworkpolicies", "ciliumclusterwidenetworkpolicies"]
+    verbs: ["get", "list"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["networkpolicies"]
+    verbs: ["get", "list"]
+  {{- end }}
+  {{- if and .Values.isolation.enabled .Values.isolation.ingress.hostsFromIngress }}
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["ingresses"]
+    verbs: ["get", "list"]
+  {{- end }}
+  {{- if and .Values.isolation.enabled .Values.isolation.ingress.hostsFromIngressRoute }}
+  - apiGroups: ["traefik.io", "traefik.containo.us"]
+    resources: ["ingressroutes", "ingressroutetcps"]
+    verbs: ["get", "list"]
+  {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -97,6 +116,12 @@ stringData:
 {{- if and .Values.hub.tls.enabled (not .Values.hub.tls.secretName) }}
 {{- fail "hub.tls.enabled requires hub.tls.secretName: a kubernetes.io/tls Secret (tls.crt/tls.key) in the release namespace, e.g. issued by a cert-manager Certificate for k8shark-hub.<namespace>.svc." }}
 {{- end }}
+{{- $exportDir := "/var/lib/k8shark/export" }}
+{{- $exportFile := .Values.hub.export.file }}
+{{- if and $exportFile (not (and (eq (dir $exportFile) $exportDir) (eq (clean $exportFile) $exportFile))) }}
+{{- fail (printf "hub.export.file must be a file directly under %s (e.g. %s/entries.jsonl); the hub root filesystem is read-only." $exportDir $exportDir) }}
+{{- end }}
+{{- $appsec := .Values.crowdsec.appsec }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -152,6 +177,9 @@ spec:
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
+        {{- if $exportFile }}
+        fsGroup: 65532
+        {{- end }}
         seccompProfile: { type: RuntimeDefault }
       containers:
         - name: hub
@@ -161,12 +189,48 @@ spec:
             - hub
             - --port={{ .Values.hub.port }}
             - --log-level={{ .Values.logLevel }}
+            {{- with include "k8shark.logFormatArg" . }}
+            - {{ . }}
+            {{- end }}
             {{- if .Values.capture.onDemand.enabled }}
             - --on-demand-capture
             - --capture-namespace={{ .Release.Namespace }}
             - --capture-daemonset=k8shark-worker
             - --capture-default-duration={{ .Values.capture.onDemand.defaultDuration }}
             - --capture-max-duration={{ .Values.capture.onDemand.maxDuration }}
+            - --capture-idle-timeout={{ .Values.capture.onDemand.idleTimeout }}
+            {{- end }}
+            {{- if .Values.cilium.hubble.enabled }}
+            - --hubble-relay={{ .Values.cilium.hubble.relayAddress }}
+            {{- if .Values.cilium.hubble.alwaysOn }}
+            - --hubble-always-on
+            {{- end }}
+            {{- with .Values.cilium.hubble.tls }}
+            {{- if .enabled }}
+            - --hubble-tls
+            {{- if .secretName }}
+            - --hubble-tls-ca=/etc/k8shark/hubble-tls/ca.crt
+            - --hubble-tls-cert=/etc/k8shark/hubble-tls/tls.crt
+            - --hubble-tls-key=/etc/k8shark/hubble-tls/tls.key
+            {{- end }}
+            {{- with .serverName }}
+            - --hubble-tls-server-name={{ . }}
+            {{- end }}
+            {{- end }}
+            {{- end }}
+            {{- end }}
+            {{- if .Values.isolation.enabled }}
+            - --isolation
+            - {{ printf "--isolation-ingress-namespace=%s" .Values.isolation.ingress.namespace | quote }}
+            - {{ printf "--isolation-ingress-selector=%s" (.Values.isolation.ingress.selector | replace "$" "$$") | quote }}
+            - --isolation-hosts-from-ingress={{ .Values.isolation.ingress.hostsFromIngress }}
+            - --isolation-hosts-from-ingressroute={{ .Values.isolation.ingress.hostsFromIngressRoute }}
+            {{- range .Values.isolation.allowedNamespaces }}
+            - {{ printf "--isolation-allowed-namespace=%s" . | quote }}
+            {{- end }}
+            {{- range .Values.isolation.allowedPairs }}
+            - {{ printf "--isolation-allowed-pair=%s" . | quote }}
+            {{- end }}
             {{- end }}
             {{- if .Values.hub.bufferSize }}
             - --buffer={{ .Values.hub.bufferSize }}
@@ -178,15 +242,30 @@ spec:
             - --tls-cert=/etc/k8shark/tls/tls.crt
             - --tls-key=/etc/k8shark/tls/tls.key
             {{- end }}
-            {{- with .Values.hub.export.file }}
-            - --export-file={{ . }}
+            {{- if $exportFile }}
+            - {{ printf "--export-file=%s" ($exportFile | replace "$" "$$") | quote }}
             {{- end }}
             {{- with .Values.hub.export.webhook }}
             - --export-webhook={{ . }}
             {{- end }}
+            {{- if $appsec.enabled }}
+            - {{ printf "--appsec-url=%s" (required "crowdsec.appsec.url is required when the mirror is enabled" $appsec.url | replace "$" "$$") | quote }}
+            - {{ printf "--appsec-filter=%s" ($appsec.filter | replace "$" "$$") | quote }}
+            - "--appsec-rate-per-second={{ $appsec.ratePerSecond }}"
+            - "--appsec-max-concurrency={{ $appsec.maxConcurrency }}"
+            - "--appsec-max-body-bytes={{ $appsec.maxBodyBytes }}"
+            - "--appsec-timeout={{ $appsec.timeout }}"
+            {{- end }}
           {{- $goMemLimit := include "k8shark.hubGoMemLimit" . }}
-          {{- if or .Values.hub.apiToken .Values.hub.workerToken .Values.hub.adminToken $goMemLimit }}
+          {{- if or .Values.hub.apiToken .Values.hub.workerToken .Values.hub.adminToken $goMemLimit $appsec.enabled }}
           env:
+            {{- if $appsec.enabled }}
+            - name: K8SHARK_APPSEC_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "crowdsec.appsec.apiKeySecret.name is required when the mirror is enabled" $appsec.apiKeySecret.name | quote }}
+                  key: {{ required "crowdsec.appsec.apiKeySecret.key is required when the mirror is enabled" $appsec.apiKeySecret.key | quote }}
+            {{- end }}
             {{- if $goMemLimit }}
             # Soft heap ceiling at 80% of the container's memory limit, so the
             # GC pushes back before the cgroup hard limit becomes an OOMKill
@@ -246,17 +325,37 @@ spec:
             readOnlyRootFilesystem: true
             capabilities: { drop: ["ALL"] }
             seccompProfile: { type: RuntimeDefault }
-          {{- if .Values.hub.tls.enabled }}
+          {{- $hubbleTLS := and .Values.cilium.hubble.enabled .Values.cilium.hubble.tls.enabled .Values.cilium.hubble.tls.secretName }}
+          {{- if or .Values.hub.tls.enabled $hubbleTLS $exportFile }}
           volumeMounts:
+            {{- if $exportFile }}
+            - { name: export, mountPath: {{ $exportDir }} }
+            {{- end }}
+            {{- if .Values.hub.tls.enabled }}
             - { name: tls, mountPath: /etc/k8shark/tls, readOnly: true }
+            {{- end }}
+            {{- if $hubbleTLS }}
+            - { name: hubble-tls, mountPath: /etc/k8shark/hubble-tls, readOnly: true }
+            {{- end }}
           {{- end }}
           resources:
             {{- toYaml .Values.hub.resources | nindent 12 }}
-      {{- if .Values.hub.tls.enabled }}
+      {{- if or .Values.hub.tls.enabled $hubbleTLS $exportFile }}
       volumes:
+        {{- if $exportFile }}
+        - name: export
+          emptyDir: {}
+        {{- end }}
+        {{- if .Values.hub.tls.enabled }}
         - name: tls
           secret:
             secretName: {{ .Values.hub.tls.secretName }}
+        {{- end }}
+        {{- if $hubbleTLS }}
+        - name: hubble-tls
+          secret:
+            secretName: {{ .Values.cilium.hubble.tls.secretName }}
+        {{- end }}
       {{- end }}
 ---
 apiVersion: v1

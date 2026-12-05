@@ -58,6 +58,8 @@ metadata:
 # and to exactly what internal/hub/k8s.go reads: listPods (pods), listServices
 # (services) and listReplicaSetOwners (apps/replicasets), get/list only — no
 # watch. `make deploy-manifest-check` (and CI) fails if this drifts wider.
+# Optional namespace isolation and its additional read-only RBAC are configured
+# through Helm; this default manifest leaves them disabled.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -108,6 +110,8 @@ spec:
         - name: hub
           image: __REGISTRY__/k8shark:__TAG__
           imagePullPolicy: IfNotPresent
+          # File export is off by default. See deploy/README.md for the
+          # writable mount required if you add --export-file.
           args: ["hub", "--port=8898", "--log-level=info"]
           ports:
             - { name: hub, containerPort: 8898 }
@@ -144,6 +148,8 @@ metadata:
   name: k8shark-worker
   namespace: k8shark
   labels: { app.kubernetes.io/part-of: k8shark, app.kubernetes.io/name: k8shark-worker }
+# The pod restarts when a running AF_PACKET source fails. Capture state is
+# reported via k8shark_worker_capture_live on the hub's /metrics endpoint.
 spec:
   selector:
     matchLabels: { app.kubernetes.io/name: k8shark-worker }
@@ -158,7 +164,10 @@ spec:
       hostNetwork: true
       hostPID: true
       dnsPolicy: ClusterFirstWithHostNet
+      # This standalone example opts into worker.priorityClassName; the
+      # Helm chart leaves it unset unless requested.
       priorityClassName: system-node-critical
+      # Includes the worker's bounded WebSocket drain on shutdown.
       terminationGracePeriodSeconds: 10
       tolerations:
         - operator: Exists

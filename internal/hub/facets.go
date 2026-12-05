@@ -53,10 +53,13 @@ var (
 // canonical name. Value extraction reuses fieldGetter directly -- no
 // duplicated accessors here.
 var fieldCatalog = []FieldSpec{
+	{Name: "entry.id", Type: FieldTypeString, Operators: []string{"==", "!="}},
 	{Name: "protocol", Type: FieldTypeEnum, Operators: opsEnum, TrackValues: true,
-		EnumValues: []string{"http", "dns", "redis", "valkey", "postgres", "mysql", "mongodb", "kafka", "tcp", "udp", "icmp", "amqp", "ws"}},
+		EnumValues: []string{"http", "dns", "redis", "valkey", "postgres", "mysql", "mongodb", "kafka", "tcp", "udp", "icmp", "amqp", "ws", "cilium"}},
 	{Name: "status", Type: FieldTypeEnum, Operators: opsEnum, TrackValues: true,
 		EnumValues: []string{"success", "warning", "error"}},
+	{Name: "pairing", Type: FieldTypeEnum, Operators: opsEnum, TrackValues: true,
+		EnumValues: []string{api.PairingUnpairedRequest, api.PairingUnpairedResponse}},
 	{Name: "node", Type: FieldTypeString, Operators: opsString, TrackValues: true},
 	{Name: "elapsedMs", Type: FieldTypeNumber, Operators: opsNumber, TrackValues: false},
 	{Name: "namespace", Type: FieldTypeString, Operators: opsString, TrackValues: true},
@@ -70,10 +73,12 @@ var fieldCatalog = []FieldSpec{
 	{Name: "dst.ip", Type: FieldTypeString, Operators: opsString, TrackValues: true},
 	{Name: "src.port", Type: FieldTypeNumber, Operators: opsNumber, TrackValues: false},
 	{Name: "dst.port", Type: FieldTypeNumber, Operators: opsNumber, TrackValues: true},
+	{Name: "http_route", Type: FieldTypeString, Operators: []string{"==", "!="}},
 	{Name: "http.method", Type: FieldTypeEnum, Operators: opsEnum, TrackValues: true},
 	{Name: "response.status", Type: FieldTypeNumber, Operators: opsNumber, TrackValues: true},
 	{Name: "request.host", Type: FieldTypeString, Operators: opsString, TrackValues: true},
 	{Name: "request.path", Type: FieldTypeFreetext, Operators: opsText, TrackValues: false},
+	{Name: "appsec.action", Type: FieldTypeEnum, Operators: opsEnum, EnumValues: appSecActions},
 	{Name: "dns.question", Type: FieldTypeFreetext, Operators: opsText, TrackValues: false},
 	{Name: "dns.answer", Type: FieldTypeFreetext, Operators: opsText, TrackValues: false},
 	{Name: "redis.command", Type: FieldTypeEnum, Operators: opsEnum, TrackValues: true},
@@ -88,6 +93,20 @@ var fieldCatalog = []FieldSpec{
 	// x-correlation-id) extracted from HTTP request headers into Entry.TraceID.
 	// Per-request, unbounded cardinality, so freetext and not value-tracked.
 	{Name: "trace.id", Type: FieldTypeFreetext, Operators: opsText, TrackValues: false},
+	// Cilium policy verdicts streamed from Hubble (protocol == cilium).
+	{Name: "policy.verdict", Type: FieldTypeEnum, Operators: opsEnum, TrackValues: true,
+		EnumValues: []string{"FORWARDED", "DROPPED", "AUDIT", "ERROR"}},
+	{Name: "policy.name", Type: FieldTypeString, Operators: opsString, TrackValues: true},
+	{Name: "policy.direction", Type: FieldTypeEnum, Operators: opsEnum, TrackValues: true,
+		EnumValues: []string{"ingress", "egress"}},
+	{Name: "policy.dropReason", Type: FieldTypeEnum, Operators: opsEnum, TrackValues: true},
+	{Name: "policy.matchType", Type: FieldTypeEnum, Operators: opsEnum, TrackValues: true},
+	{Name: "crossing.src", Type: FieldTypeString, Operators: opsString},
+	{Name: "crossing.dst", Type: FieldTypeString, Operators: opsString},
+	{Name: "crossing.via", Type: FieldTypeEnum, Operators: opsEnum, EnumValues: []string{crossingDirect, crossingIngress}},
+	{Name: "crossing.expected", Type: FieldTypeEnum, Operators: opsEnum, EnumValues: []string{"true", "false"}},
+	{Name: "crossing.signal", Type: FieldTypeEnum, Operators: opsEnum,
+		EnumValues: []string{signalNamespaces, signalDNS, signalHTTPHost, signalTLSSNI, signalIngressIP, signalForwarded}},
 
 	// Richer sub-object fields (WS3). Enum/low-cardinality fields are tracked;
 	// freetext and high-cardinality numerics are not (see performance bounds).
@@ -95,6 +114,12 @@ var fieldCatalog = []FieldSpec{
 	{Name: "response.contenttype", Type: FieldTypeString, Operators: opsString, TrackValues: true},
 	{Name: "dns.rcode", Type: FieldTypeEnum, Operators: opsEnum, TrackValues: true},
 	{Name: "dns.type", Type: FieldTypeEnum, Operators: opsEnum, TrackValues: true},
+	{Name: "dns.outcome", Type: FieldTypeEnum, Operators: opsEnum, TrackValues: true,
+		EnumValues: []string{"answer", "nxdomain", "servfail", "refused", "nodata", "no-reply", "other"}},
+	{Name: "dns.transport", Type: FieldTypeEnum, Operators: opsEnum, TrackValues: true,
+		EnumValues: []string{"udp", "tcp"}},
+	{Name: "dns.truncated", Type: FieldTypeEnum, Operators: opsEnum, TrackValues: true,
+		EnumValues: []string{"true", "false"}},
 	{Name: "redis.db", Type: FieldTypeNumber, Operators: opsNumber, TrackValues: true},
 	{Name: "redis.reply", Type: FieldTypeFreetext, Operators: opsText, TrackValues: false},
 	{Name: "postgres.error", Type: FieldTypeString, Operators: opsString, TrackValues: true},
@@ -113,6 +138,10 @@ var fieldCatalog = []FieldSpec{
 	// closed domain (Produce/Fetch/Metadata/...), so both are value-tracked.
 	{Name: "kafka.topic", Type: FieldTypeString, Operators: opsString, TrackValues: true},
 	{Name: "kafka.apikey", Type: FieldTypeEnum, Operators: opsEnum, TrackValues: true},
+	{Name: "kafka.groupId", Type: FieldTypeString, Operators: opsString, TrackValues: true},
+	{Name: "kafka.errorCode", Type: FieldTypeNumber, Operators: opsNumber, TrackValues: true},
+	{Name: "kafka.decodeState", Type: FieldTypeEnum, Operators: opsEnum,
+		EnumValues: []string{string(api.KafkaDecoded), string(api.KafkaPartial), string(api.KafkaUnknown)}},
 	{Name: "l4.ttl", Type: FieldTypeNumber, Operators: opsNumber, TrackValues: true},
 	{Name: "l4.retransmits", Type: FieldTypeNumber, Operators: opsNumber, TrackValues: false},
 	{Name: "l4.window", Type: FieldTypeNumber, Operators: opsNumber, TrackValues: false},
@@ -131,6 +160,9 @@ var fieldCatalog = []FieldSpec{
 	{Name: "amqp.routingkey", Type: FieldTypeString, Operators: opsString, TrackValues: true},
 	{Name: "amqp.queue", Type: FieldTypeString, Operators: opsString, TrackValues: true},
 	{Name: "amqp.deliverytag", Type: FieldTypeNumber, Operators: opsNumber, TrackValues: false},
+	{Name: "amqp.channel", Type: FieldTypeNumber, Operators: opsNumber, TrackValues: false},
+	{Name: "amqp.requeue", Type: FieldTypeEnum, Operators: opsEnum, EnumValues: []string{"true", "false"}},
+	{Name: "amqp.redelivered", Type: FieldTypeEnum, Operators: opsEnum, EnumValues: []string{"true", "false"}},
 	// Basic content-header properties (DIS-9). correlation-id is per-message
 	// (unbounded cardinality), so it isn't value-tracked; reply-to is
 	// typically a small set of callback queues, so it is.
@@ -262,13 +294,18 @@ var facetGates = []facetGate{
 	{func(e *api.Entry) bool { return e.Request.HTTP != nil }, []string{"http.version"}},
 	{func(e *api.Entry) bool { return e.Request.DNS != nil }, []string{"dns.type"}},
 	{func(e *api.Entry) bool { return e.Response.DNS != nil }, []string{"dns.rcode", "dns.authoritative", "dns.recursionavailable"}},
+	{func(e *api.Entry) bool { return e.Request.DNS != nil || e.Response.DNS != nil }, []string{"dns.outcome", "dns.transport", "dns.truncated"}},
 	{func(e *api.Entry) bool { return e.Request.Redis != nil }, []string{"redis.db", "redis.pipelinedepth"}},
 	{func(e *api.Entry) bool { return e.Request.Postgres != nil }, []string{"postgres.statement", "postgres.portal"}},
 	{func(e *api.Entry) bool { return e.Response.Postgres != nil }, []string{"postgres.error", "postgres.txstatus"}},
 	{func(e *api.Entry) bool { return e.Request.MySQL != nil }, []string{"mysql.command"}},
 	{func(e *api.Entry) bool { return e.Response.MySQL != nil }, []string{"mysql.error"}},
 	{func(e *api.Entry) bool { return e.Request.Mongo != nil }, []string{"mongo.collection", "mongo.command"}},
-	{func(e *api.Entry) bool { return e.Request.Kafka != nil }, []string{"kafka.topic", "kafka.apikey"}},
+	{func(e *api.Entry) bool { return e.Request.Kafka != nil }, []string{"kafka.topic", "kafka.apikey", "kafka.groupId"}},
+	{func(e *api.Entry) bool { return e.Response.Kafka != nil }, []string{"kafka.errorCode"}},
+	{func(e *api.Entry) bool { return e.Policy != nil }, []string{
+		"policy.verdict", "policy.name", "policy.direction", "policy.dropReason", "policy.matchType",
+	}},
 	{func(e *api.Entry) bool { return e.L4 != nil }, []string{
 		"l4.ttl", "l4.mss", "l4.ipversion", "l4.ipflags", "l4.clienttcpflags", "l4.servertcpflags", "tls.sni",
 	}},
@@ -284,7 +321,7 @@ type facetGroup struct {
 // facetIndex tracks observed values per field, for IFL autocomplete. It owns
 // its own mutex, fully decoupled from store.mu.
 type facetIndex struct {
-	mu     sync.Mutex
+	mu     sync.RWMutex
 	fields map[string]*fieldCounter // canonical field name -> counter (TrackValues fields only)
 
 	// ungated/groups are the ingest-path view of fields: a flat slice (ranging
@@ -398,10 +435,10 @@ func (f *facetIndex) observe(e *api.Entry) {
 // autocomplete can offer them, even though they aren't in the static
 // fieldCatalog.
 func (f *facetIndex) headerFieldNames() (req, resp []string) {
-	f.mu.Lock()
+	f.mu.RLock()
 	reqVals := countsToFieldValues(f.requestHeaderNames.counts)
 	respVals := countsToFieldValues(f.responseHeaderNames.counts)
-	f.mu.Unlock()
+	f.mu.RUnlock()
 
 	sortFieldValues(reqVals)
 	sortFieldValues(respVals)
@@ -432,20 +469,19 @@ func fieldValueNames(vals []FieldValue) []string {
 // tiebreak, truncated to limit. The second return is whether field is
 // tracked at all (false for freetext/untracked/unknown fields).
 func (f *facetIndex) values(field, prefix string, limit int) ([]FieldValue, bool) {
-	f.mu.Lock()
 	fc, ok := f.fields[field]
 	if !ok {
-		f.mu.Unlock()
 		return nil, false
 	}
 	lowerPrefix := strings.ToLower(prefix)
+	f.mu.RLock()
 	out := make([]FieldValue, 0, len(fc.counts))
 	for v, c := range fc.counts {
 		if prefix == "" || strings.HasPrefix(strings.ToLower(v), lowerPrefix) {
 			out = append(out, FieldValue{Value: v, Count: c})
 		}
 	}
-	f.mu.Unlock()
+	f.mu.RUnlock()
 
 	sortFieldValues(out)
 	if limit > 0 && len(out) > limit {
@@ -457,16 +493,12 @@ func (f *facetIndex) values(field, prefix string, limit int) ([]FieldValue, bool
 // snapshot returns the top facetTopN values (count desc, value asc tiebreak)
 // for every tracked field. Used to build the /api/fields bulk response.
 func (f *facetIndex) snapshot() map[string][]FieldValue {
-	f.mu.Lock()
+	f.mu.RLock()
 	raw := make(map[string][]FieldValue, len(f.fields))
 	for name, fc := range f.fields {
-		vals := make([]FieldValue, 0, len(fc.counts))
-		for v, c := range fc.counts {
-			vals = append(vals, FieldValue{Value: v, Count: c})
-		}
-		raw[name] = vals
+		raw[name] = countsToFieldValues(fc.counts)
 	}
-	f.mu.Unlock()
+	f.mu.RUnlock()
 
 	out := make(map[string][]FieldValue, len(raw))
 	for name, vals := range raw {

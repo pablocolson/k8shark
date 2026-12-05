@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -13,6 +14,14 @@ import (
 // cannedPcap is an opaque body the fake hub returns; the MCP tool only relays
 // bytes to a file, so it need not be a genuine capture.
 var cannedPcap = append([]byte{0xd4, 0xc3, 0xb2, 0xa1}, []byte("canned-pcap-body")...)
+
+func isolatePcapCache(t *testing.T) {
+	t.Helper()
+	dir := t.TempDir()
+	for _, key := range []string{"HOME", "XDG_CACHE_HOME", "LocalAppData"} {
+		t.Setenv(key, dir)
+	}
+}
 
 // pathFromExportResult pulls the written file path out of the tool's message
 // ("Exported N bytes ... to <path>\n...").
@@ -29,6 +38,7 @@ func pathFromExportResult(t *testing.T, out string) string {
 // export_pcap fetches /api/pcap and writes the bytes to a local file whose path
 // it returns.
 func TestExportPcapWritesFile(t *testing.T) {
+	isolatePcapCache(t)
 	var gotPath string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotPath = r.URL.Path
@@ -47,7 +57,6 @@ func TestExportPcapWritesFile(t *testing.T) {
 	}
 
 	path := pathFromExportResult(t, out)
-	defer os.Remove(path)
 	if !strings.HasSuffix(path, ".pcap") {
 		t.Errorf("written path = %q, want a .pcap file", path)
 	}
@@ -65,6 +74,7 @@ func TestExportPcapWritesFile(t *testing.T) {
 
 // filter/since/until/limit args are forwarded to the hub query.
 func TestExportPcapForwardsArgs(t *testing.T) {
+	isolatePcapCache(t)
 	var gotQuery string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotQuery = r.URL.RawQuery
@@ -73,7 +83,7 @@ func TestExportPcapForwardsArgs(t *testing.T) {
 	defer srv.Close()
 
 	s := New(srv.URL, "", true, discardLogger())
-	out, err := s.handleExportPcap(context.Background(), map[string]any{
+	_, err := s.handleExportPcap(context.Background(), map[string]any{
 		"filter": `protocol == "http"`,
 		"since":  "15m",
 		"limit":  float64(50),
@@ -81,8 +91,6 @@ func TestExportPcapForwardsArgs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("handleExportPcap: %v", err)
 	}
-	defer os.Remove(pathFromExportResult(t, out))
-
 	for _, want := range []string{"filter=", "protocol", "since=15m", "limit=50"} {
 		if !strings.Contains(gotQuery, want) {
 			t.Errorf("hub query %q missing %q", gotQuery, want)
@@ -128,27 +136,38 @@ func TestExportPcapGatedByAllowCapture(t *testing.T) {
 }
 
 // The alias is callable end-to-end through tools/call, not just via lookup.
-func TestExportPcapAliasViaCallTool(t *testing.T) {
+func TestExportPcapReplacesLatestViaEitherToolName(t *testing.T) {
+	isolatePcapCache(t)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write(cannedPcap)
+		_, _ = w.Write([]byte(r.URL.Query().Get("filter")))
 	}))
 	defer srv.Close()
 
 	s := New(srv.URL, "", true, discardLogger())
 	s.http = &http.Client{Timeout: 5 * time.Second}
 
-	// Resolve through lookup (the path callTool takes) using the alias name.
-	tool := s.lookup("export_pcap")
-	if tool == nil {
-		t.Fatal("export_pcap did not resolve via lookup")
+	export := func(tool, filter string) string {
+		t.Helper()
+		m, isErr := callToolResult(t, s, tool, map[string]any{"filter": filter})
+		text := resultText(t, m)
+		if isErr {
+			t.Fatalf("%s failed: %s", tool, text)
+		}
+		return pathFromExportResult(t, text)
 	}
-	text, err := tool.handler(context.Background(), map[string]any{})
+	first := export("start_pcap", "protocol == http")
+	second := export("export_pcap", "protocol == dns")
+	if first != second {
+		t.Fatalf("export path changed from %q to %q, want one rolling file", first, second)
+	}
+	if got, err := os.ReadFile(second); err != nil || string(got) != "protocol == dns" {
+		t.Fatalf("latest export = %q, err=%v, want only the second capture", got, err)
+	}
+	files, err := os.ReadDir(filepath.Dir(second))
 	if err != nil {
-		t.Fatalf("export_pcap alias handler: %v", err)
+		t.Fatal(err)
 	}
-	path := pathFromExportResult(t, text)
-	defer os.Remove(path)
-	if got, err := os.ReadFile(path); err != nil || string(got) != string(cannedPcap) {
-		t.Errorf("alias call did not write the pcap bytes (err=%v)", err)
+	if len(files) != 1 || files[0].Name() != filepath.Base(second) {
+		t.Errorf("capture directory = %v, want only the latest export", files)
 	}
 }

@@ -11,10 +11,12 @@ package hub
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -73,6 +75,82 @@ func httpEntry(id string) *api.Entry {
 		Request:   api.Payload{Method: "GET", Path: "/" + id, Summary: "GET /" + id},
 		Response:  api.Payload{StatusCode: 200, Summary: "200 OK"},
 	}
+}
+
+func TestWorkerReconnectKeepsReplacementConnected(t *testing.T) {
+	s := New(discardLogger(), Options{})
+	ts := httptest.NewServer(s.handler())
+	defer ts.Close()
+
+	connect := func(version string) *websocket.Conn {
+		c := dialWS(t, wsURL(ts.URL, "/ws/worker"), nil)
+		t.Cleanup(func() { _ = c.Close() })
+		writeEnvelope(t, c, api.Envelope{Type: api.MsgHello, Hello: &api.Hello{Node: "node-a", Version: version}})
+		waitFor(t, func() bool {
+			rows := s.workerSnapshot()
+			return len(rows) == 1 && rows[0].Connected && rows[0].Version == version
+		}, "worker "+version+" to register")
+		return c
+	}
+	closeWorker := func(c *websocket.Conn) {
+		t.Helper()
+		if err := c.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	old, current := connect("old"), connect("current")
+	closeWorker(old)
+	waitFor(t, func() bool { return atomic.LoadInt32(&s.workerCount) == 1 }, "old worker handler to return")
+	if rows := s.workerSnapshot(); len(rows) != 1 || !rows[0].Connected || rows[0].Version != "current" {
+		t.Fatalf("worker registry after stale disconnect = %+v, want current worker connected", rows)
+	}
+
+	closeWorker(current)
+	waitFor(t, func() bool { return atomic.LoadInt32(&s.workerCount) == 0 }, "current worker handler to return")
+	if rows := s.workerSnapshot(); len(rows) != 1 || rows[0].Connected {
+		t.Fatalf("worker registry after current disconnect = %+v, want worker disconnected", rows)
+	}
+}
+
+func TestE2EWorkerCaptureLiveMetric(t *testing.T) {
+	s := New(discardLogger(), Options{})
+	ts := httptest.NewServer(s.handler())
+	defer ts.Close()
+	worker := dialWS(t, wsURL(ts.URL, "/ws/worker"), nil)
+	defer worker.Close()
+	writeEnvelope(t, worker, api.Envelope{Type: api.MsgHello, Hello: &api.Hello{Node: "node-a"}})
+
+	wantMetrics := func(connected, captureLive int) {
+		t.Helper()
+		waitFor(t, func() bool {
+			res, err := ts.Client().Get(ts.URL + "/metrics")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer res.Body.Close()
+			data, err := io.ReadAll(res.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return res.StatusCode == http.StatusOK &&
+				strings.Contains(string(data), fmt.Sprintf("k8shark_worker_connected{node=%q} %d\n", "node-a", connected)) &&
+				strings.Contains(string(data), fmt.Sprintf("k8shark_worker_capture_live{node=%q} %d\n", "node-a", captureLive))
+		}, fmt.Sprintf("worker metrics connected=%d capture_live=%d", connected, captureLive))
+	}
+	report := func(live bool) {
+		writeEnvelope(t, worker, api.Envelope{Type: api.MsgWorkerStats, WorkerStats: &api.WorkerStats{
+			Node: "node-a", CaptureLive: live, CapturePaused: !live,
+		}})
+	}
+	report(true)
+	wantMetrics(1, 1)
+	report(false)
+	wantMetrics(1, 0)
+	report(true)
+	wantMetrics(1, 1)
+	_ = worker.Close()
+	wantMetrics(0, 0)
 }
 
 // TestE2EWorkerToFrontRoundTrip drives worker -> hub -> front over real

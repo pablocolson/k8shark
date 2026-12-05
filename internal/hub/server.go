@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -78,6 +79,15 @@ type Options struct {
 	CaptureDaemonSet       string
 	CaptureDefaultDuration time.Duration
 	CaptureMaxDuration     time.Duration
+	// CaptureIdleTimeout stops a running on-demand session once nobody has
+	// used the dashboard, REST API or MCP for this long (0 disables), so a
+	// forgotten session doesn't keep a privileged pod on every node.
+	CaptureIdleTimeout time.Duration
+	// Hubble, when Relay is set, streams Cilium policy verdicts from
+	// hubble-relay into the entry stream (see hubble.go).
+	Hubble    HubbleOptions
+	AppSec    AppSecOptions
+	Isolation IsolationOptions
 }
 
 // Server is the hub. Construct with New and start with Run.
@@ -104,6 +114,14 @@ type Server struct {
 	// lock-free is safe.
 	frontCount atomic.Int32
 
+	// lastViewer is when a viewer (dashboard, REST or MCP client — never a
+	// worker, a probe or a metrics scrape) last reached the hub, unix nanos.
+	// captureStopped mirrors the last observed on-demand session state; while
+	// true the hub idles (no k8s enrichment re-list). See captureLoop.
+	lastViewer     atomic.Int64
+	captureStopped atomic.Bool
+	idleTimeout    time.Duration
+
 	// wmu guards workers (the per-node registry behind /api/workers) and
 	// workerConns (live connections' send channels, used to deliver
 	// pause/resume commands). Separate from mu so per-entry bookkeeping
@@ -122,8 +140,15 @@ type Server struct {
 
 	resolver *resolver // k8s IP -> pod/service name enrichment (no-op off-cluster)
 
-	exporter *exporter // optional EXT-4 export sink (nil when unconfigured)
-	capture  *captureManager
+	exporter  *exporter // optional EXT-4 export sink (nil when unconfigured)
+	appSec    *appSecMirror
+	appSecErr error
+	capture   *captureManager
+	// hubble streams Cilium policy verdicts (nil unless --hubble-relay);
+	// policies counts them per policy for /api/policies.
+	hubble    *hubbleClient
+	policies  *policyStats
+	isolation *isolation
 
 	uiDir string // optional: serve a built front from here (local dev)
 
@@ -256,9 +281,34 @@ func New(log *slog.Logger, opts Options) *Server {
 		Webhook:         opts.ExportWebhook,
 		WebhookInterval: opts.ExportWebhookInterval,
 	})
+	s.appSec, s.appSecErr = newAppSecMirror(log, opts.AppSec, s.applyAppSecVerdict)
 	if opts.OnDemandCapture {
 		s.capture = newCaptureManager(opts.CaptureNamespace, opts.CaptureDaemonSet, opts.CaptureDefaultDuration, opts.CaptureMaxDuration)
 		s.capture.logf = func(format string, args ...any) { log.Warn(fmt.Sprintf(format, args...)) }
+		s.idleTimeout = opts.CaptureIdleTimeout
+		s.capture.idleTimeout = opts.CaptureIdleTimeout
+		// Until the first reconcile says otherwise, assume capture is stopped:
+		// the fresh-install default, and the cheap side to err on.
+		s.captureStopped.Store(true)
+		s.resolver.active = func() bool { return !s.captureStopped.Load() }
+	}
+	s.lastViewer.Store(time.Now().UnixNano())
+	s.policies = newPolicyStats(s.resolver)
+	s.isolation = newIsolation(s.resolver, opts.Isolation)
+	if opts.Hubble.Relay != "" {
+		h, err := newHubbleClient(log, opts.Hubble)
+		if err != nil {
+			log.Error("hubble integration disabled", "err", err)
+		} else {
+			if !opts.Hubble.AlwaysOn {
+				h.active = s.viewerActive
+			}
+			h.onEntry = func(e *api.Entry) {
+				s.policies.observe(e.Policy, e.Timestamp)
+				s.ingest(e)
+			}
+			s.hubble = h
+		}
 	}
 	// Same-origin by default (plus the --allow-origin list): during a
 	// port-forward without a token — the default — an allow-any policy would
@@ -282,6 +332,8 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("/api/stats", s.handleStats)
 	mux.HandleFunc("/api/stats/history", s.handleStatsHistory)
 	mux.HandleFunc("/api/summary", s.handleSummary)
+	mux.HandleFunc("/api/error-clusters", s.handleErrorClusters)
+	mux.HandleFunc("/api/traffic/diff", s.handleTrafficDiff)
 	mux.HandleFunc("/api/timeline", s.handleTimeline)
 	mux.HandleFunc("/api/graph", s.handleGraph)
 	mux.HandleFunc("/api/pcap", s.handlePcap)
@@ -290,6 +342,9 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("/api/capture/session", s.handleCaptureSession)
 	mux.HandleFunc("/api/capture/session/start", s.handleCaptureStart)
 	mux.HandleFunc("/api/capture/session/stop", s.handleCaptureStop)
+	mux.HandleFunc("/api/policies", s.handlePolicies)
+	mux.HandleFunc("/api/appsec", s.handleAppSec)
+	mux.HandleFunc("GET /api/namespaces/flows", s.handleNamespaceFlows)
 	mux.HandleFunc("/api/fields", s.handleFields)
 	mux.HandleFunc("/api/fields/", s.handleFieldValues)
 	mux.HandleFunc("/metrics", s.handleMetrics)
@@ -300,23 +355,65 @@ func (s *Server) handler() http.Handler {
 	if s.uiDir != "" {
 		mux.Handle("/", http.FileServer(http.Dir(s.uiDir)))
 	}
-	return s.withCORS(s.withAuth(mux))
+	return s.withCORS(s.withAuth(s.trackViewers(mux)))
+}
+
+// viewerWindow is how recently a viewer must have reached the hub for
+// viewer-gated work (the Hubble stream) to keep running. The dashboard polls
+// every few seconds while open, so this only has to cover a short gap.
+const viewerWindow = 2 * time.Minute
+
+// viewerActive reports whether someone is watching: an open dashboard
+// WebSocket, or API/MCP activity within viewerWindow.
+func (s *Server) viewerActive() bool {
+	return s.frontCount.Load() > 0 || time.Since(time.Unix(0, s.lastViewer.Load())) < viewerWindow
+}
+
+// trackViewers records viewer activity for the idle auto-stop: the dashboard
+// (which polls /api/capture/session every 2s while open), REST and MCP
+// clients all go through /api or the front /ws. Workers (/ws/worker),
+// probes and metrics scrapes don't count as someone watching.
+func (s *Server) trackViewers(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if p := r.URL.Path; strings.HasPrefix(p, "/api/") || p == "/ws" {
+			s.lastViewer.Store(time.Now().UnixNano())
+		}
+		h.ServeHTTP(w, r)
+	})
 }
 
 // Run serves until ctx is cancelled (e.g. SIGINT/SIGTERM), then drains
 // in-flight requests via a bounded graceful shutdown.
 func (s *Server) Run(ctx context.Context, addr string) error {
+	if s.appSecErr != nil {
+		return s.appSecErr
+	}
+	if s.appSec != nil {
+		mirrorCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		go s.appSec.run(mirrorCtx)
+	}
+	if s.isolation != nil && s.isolation.cfg.Demo && !s.isolation.demo {
+		return fmt.Errorf("--isolation-demo is only supported outside Kubernetes")
+	}
 	go s.statsLoop(ctx)
 	go s.resolver.run(ctx)
+	if s.isolation != nil {
+		go s.isolation.run(ctx)
+	}
 	if s.capture != nil {
 		go s.captureLoop(ctx)
 	}
 	if s.exporter != nil {
 		go s.exporter.run(ctx)
 	}
+	if s.hubble != nil {
+		go s.hubble.run(ctx)
+	}
 
 	useTLS := s.tlsCert != "" && s.tlsKey != ""
 	s.log.Info("hub listening", "addr", addr, "ui", s.uiDir != "", "auth", s.apiToken != "", "tls", useTLS, "export", s.exporter != nil)
+	s.warnIfUnauthenticated()
 	srv := &http.Server{
 		Addr:              addr,
 		Handler:           s.handler(),
@@ -431,10 +528,16 @@ func (we *workerEntry) lastSeenTime() time.Time {
 // Shared by the MsgEntry and MsgEntryBatch branches so a batched entry can
 // never take a different path from an unbatched one.
 func (s *Server) ingest(e *api.Entry) {
-	s.resolver.enrich(e)
+	e.AppSec = nil // only the hub can annotate a verdict
+	s.resolver.enrichEndpoints(e)
+	s.isolation.annotate(e)
 	raw := s.store.add(e)
+	if s.resolver.enabled() {
+		s.resolver.trackPending(e)
+	}
 	s.broadcast(e, raw)
 	s.exporter.export(raw) // nil-safe; no-op when export unconfigured
+	s.appSec.enqueue(e)
 }
 
 // recordWorkerEntries credits n entries to a worker's registry row. Lock-free:
@@ -470,15 +573,16 @@ func (s *Server) handleWorker(w http.ResponseWriter, r *http.Request) {
 	// row is this connection's registry row, resolved once at hello so the
 	// per-entry bookkeeping below is two atomic stores rather than a map
 	// lookup under a global mutex. nil until hello arrives (a pre-hello
-	// connection isn't tracked at all — see workerRow).
+	// connection isn't tracked at all — see workerRowLocked).
 	var row *workerEntry
 	defer func() {
-		s.workerUpdate(node, func(wi *workerInfo) { wi.Connected = false })
 		s.wmu.Lock()
-		// Only remove if this connection's channel is still the registered
-		// one — a reconnect for the same node may have already replaced it.
+		// A reconnect may already own the channel and registry status.
 		if s.workerConns[node] == send {
 			delete(s.workerConns, node)
+			if row != nil {
+				row.info.Connected = false
+			}
 		}
 		s.wmu.Unlock()
 		close(send)
@@ -500,14 +604,15 @@ func (s *Server) handleWorker(w http.ResponseWriter, r *http.Request) {
 				version := env.Hello.Version
 				s.log.Info("worker connected", "node", node, "version", version)
 				now := time.Now()
-				row = s.workerRow(node)
-				s.workerUpdate(node, func(wi *workerInfo) {
-					wi.Version = version
-					wi.Connected = true
-					wi.ConnectedAt = now
-					wi.LastSeen = now
-				})
 				s.wmu.Lock()
+				row = s.workerRowLocked(node)
+				if row != nil {
+					row.info.Version = version
+					row.info.Connected = true
+					row.info.CaptureLive = false // wait for this connection's first report
+					row.info.ConnectedAt = now
+					row.info.LastSeen = now
+				}
 				s.workerConns[node] = send
 				s.wmu.Unlock()
 			}
@@ -676,6 +781,9 @@ func (s *Server) handleCaptureStart(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	if s.captureStopped.Swap(false) {
+		s.resolver.kick() // enrich the first entries without waiting for a tick
+	}
 	writeJSON(w, session)
 }
 
@@ -697,41 +805,62 @@ func (s *Server) handleCaptureStop(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) captureLoop(ctx context.Context) {
-	s.capture.reconcile(ctx)
+	s.captureTick(ctx, time.Now())
 	t := time.NewTicker(5 * time.Second)
 	defer t.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-t.C:
-			s.capture.reconcile(ctx)
+		case now := <-t.C:
+			s.captureTick(ctx, now)
 		}
+	}
+}
+
+// captureTick reconciles the session, records whether capture is stopped (the
+// hub idles its k8s enrichment while it is), and ends a session nobody is
+// watching once idleTimeout has passed with no viewer activity.
+func (s *Server) captureTick(ctx context.Context, now time.Time) {
+	sess, ok := s.capture.reconcile(ctx)
+	if !ok {
+		return
+	}
+	stopped := sess.State == "stopped"
+	if s.captureStopped.Swap(stopped) && !stopped {
+		s.resolver.kick() // capture just resumed: re-list now, not in up to 20s
+	}
+	if stopped || sess.State == "stopping" || s.idleTimeout <= 0 || s.frontCount.Load() > 0 {
+		return
+	}
+	idle := now.Sub(time.Unix(0, s.lastViewer.Load()))
+	if idle < s.idleTimeout {
+		return
+	}
+	s.log.Info("stopping capture session: no viewer", "idle", idle.Round(time.Second), "idleTimeout", s.idleTimeout)
+	if _, err := s.capture.stop(ctx); err != nil {
+		s.log.Warn("idle capture stop failed", "err", err)
 	}
 }
 
 // workerUpdate applies fn to node's registry row, creating it on first sight.
 // A pre-hello connection ("unknown" node) is not tracked. This is the cold
-// path (connect/disconnect, periodic worker stats) — the per-entry counters go
+// path for periodic worker stats — the per-entry counters go
 // through workerEntry's atomics instead, see handleWorker.
 func (s *Server) workerUpdate(node string, fn func(*workerInfo)) {
-	if we := s.workerRow(node); we != nil {
-		s.wmu.Lock()
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	if we := s.workerRowLocked(node); we != nil {
 		fn(&we.info)
-		s.wmu.Unlock()
 	}
 }
 
-// workerRow returns node's registry row, creating it on first sight, or nil
-// for an untracked ("" / pre-hello "unknown") node. handleWorker resolves the
-// row once at hello and then updates its atomics directly, so the per-entry
-// path costs neither a map lookup nor wmu.
-func (s *Server) workerRow(node string) *workerEntry {
+// workerRowLocked returns or creates node's registry row under wmu. A
+// pre-hello ("unknown") or empty node is not tracked.
+func (s *Server) workerRowLocked(node string) *workerEntry {
 	if node == "" || node == "unknown" {
 		return nil
 	}
-	s.wmu.Lock()
-	defer s.wmu.Unlock()
 	we := s.workers[node]
 	if we == nil {
 		we = &workerEntry{info: workerInfo{Node: node}}
@@ -1230,15 +1359,24 @@ func (s *Server) handleEntries(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		if !validSortField(sortField) {
+		get := fieldGetter(sortField)
+		switch {
+		case sortField == "seq":
+			get = func(e *api.Entry) string { return strconv.FormatInt(e.Seq, 10) }
+		case !validSortField(sortField):
 			http.Error(w, "unknown or non-numeric sort field: "+sortField, http.StatusBadRequest)
+			return
+		}
+		pred, err = sortedEntryPredicate(r.URL.Query(), pred, sortField, desc)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
 		// The only branch that still marshals from structs: reordering needs
 		// the entries themselves, so the store's cached per-entry JSON (which
 		// the unsorted paths below splice in verbatim) can't be used here.
 		matched := s.store.recent(s.store.capacity, pred)
-		writeJSON(w, topNBySort(matched, fieldGetter(sortField), desc, limit))
+		writeJSON(w, topNBySort(matched, get, desc, limit))
 		return
 	}
 
@@ -1263,6 +1401,41 @@ func (s *Server) handleEntries(w http.ResponseWriter, r *http.Request) {
 	writeJSONArray(w, s.store.recentRaw(limit, pred))
 }
 
+// sortedEntryPredicate applies the sequence cursor to sequence-sorted pages,
+// or to elapsed-time pages as a tiebreaker for the elapsed-time cursor.
+func sortedEntryPredicate(q url.Values, pred Predicate, field string, desc bool) (Predicate, error) {
+	beforeValue := q.Get("before_elapsed_ms")
+	if field != "seq" && beforeValue == "" {
+		return pred, nil
+	}
+	if beforeValue != "" && field != "elapsedMs" {
+		return nil, fmt.Errorf("before_elapsed_ms requires sort=elapsedMs")
+	}
+	beforeSeq := q.Get("before_seq")
+	if beforeSeq == "" && field == "seq" {
+		return pred, nil
+	}
+	seq, err := strconv.ParseInt(beforeSeq, 10, 64)
+	if err != nil {
+		return nil, fmt.Errorf("invalid before_seq: %w", err)
+	}
+	if field == "seq" {
+		return func(e *api.Entry) bool {
+			return (desc && e.Seq < seq || !desc && e.Seq > seq) && pred(e)
+		}, nil
+	}
+	value, err := strconv.ParseInt(beforeValue, 10, 64)
+	if err != nil {
+		return nil, fmt.Errorf("invalid before_elapsed_ms: %w", err)
+	}
+	return func(e *api.Entry) bool {
+		if e.ElapsedMs == value {
+			return e.Seq < seq && pred(e)
+		}
+		return (desc && e.ElapsedMs < value || !desc && e.ElapsedMs > value) && pred(e)
+	}, nil
+}
+
 // sortOrder parses ?order=asc|desc for handleEntries' ?sort=, defaulting to
 // desc (the common "biggest/slowest first" case) when order is omitted.
 func sortOrder(r *http.Request) (desc bool, err error) {
@@ -1278,7 +1451,7 @@ func sortOrder(r *http.Request) (desc bool, err error) {
 
 // queryPredicate compiles the shared ?filter=&since=&until= query params into
 // one predicate. since/until accept RFC3339, unix seconds, or a relative
-// duration meaning "that long ago" (e.g. since=15m).
+// duration meaning "that long ago" (e.g. since=15m). The end is exclusive.
 func (s *Server) queryPredicate(r *http.Request) (Predicate, error) {
 	pred, err := CompileFilter(r.URL.Query().Get("filter"))
 	if err != nil {
@@ -1295,7 +1468,7 @@ func (s *Server) queryPredicate(r *http.Request) (Predicate, error) {
 		if !since.IsZero() && e.Timestamp.Before(since) {
 			return false
 		}
-		if !until.IsZero() && e.Timestamp.After(until) {
+		if !until.IsZero() && !e.Timestamp.Before(until) {
 			return false
 		}
 		return pred(e)
@@ -1320,6 +1493,10 @@ func timeRange(r *http.Request) (since, until time.Time, err error) {
 // parseTimeParam accepts RFC3339 ("2026-07-15T14:00:00Z"), unix seconds
 // ("1752588000"), or a Go duration meaning that long ago ("15m", "1h30m").
 func parseTimeParam(v string) (time.Time, error) {
+	return parseTimeParamAt(v, time.Now())
+}
+
+func parseTimeParamAt(v string, now time.Time) (time.Time, error) {
 	if t, err := time.Parse(time.RFC3339, v); err == nil {
 		return t, nil
 	}
@@ -1327,7 +1504,7 @@ func parseTimeParam(v string) (time.Time, error) {
 		return time.Unix(secs, 0), nil
 	}
 	if d, err := time.ParseDuration(v); err == nil && d > 0 {
-		return time.Now().Add(-d), nil
+		return now.Add(-d), nil
 	}
 	return time.Time{}, fmt.Errorf("want RFC3339, unix seconds, or a duration like 15m: %q", v)
 }
@@ -1341,6 +1518,17 @@ func sortedKeys[V any](m map[string]V) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+func positiveQueryInt(q url.Values, key string, fallback int) (int, error) {
+	if !q.Has(key) {
+		return fallback, nil
+	}
+	n, err := strconv.Atoi(q.Get(key))
+	if err != nil || n < 1 {
+		return 0, fmt.Errorf("invalid %s: want a positive integer", key)
+	}
+	return n, nil
 }
 
 func clampInt(n, lo, hi int) int {
@@ -1391,11 +1579,30 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unknown groupBy field: "+groupBy, http.StatusBadRequest)
 		return
 	}
-	limit := 50
-	if v := r.URL.Query().Get("limit"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil {
-			limit = clampInt(n, 1, 1000)
-		}
+	limit, err := positiveQueryInt(r.URL.Query(), "limit", 50)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	limit = min(limit, 1000)
+	sortBy := r.URL.Query().Get("sort")
+	switch sortBy {
+	case "":
+		sortBy = "count"
+	case "count", "errors", "errorRate", "p95", "p50":
+	default:
+		http.Error(w, "unknown summary sort: "+sortBy, http.StatusBadRequest)
+		return
+	}
+	desc, err := sortOrder(r)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	minCount, err := positiveQueryInt(r.URL.Query(), "minCount", 1)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
 	}
 	pred, err := s.queryPredicate(r)
 	if err != nil {
@@ -1405,11 +1612,23 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 	key := "summary:" + r.URL.RequestURI()
 	body, err := s.cachedAgg(key, func() ([]byte, error) {
 		entries := s.store.recent(s.store.capacity, pred)
-		groups := summarize(entries, groupBy)
-		if len(groups) > limit {
-			groups = groups[:limit]
+		groups := summarize(entries, groupBy, sortBy, desc)
+		mode := "fieldValue"
+		if groupBy == "workload" || groupBy == "namespace" {
+			mode = "distinctEndpoints"
 		}
-		return json.Marshal(map[string]any{"groupBy": groupBy, "total": len(entries), "groups": groups})
+		var contributions int64
+		for _, group := range groups {
+			contributions += group.Count
+		}
+		if sortBy == "errorRate" || sortBy == "p95" || sortBy == "p50" {
+			groups = slices.DeleteFunc(groups, func(g GroupSummary) bool { return g.Count < int64(minCount) })
+		}
+		return json.Marshal(summaryResponse{
+			GroupBy: groupBy, Total: len(entries), TotalContributions: contributions,
+			GroupCountMode: mode, TotalGroups: len(groups), Truncated: len(groups) > limit,
+			Groups: groups[:min(len(groups), limit)],
+		})
 	})
 	if err != nil {
 		http.Error(w, "encode summary: "+err.Error(), http.StatusInternalServerError)
@@ -1439,25 +1658,46 @@ func (s *Server) handleTimeline(w http.ResponseWriter, r *http.Request) {
 	if since.IsZero() {
 		since = until.Add(-15 * time.Minute)
 	}
-	pred, err := s.queryPredicate(r)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+	if until.Before(since) || since.Year() < 0 || until.Year() > 9999 {
+		http.Error(w, "invalid timeline range", http.StatusBadRequest)
 		return
 	}
-	entries := s.store.recent(s.store.capacity, pred)
-	writeJSON(w, map[string]any{
-		"bucketSeconds": int(bucket / time.Second),
-		"buckets":       timeline(entries, since, until, bucket),
+	pred, err := CompileFilter(r.URL.Query().Get("filter"))
+	if err != nil {
+		http.Error(w, "invalid filter: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	body, err := s.cachedAgg("timeline:"+r.URL.RequestURI(), func() ([]byte, error) {
+		entries := s.store.recent(s.store.capacity, func(e *api.Entry) bool {
+			return !e.Timestamp.Before(since) && !e.Timestamp.After(until) && pred(e)
+		})
+		buckets, seconds := timeline(entries, since, until, bucket)
+		return json.Marshal(map[string]any{"bucketSeconds": seconds, "buckets": buckets})
 	})
+	if err != nil {
+		http.Error(w, "encode timeline: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	writeCachedJSON(w, body)
 }
 
-// handleGraph serves GET /api/graph?filter=&since=&until=&focus=, aggregating
+// handleGraph serves GET /api/graph?filter=&since=&until=&focus=&limit=, aggregating
 // the buffered entries into the service call graph: one directed src→dst edge
 // per node pair with counts, error/warning totals and latency percentiles.
 // focus restricts to edges touching one service, matched against either
 // endpoint's workload, name, or namespace-qualified node label. See
 // serviceGraph (graph.go).
 func (s *Server) handleGraph(w http.ResponseWriter, r *http.Request) {
+	query := r.URL.Query()
+	limit := defaultGraphLimit
+	if v := query.Get("limit"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			http.Error(w, "limit must be an integer", http.StatusBadRequest)
+			return
+		}
+		limit = clampInt(n, 1, maxGraphLimit)
+	}
 	pred, err := s.queryPredicate(r)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
@@ -1466,7 +1706,10 @@ func (s *Server) handleGraph(w http.ResponseWriter, r *http.Request) {
 	key := "graph:" + r.URL.RequestURI()
 	body, err := s.cachedAgg(key, func() ([]byte, error) {
 		entries := s.store.recent(s.store.capacity, pred)
-		return json.Marshal(map[string]any{"edges": serviceGraph(entries, r.URL.Query().Get("focus"))})
+		edges := serviceGraph(entries, query.Get("focus"))
+		return json.Marshal(graphResponse{
+			Edges: edges[:min(len(edges), limit)], TotalEdges: len(edges), Truncated: len(edges) > limit,
+		})
 	})
 	if err != nil {
 		http.Error(w, "encode graph: "+err.Error(), http.StatusInternalServerError)
@@ -1508,7 +1751,16 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 		metric("k8shark_hub_export_dropped_total", "counter",
 			"Entries/batches dropped by the export sink (full buffer or failed delivery).",
 			strconv.FormatUint(s.exporter.drops(), 10))
+		if s.exporter.filePath != "" {
+			disabled := "0"
+			if s.exporter.fileDisabled.Load() {
+				disabled = "1"
+			}
+			metric("k8shark_hub_export_file_disabled", "gauge",
+				"Whether an error disabled the configured file export backend.", disabled)
+		}
 	}
+	s.appSec.writeMetrics(&b)
 	metric("k8shark_hub_entries_per_sec", "gauge",
 		"Entries ingested per second, trailing 5s window.", strconv.FormatFloat(st.EntriesPerSec, 'f', -1, 64))
 	metric("k8shark_hub_buffer_entries", "gauge",
@@ -1522,6 +1774,9 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	metric("k8shark_hub_buffer_bytes_budget", "gauge", "Serialized JSON byte retention budget (not process RSS).", strconv.FormatInt(budget, 10))
 	metric("k8shark_hub_k8s_enrich_failures_total", "counter",
 		"Failed k8s enrichment refresh cycles (e.g. broken RBAC).", strconv.FormatInt(s.resolver.failures(), 10))
+	if s.isolation != nil {
+		s.isolation.writeMetrics(&b)
+	}
 
 	if len(st.ByProtocol) > 0 {
 		fmt.Fprintf(&b, "# HELP k8shark_hub_entries_by_protocol_total Entries ingested, by protocol.\n")
@@ -1560,6 +1815,15 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 				v = 1
 			}
 			fmt.Fprintf(&b, "k8shark_worker_connected{node=%q} %d\n", wi.Node, v)
+		}
+		fmt.Fprintf(&b, "# HELP k8shark_worker_capture_live Whether a connected worker reports active packet capture.\n")
+		fmt.Fprintf(&b, "# TYPE k8shark_worker_capture_live gauge\n")
+		for _, wi := range workers {
+			v := 0
+			if wi.Connected && wi.CaptureLive {
+				v = 1
+			}
+			fmt.Fprintf(&b, "k8shark_worker_capture_live{node=%q} %d\n", wi.Node, v)
 		}
 		fmt.Fprintf(&b, "# HELP k8shark_worker_ring_drops_total AF_PACKET kernel ring packets dropped before userspace saw them.\n")
 		fmt.Fprintf(&b, "# TYPE k8shark_worker_ring_drops_total counter\n")
@@ -1771,6 +2035,23 @@ func (s *Server) withAuth(h http.Handler) http.Handler {
 	})
 }
 
+// warnIfUnauthenticated makes an open hub loud at startup (SEC-11): a direct
+// `helm install` (unlike `k8shark tap`) sets no token, and an Info-level
+// auth=false is easy to miss. /metrics is never authenticated, so it isn't
+// covered by any token and is called out separately.
+func (s *Server) warnIfUnauthenticated() {
+	if s.apiToken == "" && s.workerToken == "" && s.adminToken == "" {
+		s.log.Warn("hub API is UNAUTHENTICATED: anyone who can reach this port can read all captured traffic " +
+			"(/api, /ws), inject entries (/ws/worker) and start/pause capture. Set --api-token " +
+			"(Helm: hub.apiToken, or install via `k8shark tap`, which generates one) and/or enable networkPolicy.")
+		return
+	}
+	if s.apiToken == "" {
+		s.log.Warn("hub reads are UNAUTHENTICATED: no --api-token, so /api GETs and the front /ws stay open " +
+			"even though a worker/admin token is set")
+	}
+}
+
 // acceptedTokens returns the token values granting access to this request, or
 // nil for open access. Classes:
 //   - /ws/worker (entry injection): the worker token alone when set — a read
@@ -1884,6 +2165,32 @@ func (s *Server) withCORS(h http.Handler) http.Handler {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
+		if crossSiteMutation(r, s.originAllowed) {
+			http.Error(w, "cross-origin request refused", http.StatusForbidden)
+			return
+		}
 		h.ServeHTTP(w, r)
 	})
+}
+
+// crossSiteMutation reports a state-changing /api call (anything but
+// GET/HEAD/OPTIONS) sent by a browser on behalf of another site (SEC-12).
+// CORS headers only stop a page from READING a response: a "simple"
+// cross-origin POST (text/plain, no preflight) still executes, so without a
+// token any page open in the operator's browser during a port-forward could
+// pause or start capture cluster-wide. Browsers always attach Origin to a
+// cross-origin POST; Sec-Fetch-Site covers the rare ones that send
+// "Origin: null" or none at all. Non-browser clients (curl, MCP) send
+// neither and pass.
+func crossSiteMutation(r *http.Request, originAllowed func(*http.Request) bool) bool {
+	if r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodOptions {
+		return false
+	}
+	if !strings.HasPrefix(r.URL.Path, "/api/") {
+		return false
+	}
+	if r.Header.Get("Origin") != "" {
+		return !originAllowed(r)
+	}
+	return r.Header.Get("Sec-Fetch-Site") == "cross-site"
 }

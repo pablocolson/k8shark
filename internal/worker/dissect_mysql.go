@@ -72,7 +72,7 @@ const clientSSLCapability = 0x00000800
 // consumeMySQLID dissects one direction of a MySQL connection. isRequest means
 // client -> server (commands); the other direction carries server replies.
 func (p *pipeline) consumeMySQLID(c connID, r io.Reader, isRequest bool) {
-	r, cr := p.capture(r)
+	r, cr := p.capture(r, p.rawScrubberFor(api.ProtocolMySQL, isRequest))
 	br := bufio.NewReader(r)
 	key := c.key()
 	if isRequest {
@@ -80,7 +80,7 @@ func (p *pipeline) consumeMySQLID(c connID, r io.Reader, isRequest bool) {
 		p.mysqlRequests(br, cr, key, src, dst)
 		return
 	}
-	p.mysqlResponses(br, cr, key)
+	p.mysqlResponses(br, cr, c.responseFlow(api.ProtocolMySQL))
 }
 
 // readMySQLHeader reads the 4-byte packet header, returning the payload length
@@ -186,7 +186,7 @@ func (p *pipeline) mysqlRequests(br *bufio.Reader, cr *capReader, key string, sr
 	}
 }
 
-func (p *pipeline) mysqlResponses(br *bufio.Reader, cr *capReader, key string) {
+func (p *pipeline) mysqlResponses(br *bufio.Reader, cr *capReader, flow responseFlow) {
 	firstPacket, inHandshake := true, false
 	for {
 		length, seq, err := readMySQLHeader(br)
@@ -221,18 +221,34 @@ func (p *pipeline) mysqlResponses(br *bufio.Reader, cr *capReader, key string) {
 		switch payload[0] {
 		case mysqlERR:
 			code, msg := parseMySQLErr(payload)
-			p.completeResponse(key, api.Payload{
+			p.completeResponse(flow, api.Payload{
 				Summary: mysqlErrSummary(code, msg),
 				Raw:     rawOf(cr),
 				MySQL:   &api.MySQLDetail{ErrorCode: code, ErrorMessage: msg},
 			}, 0, "error", time.Time{})
 		case mysqlOK:
+			if nparams, ncols, ok := p.mysqlPrepareOK(flow.key, payload); ok {
+				// COM_STMT_PREPARE_OK is followed by param and column definition
+				// blocks the FIFO must not read as fresh responses (DIS-13).
+				// Complete first so the entry doesn't wait on the next packet.
+				p.completeResponse(flow, api.Payload{
+					Summary: "PREPARED (" + strconv.Itoa(nparams) + " params, " + strconv.Itoa(ncols) + " columns)",
+					Raw:     rawOf(cr),
+				}, 0, "success", time.Time{})
+				if err := skipMySQLDefinitions(br, nparams); err != nil {
+					return
+				}
+				if err := skipMySQLDefinitions(br, ncols); err != nil {
+					return
+				}
+				continue
+			}
 			rows := mysqlOKRows(payload)
 			summary := "OK"
 			if rows > 0 {
 				summary = "OK (" + strconv.Itoa(rows) + " rows affected)"
 			}
-			p.completeResponse(key, api.Payload{
+			p.completeResponse(flow, api.Payload{
 				Summary:  summary,
 				RowCount: rows,
 				Raw:      rawOf(cr),
@@ -241,7 +257,7 @@ func (p *pipeline) mysqlResponses(br *bufio.Reader, cr *capReader, key string) {
 			// Result set: the first packet is a length-encoded column count,
 			// followed by column definitions, an optional EOF, then the rows.
 			rows, err := readMySQLResultSet(br, payload)
-			p.completeResponse(key, api.Payload{
+			p.completeResponse(flow, api.Payload{
 				Summary:  strconv.Itoa(rows) + " rows",
 				RowCount: rows,
 				Raw:      rawOf(cr),
@@ -251,6 +267,52 @@ func (p *pipeline) mysqlResponses(br *bufio.Reader, cr *capReader, key string) {
 			}
 		}
 	}
+}
+
+// mysqlPrepareOK recognizes a COM_STMT_PREPARE_OK reply: 0x00, stmt id (4),
+// num_columns (2), num_params (2), a 0x00 filler and warnings (2), plus an
+// optional metadata_follows byte — 12 or 13 bytes. A plain OK can take that
+// shape too, so the pending request decides when it's known; the layout alone
+// only decides when the request hasn't been enqueued yet.
+func (p *pipeline) mysqlPrepareOK(key string, payload []byte) (nparams, ncols int, ok bool) {
+	if len(payload) < 12 || len(payload) > 13 || payload[9] != 0 {
+		return 0, 0, false
+	}
+	if req, found := p.peekPendingRequest(key); found && (req.MySQL == nil || req.MySQL.Command != "COM_STMT_PREPARE") {
+		return 0, 0, false
+	}
+	ncols = int(binary.LittleEndian.Uint16(payload[5:7]))
+	nparams = int(binary.LittleEndian.Uint16(payload[7:9]))
+	if ncols > mysqlMaxColumns || nparams > mysqlMaxColumns {
+		return 0, 0, false
+	}
+	return nparams, ncols, true
+}
+
+// skipMySQLDefinitions discards n column/param definition packets and, on a
+// legacy (pre-CLIENT_DEPRECATE_EOF) server, the EOF packet closing the block.
+// The EOF is detected by peeking so a modern server's next reply isn't eaten.
+func skipMySQLDefinitions(br *bufio.Reader, n int) error {
+	if n == 0 {
+		return nil
+	}
+	for i := 0; i < n; i++ {
+		length, _, err := readMySQLHeader(br)
+		if err != nil {
+			return err
+		}
+		if err := discardN(br, length); err != nil {
+			return err
+		}
+	}
+	hdr, err := br.Peek(5)
+	if err != nil {
+		return err
+	}
+	if length := int(hdr[0]) | int(hdr[1])<<8 | int(hdr[2])<<16; hdr[4] == mysqlEOF && length == 5 {
+		return discardN(br, 4+length)
+	}
+	return nil
 }
 
 // readMySQLResultSet consumes a text-protocol result set given its already-read

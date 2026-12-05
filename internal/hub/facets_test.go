@@ -6,6 +6,8 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
+	"sync"
 	"testing"
 
 	"github.com/pablocolson/k8shark/pkg/api"
@@ -188,6 +190,10 @@ func TestFacetObserveCountsMatchFullScan(t *testing.T) {
 		{Protocol: api.ProtocolDNS,
 			Request:  api.Payload{DNS: &api.DNSDetail{Questions: []api.DNSQuestion{{Name: "x", Type: "A"}}}},
 			Response: api.Payload{DNS: &api.DNSDetail{Rcode: "NOERROR", Authoritative: true}}},
+		{Protocol: api.ProtocolCilium, Policy: &api.PolicyVerdict{
+			Verdict: "DROPPED", Direction: "ingress", DropReason: "POLICY_DENIED", MatchType: "L3_L4",
+			DeniedBy: []api.PolicyRef{{Namespace: "shop", Name: "deny"}},
+		}},
 	}
 
 	f := newFacetIndex()
@@ -217,6 +223,33 @@ func TestFacetObserveCountsMatchFullScan(t *testing.T) {
 				t.Errorf("field %q value %q: observed %d, want %d", name, v, fc.counts[v], c)
 			}
 		}
+	}
+}
+
+func TestFacetReadersWhileObserving(t *testing.T) {
+	f := newFacetIndex()
+	e := entryWithNamespace("shop")
+	e.Request.Headers = map[string]string{"host": "api"}
+	const observations = 100
+	var wg sync.WaitGroup
+	for _, read := range []func(){
+		func() { f.values("dst.namespace", "sh", 10) },
+		func() { f.snapshot() },
+		func() { f.headerFieldNames() },
+		func() { f.observe(e) },
+	} {
+		wg.Go(func() {
+			for range observations {
+				read()
+			}
+		})
+	}
+	wg.Wait()
+	if got := f.snapshot()["dst.namespace"]; !slices.Equal(got, []FieldValue{{Value: "shop", Count: observations}}) {
+		t.Fatalf("snapshot counts = %v, want shop with count %d", got, observations)
+	}
+	if req, _ := f.headerFieldNames(); !slices.Equal(req, []string{"host"}) {
+		t.Fatalf("request headers = %v, want [host]", req)
 	}
 }
 

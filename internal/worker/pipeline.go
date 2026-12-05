@@ -7,6 +7,7 @@ import (
 	"compress/gzip"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -48,22 +49,16 @@ type pipeline struct {
 
 	seq atomic.Uint64
 
-	mu    sync.Mutex
-	conns map[string]*connState    // request/response pairing, keyed by canonical conn
-	dns   map[string]*dnsPending   // DNS query pairing, keyed by client+message-id
-	mongo map[string]*mongoPending // MongoDB pairing, keyed by conn+requestID (see dissect_mongo.go)
-	kafka map[string]*kafkaPending // Kafka pairing, keyed by conn+correlationID (see dissect_kafka.go)
+	mu         sync.Mutex
+	conns      map[string]*connState // request/response pairing, keyed by canonical conn
+	dns        map[dnsPairKey]*dnsPending
+	mongo      map[string]*mongoPending // MongoDB pairing, keyed by conn+requestID (see dissect_mongo.go)
+	kafka      map[string]*kafkaPending // Kafka pairing, keyed by conn+correlationID (see dissect_kafka.go)
+	maxPending int                      // per-map cap, set before capture starts
 
-	// afPacketStreams counts the live AF_PACKET stream directions per
-	// connection key (guarded by mu). It is the explicit "which capture path
-	// fed this connection" switch completeResponse consults before deciding to
-	// sleep waiting for a request that hasn't been enqueued yet — see
-	// completeResponsePairRetries. consumeStream, the single AF_PACKET TCP
-	// entry point, registers here; the eBPF TLS path (tls_pipeline.go) never
-	// does, so it keeps the retry behaviour its goroutine race needs. Anything
-	// unregistered therefore defaults to the old, conservative waiting
-	// behaviour.
-	afPacketStreams map[string]int
+	// Live dissectors keep a pairing quarantine even if the bounded pending
+	// map evicts the connection. AF_PACKET directions also suppress TLS retries.
+	pairingStreams map[string]*pairingStream
 
 	flowMu sync.Mutex
 	flows  map[string]*flowState // generic L4 flow accounting, keyed by canonical conn
@@ -101,22 +96,23 @@ type pipeline struct {
 
 func newPipeline(s *sink, node, nodeIP string, log *slog.Logger) *pipeline {
 	return &pipeline{
-		sink:            s,
-		node:            node,
-		nodeIP:          nodeIP,
-		log:             log,
-		conns:           map[string]*connState{},
-		dns:             map[string]*dnsPending{},
-		mongo:           map[string]*mongoPending{},
-		kafka:           map[string]*kafkaPending{},
-		flows:           map[string]*flowState{},
-		afPacketStreams: map[string]int{},
-		respPorts:       map[int]api.Protocol{redisPort: api.ProtocolRedis},
-		amqpPorts:       map[int]bool{amqpPort: true},
-		captureBodies:   true,
-		bodyCap:         config.DefaultBodyCaptureBytes,
-		rawCap:          config.DefaultRawCaptureBytes,
-		headerHexCap:    config.DefaultHeaderHexBytes,
+		sink:           s,
+		node:           node,
+		nodeIP:         nodeIP,
+		log:            log,
+		conns:          map[string]*connState{},
+		dns:            map[dnsPairKey]*dnsPending{},
+		mongo:          map[string]*mongoPending{},
+		kafka:          map[string]*kafkaPending{},
+		maxPending:     defaultMaxPending,
+		flows:          map[string]*flowState{},
+		pairingStreams: map[string]*pairingStream{},
+		respPorts:      map[int]api.Protocol{redisPort: api.ProtocolRedis},
+		amqpPorts:      map[int]bool{amqpPort: true},
+		captureBodies:  true,
+		bodyCap:        config.DefaultBodyCaptureBytes,
+		rawCap:         config.DefaultRawCaptureBytes,
+		headerHexCap:   config.DefaultHeaderHexBytes,
 	}
 }
 
@@ -142,7 +138,13 @@ func (p *pipeline) applyCaptureOpts(opts Options) {
 // HTTP/1.x, RESP and the Postgres protocol are all request-ordered per
 // connection, so FIFO pairing is correct.
 type connState struct {
-	reqs []*pendingReq
+	reqs     []*pendingReq
+	unsynced string
+}
+
+type pairingStream struct {
+	refs, afPacket int
+	unsynced       string
 }
 
 type pendingReq struct {
@@ -159,8 +161,9 @@ type pendingReq struct {
 	// this slot was still unfilled is parked here for the request goroutine to
 	// emit. Both fields are guarded by pipeline.mu — the request goroutine
 	// writes them, the response goroutine reads/writes them.
-	filled bool
-	resp   *pendingResp
+	filled         bool
+	resp           *pendingResp
+	unpairedReason string
 }
 
 // pendingResp is a response that reached completeResponse before its own
@@ -173,11 +176,15 @@ type pendingResp struct {
 	firstByte  time.Time
 }
 
-// reqBacklogCap bounds the per-connection pending-request queue. FIFO pairing
-// (see completeResponse) means a connection whose responses are never seen — or
-// that desynced after a missed response — would otherwise grow this slice
-// without limit; on overflow the oldest pending request is dropped.
+// reqBacklogCap bounds the per-connection pending-request queue.
 const reqBacklogCap = 1024
+
+const (
+	pairingBacklog   = "request backlog overflow"
+	pairingExpired   = "pending request expired"
+	pairingEvicted   = "pending connection evicted"
+	pairingNoRequest = "no request observed"
+)
 
 // enqueueRequest records a request awaiting its response and flags the
 // connection as L7-dissected.
@@ -230,7 +237,7 @@ func (p *pipeline) reserveRequest(key string, proto api.Protocol, req api.Payloa
 // knowable once the body has been read, and returns the response that arrived
 // in the meantime, if any — completeResponse already popped the request in that
 // case, so the caller owns pr outright and must emit the pair itself.
-func (p *pipeline) fillRequest(pr *pendingReq, body string, truncated bool, size int, raw *api.RawView) *pendingResp {
+func (p *pipeline) fillRequest(key string, pr *pendingReq, body string, truncated bool, size int, raw *api.RawView) *pendingResp {
 	p.mu.Lock()
 	pr.req.Body = body
 	pr.req.Truncated = truncated
@@ -239,7 +246,11 @@ func (p *pipeline) fillRequest(pr *pendingReq, body string, truncated bool, size
 	pr.filled = true
 	resp := pr.resp
 	pr.resp = nil
+	reason := pr.unpairedReason
 	p.mu.Unlock()
+	if reason != "" {
+		p.emitUnpairedRequest(pr, reason, p.snapshotL4(key))
+	}
 	return resp
 }
 
@@ -247,6 +258,11 @@ func (p *pipeline) fillRequest(pr *pendingReq, body string, truncated bool, size
 // backlog and the map itself.
 func (p *pipeline) appendPending(key string, pr *pendingReq) {
 	p.mu.Lock()
+	if reason := p.unsyncedLocked(key); reason != "" {
+		p.mu.Unlock()
+		p.emitUnpairedRequests(key, []*pendingReq{pr}, reason)
+		return
+	}
 	cs := p.conns[key]
 	if cs == nil {
 		cs = &connState{}
@@ -260,10 +276,45 @@ func (p *pipeline) appendPending(key string, pr *pendingReq) {
 	}
 	cs.reqs = append(cs.reqs, pr)
 	if len(cs.reqs) > reqBacklogCap {
-		cs.reqs = cs.reqs[1:] // drop the oldest pending request to bound growth
+		retired := p.invalidatePairingLocked(key, cs, pairingBacklog)
+		p.mu.Unlock()
+		p.emitUnpairedRequests(key, retired, pairingBacklog)
+		return
 	}
-	evictOverCapLocked(p.conns, maxPending, nil)
+	if len(p.conns) > p.maxPending {
+		for evictedKey, evicted := range p.conns {
+			retired := p.invalidatePairingLocked(evictedKey, evicted, pairingEvicted)
+			delete(p.conns, evictedKey)
+			p.mu.Unlock()
+			p.emitUnpairedRequests(evictedKey, retired, pairingEvicted)
+			return
+		}
+	}
 	p.mu.Unlock()
+}
+
+func (p *pipeline) unsyncedLocked(key string) string {
+	if stream := p.pairingStreams[key]; stream != nil && stream.unsynced != "" {
+		return stream.unsynced
+	}
+	if cs := p.conns[key]; cs != nil {
+		return cs.unsynced
+	}
+	return ""
+}
+
+// No protocol-independent way exists to tell which reply comes after a hole.
+// Retire the entire queue and keep its capture stream unpaired until it ends.
+func (p *pipeline) invalidatePairingLocked(key string, cs *connState, reason string) []*pendingReq {
+	retired := cs.reqs
+	cs.reqs = nil
+	if stream := p.pairingStreams[key]; stream != nil {
+		stream.unsynced = reason
+		delete(p.conns, key)
+	} else {
+		cs.unsynced = reason
+	}
+	return retired
 }
 
 // completeResponsePairRetries/Delay bound how long completeResponse waits for
@@ -276,7 +327,7 @@ func (p *pipeline) appendPending(key string, pr *pendingReq) {
 // that race.
 //
 // It is applied ONLY to connections that are not known to be AF_PACKET-fed
-// (see pipeline.afPacketStreams), for two independent reasons.
+// (see pipeline.pairingStreams), for two independent reasons.
 //
 // First, waiting there does not work. The one genuine ordering hazard on
 // AF_PACKET — the response direction overtaking a request goroutine that is
@@ -294,31 +345,36 @@ func (p *pipeline) appendPending(key string, pr *pendingReq) {
 // at ~125 messages/second, and because the sleeping goroutine is the one
 // draining a tcpassembly ReaderStream, that back-pressure propagates into the
 // reassembler and shows up as page exhaustion and silently truncated streams —
-// a far worse failure than dropping the unpairable response the wait was never
+// a far worse failure than marking the unpairable response the wait was never
 // going to find anyway.
 const (
 	completeResponsePairRetries = 4
 	completeResponsePairDelay   = 2 * time.Millisecond
 )
 
-// addAFPacketStream / removeAFPacketStream bracket one AF_PACKET stream
-// direction, marking its connection as fed by a capture path whose pending
-// requests are ordered by real network causality (see
-// completeResponsePairRetries). Both directions of a connection register under
-// the same key, hence the refcount: the entry must survive until the last
-// direction's goroutine has exited.
-func (p *pipeline) addAFPacketStream(key string) {
+func (p *pipeline) addPairingStream(key string, afPacket bool) {
 	p.mu.Lock()
-	p.afPacketStreams[key]++
+	stream := p.pairingStreams[key]
+	if stream == nil {
+		stream = &pairingStream{}
+		p.pairingStreams[key] = stream
+	}
+	stream.refs++
+	if afPacket {
+		stream.afPacket++
+	}
 	p.mu.Unlock()
 }
 
-func (p *pipeline) removeAFPacketStream(key string) {
+func (p *pipeline) removePairingStream(key string, afPacket bool) {
 	p.mu.Lock()
-	if n := p.afPacketStreams[key] - 1; n > 0 {
-		p.afPacketStreams[key] = n
-	} else {
-		delete(p.afPacketStreams, key)
+	stream := p.pairingStreams[key]
+	stream.refs--
+	if afPacket {
+		stream.afPacket--
+	}
+	if stream.refs == 0 {
+		delete(p.pairingStreams, key)
 	}
 	p.mu.Unlock()
 }
@@ -328,13 +384,29 @@ func (p *pipeline) removeAFPacketStream(key string) {
 // full response is parsed). Returns "" if there is no pending request yet
 // (e.g. capture started mid-response), in which case http.ReadResponse falls
 // back to its nil-request/GET behavior, matching prior behavior.
-func (p *pipeline) peekPendingMethod(key string) string {
+func (p *pipeline) peekPendingMethod(key string) (method string, unsynced bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.unsyncedLocked(key) != "" {
+		return "", true
+	}
+	if cs := p.conns[key]; cs != nil && len(cs.reqs) > 0 {
+		return cs.reqs[0].req.Method, false
+	}
+	return "", false
+}
+
+// peekPendingRequest returns a copy of the oldest pending request's payload on
+// key without consuming it, for dissectors whose response framing depends on
+// what was asked (a MySQL COM_STMT_PREPARE reply, a Postgres simple query
+// spanning several statements). ok=false when nothing is pending yet.
+func (p *pipeline) peekPendingRequest(key string) (req api.Payload, ok bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if cs := p.conns[key]; cs != nil && len(cs.reqs) > 0 {
-		return cs.reqs[0].req.Method
+		return cs.reqs[0].req, true
 	}
-	return ""
+	return api.Payload{}, false
 }
 
 // isInterimStatus reports whether code is a 1xx informational response (100
@@ -348,23 +420,27 @@ func isInterimStatus(code int) bool {
 // completeResponse pairs a response with the oldest pending request on the same
 // connection and emits the finished entry.
 //
-// Known limitation: pairing is strict head-of-line FIFO with no request-id
-// correlation, so a single missed response (capture started mid-response, a
-// dropped segment, a dissector that failed to emit) shifts every subsequent
-// response onto the wrong request for the rest of the connection, with no way
-// to resync. The protocols dissected here are all strictly request-ordered per
-// connection, so in the common lossless case FIFO is exact.
+// FIFO is exact for these protocols in lossless capture. Detected holes in
+// the request queue disable pairing; undetected wire or dissector loss can
+// still shift the queue.
 //
 // firstByteTime is when the response's first byte was observed on the wire
 // (used only to fill HTTPDetail.TTFBMs); pass the zero time.Time for
 // protocols that don't populate resp.HTTP.
-func (p *pipeline) completeResponse(key string, resp api.Payload, statusCode int, status string, firstByteTime time.Time) {
+func (p *pipeline) completeResponse(flow responseFlow, resp api.Payload, statusCode int, status string, firstByteTime time.Time) {
+	key := flow.key
 	var pr *pendingReq
 	for attempt := 0; ; attempt++ {
 		p.mu.Lock()
+		if reason := p.unsyncedLocked(key); reason != "" {
+			p.mu.Unlock()
+			p.emitUnpairedResponse(flow, resp, statusCode, status, firstByteTime, reason)
+			return
+		}
 		cs := p.conns[key]
 		if cs != nil && len(cs.reqs) > 0 {
 			pr = cs.reqs[0]
+			cs.reqs[0] = nil
 			cs.reqs = cs.reqs[1:]
 			if !pr.filled {
 				// The request goroutine reserved this slot but is still reading
@@ -384,15 +460,57 @@ func (p *pipeline) completeResponse(key string, resp api.Payload, statusCode int
 		// Nothing pending. Whether that is a race worth waiting out or just an
 		// unpairable response depends on which capture path fed this connection
 		// — read under the same lock we already hold.
-		waitForPair := p.afPacketStreams[key] == 0
+		stream := p.pairingStreams[key]
+		waitForPair := stream == nil || stream.afPacket == 0
 		p.mu.Unlock()
 		if !waitForPair || attempt >= completeResponsePairRetries {
-			return // no request to pair with (capture started mid-connection)
+			p.emitUnpairedResponse(flow, resp, statusCode, status, firstByteTime, pairingNoRequest)
+			return
 		}
 		time.Sleep(completeResponsePairDelay)
 	}
 
 	p.emitPair(key, pr, resp, statusCode, status, firstByteTime)
+}
+
+func (p *pipeline) emitUnpairedRequests(key string, reqs []*pendingReq, reason string) {
+	if len(reqs) == 0 {
+		return
+	}
+	l4 := p.snapshotL4(key)
+	for _, pr := range reqs {
+		p.mu.Lock()
+		if !pr.filled {
+			// The HTTP reader still owns the body; let it emit when ready.
+			pr.unpairedReason = reason
+			p.mu.Unlock()
+			continue
+		}
+		p.mu.Unlock()
+		p.emitUnpairedRequest(pr, reason, l4)
+	}
+}
+
+func (p *pipeline) emitUnpairedRequest(pr *pendingReq, reason string, l4 *api.L4Info) {
+	p.sink.emit(&api.Entry{
+		ID: p.node + "-" + strconv.FormatUint(p.seq.Add(1), 36), Protocol: pr.protocol,
+		Timestamp: pr.ts, Node: p.node, NodeIP: p.nodeIP,
+		Source: pr.src, Destination: pr.dst, Request: pr.req, Status: "warning",
+		Pairing: api.PairingUnpairedRequest, PairingReason: reason,
+		TraceID: correlationID(pr.req.Headers), L4: l4,
+	})
+}
+
+func (p *pipeline) emitUnpairedResponse(flow responseFlow, resp api.Payload, code int, status string, ts time.Time, reason string) {
+	if ts.IsZero() {
+		ts = time.Now()
+	}
+	p.sink.emit(&api.Entry{
+		ID: p.node + "-" + strconv.FormatUint(p.seq.Add(1), 36), Protocol: flow.protocol,
+		Timestamp: ts, Node: p.node, NodeIP: p.nodeIP,
+		Source: flow.client, Destination: flow.server, Response: resp, StatusCode: code, Status: status,
+		Pairing: api.PairingUnpairedResponse, PairingReason: reason, L4: p.snapshotL4(flow.key),
+	})
 }
 
 // emitPair builds and emits the finished entry for an already-paired
@@ -486,8 +604,8 @@ func (p *pipeline) consumeStream(netFlow, transport gopacket.Flow, r io.Reader) 
 	// Registered for as long as this direction is being read: it tells
 	// completeResponse that an empty pending queue on this connection is a real
 	// answer, not the eBPF TLS scheduling race, so it must not sleep on it.
-	p.addAFPacketStream(key)
-	defer p.removeAFPacketStream(key)
+	p.addPairingStream(key, true)
+	defer p.removePairingStream(key, true)
 	// A parser can stop before EOF (e.g. malformed HTTP). Keep acknowledging
 	// the underlying reassembler, including after DataLost, so one bad flow
 	// cannot block capture of every other connection.
@@ -640,7 +758,7 @@ func (p *pipeline) consumeHTTP(netFlow, transport gopacket.Flow, r io.Reader) {
 // hybrid capture layer: decrypted HTTPS lands in the exact same dissector as
 // plaintext HTTP.
 func (p *pipeline) consumeHTTPID(c connID, r io.Reader) {
-	r, cr := p.capture(r)
+	r, cr := p.capture(r, p.rawScrubberFor(api.ProtocolHTTP, true))
 	br := bufio.NewReader(r)
 	peek, err := br.Peek(5)
 	if err != nil {
@@ -651,6 +769,7 @@ func (p *pipeline) consumeHTTPID(c connID, r io.Reader) {
 
 	if string(peek) == "HTTP/" {
 		// Server -> client: a stream of responses.
+		flow := c.responseFlow(api.ProtocolHTTP)
 		for {
 			// Peek(1) blocks until the response's first byte is actually on
 			// the wire without consuming it, so this timestamp reflects
@@ -665,7 +784,7 @@ func (p *pipeline) consumeHTTPID(c connID, r io.Reader) {
 			// non-zero) Content-Length when told the request method — a nil
 			// req defaults to "a body may follow", which desyncs the rest of
 			// the connection onto the wrong request/response pairs.
-			method := p.peekPendingMethod(key)
+			method, unsynced := p.peekPendingMethod(key)
 			resp, err := http.ReadResponse(br, &http.Request{Method: method})
 			if err != nil {
 				return
@@ -689,7 +808,7 @@ func (p *pipeline) consumeHTTPID(c connID, r io.Reader) {
 				// hand that same br straight to the frame parser instead of
 				// looping back into http.ReadResponse (which would misparse the
 				// frames and abandon the connection — the bug this fixes).
-				p.completeResponse(key, api.Payload{
+				p.completeResponse(flow, api.Payload{
 					StatusCode: resp.StatusCode,
 					Headers:    p.flattenHeaders(resp.Header),
 					Raw:        rawOf(cr),
@@ -703,10 +822,18 @@ func (p *pipeline) consumeHTTPID(c connID, r io.Reader) {
 				p.consumeWSFrames(br, srv, cli)
 				return
 			}
-			body, truncated, full := p.drainBody(resp.Body)
-			body, truncated = decompressBody(body, truncated, resp.Header.Get("Content-Encoding"), p.bodyCap)
+			// Without the method, a HEAD response can appear to have a
+			// body even if the next bytes belong to another response.
+			ambiguousBody := unsynced && resp.Body != http.NoBody
+			var body string
+			var full int
+			truncated := ambiguousBody
+			if !ambiguousBody {
+				body, truncated, full = p.drainBody(resp.Body)
+				body, truncated = decompressBody(body, truncated, resp.Header.Get("Content-Encoding"), p.bodyCap)
+			}
 			ct := resp.Header.Get("Content-Type")
-			p.completeResponse(key, api.Payload{
+			p.completeResponse(flow, api.Payload{
 				StatusCode:  resp.StatusCode,
 				Headers:     p.flattenHeaders(resp.Header),
 				Body:        safeBody(body),
@@ -717,6 +844,9 @@ func (p *pipeline) consumeHTTPID(c connID, r io.Reader) {
 				HTTP:        &api.HTTPDetail{Version: resp.Proto, ContentType: ct},
 				Summary:     strconv.Itoa(resp.StatusCode) + " " + http.StatusText(resp.StatusCode),
 			}, resp.StatusCode, classifyHTTP(resp.StatusCode), firstByte)
+			if ambiguousBody {
+				return
+			}
 		}
 	}
 	// Client -> server: a stream of requests.
@@ -759,7 +889,7 @@ func (p *pipeline) consumeHTTPID(c connID, r io.Reader) {
 		body, truncated = decompressBody(body, truncated, req.Header.Get("Content-Encoding"), p.bodyCap)
 		// rawOf is read here rather than at reserve time so the Raw view still
 		// covers the body bytes the tee saw while draining.
-		if resp := p.fillRequest(pr, safeBody(body), truncated, full, rawOf(cr)); resp != nil {
+		if resp := p.fillRequest(key, pr, safeBody(body), truncated, full, rawOf(cr)); resp != nil {
 			// The response beat us to it and was parked on the pending request;
 			// completeResponse already popped it, so emitting is now our job.
 			p.emitPair(key, pr, resp.payload, resp.statusCode, resp.status, resp.firstByte)
@@ -987,13 +1117,68 @@ func wsOpcodeName(op byte) string {
 
 // --- DNS over UDP -----------------------------------------------------------
 
+type dnsPairKey struct {
+	clientIP, serverIP     string
+	clientPort, serverPort int
+	transport              string
+	id                     uint16
+}
+
+func dnsKey(client, server api.Endpoint, transport string, id uint16) dnsPairKey {
+	return dnsPairKey{client.IP, server.IP, client.Port, server.Port, transport, id}
+}
+
 type dnsPending struct {
-	question  string
-	questions []api.DNSQuestion
-	id        int
-	src, dst  api.Endpoint
-	ts        time.Time
-	raw       *api.RawView
+	req             api.Payload
+	questions       []dnsQuestion
+	src, dst        api.Endpoint
+	ts              time.Time
+	requireQuestion bool
+}
+
+type dnsQuestion struct {
+	name  string
+	typ   layers.DNSType
+	class layers.DNSClass
+}
+
+// DNS folds ASCII letters only; other octets in labels are significant.
+func dnsNameEqual(a string, b []byte) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	fold := func(c byte) byte {
+		if c >= 'A' && c <= 'Z' {
+			return c + ('a' - 'A')
+		}
+		return c
+	}
+	for i := range b {
+		if fold(a[i]) != fold(b[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func dnsQuestionsMatch(want []dnsQuestion, got []layers.DNSQuestion) bool {
+	if len(want) != len(got) {
+		return false
+	}
+	for i, q := range got {
+		if want[i].typ != q.Type || want[i].class != q.Class || !dnsNameEqual(want[i].name, q.Name) {
+			return false
+		}
+	}
+	return true
+}
+
+func dnsWireQuestions(qs []layers.DNSQuestion) []dnsQuestion {
+	out := make([]dnsQuestion, len(qs))
+	for i, q := range qs {
+		out[i] = dnsQuestion{name: string(q.Name), typ: q.Type, class: q.Class}
+	}
+	return out
 }
 
 // handleDNS processes a single UDP packet that carries a DNS layer. raw is
@@ -1007,48 +1192,69 @@ func (p *pipeline) handleDNS(netFlow gopacket.Flow, udp *layers.UDP, dns *layers
 		p.dnsQuery(
 			api.Endpoint{IP: srcIP, Port: int(udp.SrcPort)},
 			api.Endpoint{IP: dstIP, Port: int(udp.DstPort), Name: "dns"},
-			dns, raw)
+			"udp", dns, raw)
 		return
 	}
 	// Response: the client is now the destination.
-	p.dnsResponse(dstIP, int(udp.DstPort), dns, raw)
+	p.dnsResponse(
+		api.Endpoint{IP: dstIP, Port: int(udp.DstPort)},
+		api.Endpoint{IP: srcIP, Port: int(udp.SrcPort), Name: "dns"},
+		"udp", dns, raw)
 }
 
-// dnsQuery records a query awaiting its response, keyed by the client
-// endpoint plus the message ID. Shared by the UDP packet path (handleDNS)
-// and the TCP stream path (consumeDNSTCPID) so both transports pair through
-// the same pending map.
-func (p *pipeline) dnsQuery(client, server api.Endpoint, dns *layers.DNS, raw []byte) {
-	q := ""
-	if len(dns.Questions) > 0 {
-		q = string(dns.Questions[0].Name)
+func (p *pipeline) dnsQuery(client, server api.Endpoint, transport string, dns *layers.DNS, raw []byte) {
+	key := dnsKey(client, server, transport, dns.ID)
+	detail := &api.DNSDetail{ID: int(dns.ID), Questions: dnsQuestions(dns.Questions), Transport: transport, Truncated: dns.TC}
+	req := api.Payload{DNS: detail, Raw: rawViewFromBytes(raw, p.rawCap), Summary: "DNS query"}
+	if len(detail.Questions) > 0 {
+		q := detail.Questions[0]
+		req.Question, req.Summary = q.Name, q.Type+"? "+q.Name
 	}
+	pend := &dnsPending{req: req, questions: dnsWireQuestions(dns.Questions), src: client, dst: server, ts: time.Now()}
 	p.mu.Lock()
-	p.dns[dnsKey(client.IP, client.Port, dns.ID)] = &dnsPending{
-		question:  q,
-		questions: dnsQuestions(dns.Questions),
-		id:        int(dns.ID),
-		src:       client,
-		dst:       server,
-		ts:        time.Now(),
-		raw:       rawViewFromBytes(raw, p.rawCap),
+	previous := p.dns[key]
+	if previous != nil && dnsQuestionsMatch(previous.questions, dns.Questions) {
+		p.mu.Unlock()
+		return // retransmission of the same transaction
 	}
-	evictOverCapLocked(p.dns, maxPending, nil)
+	pend.requireQuestion = previous != nil
+	p.dns[key] = pend
+	evicted := evictOverCapLocked(p.dns, p.maxPending, nil)
 	p.mu.Unlock()
+	if previous != nil {
+		p.emitDNSNoReply(previous, "transaction ID reused; no reply observed")
+	}
+	if evicted != nil {
+		p.emitDNSNoReply(evicted, "pending query evicted; no reply observed")
+	}
 }
 
-// dnsResponse pairs a response with its pending query (looked up by the
-// client endpoint the response is headed to, plus the message ID) and emits
-// the finished entry.
-func (p *pipeline) dnsResponse(clientIP string, clientPort int, dns *layers.DNS, raw []byte) {
-	key := dnsKey(clientIP, clientPort, dns.ID)
+func (p *pipeline) dnsResponse(client, server api.Endpoint, transport string, dns *layers.DNS, raw []byte) {
+	key := dnsKey(client, server, transport, dns.ID)
 	p.mu.Lock()
 	pend := p.dns[key]
-	delete(p.dns, key)
-	p.mu.Unlock()
-	if pend == nil {
-		return
+	reason := pairingNoRequest
+	if pend != nil {
+		switch {
+		case len(dns.Questions) == 0 && pend.requireQuestion:
+			reason = "ambiguous transaction ID without echoed question"
+			pend = nil
+		case len(dns.Questions) != 0 && !dnsQuestionsMatch(pend.questions, dns.Questions):
+			reason = "echoed DNS question does not match"
+			pend = nil
+		default:
+			delete(p.dns, key)
+		}
 	}
+	p.mu.Unlock()
+
+	var questions []dnsQuestion
+	if pend != nil {
+		questions = pend.questions
+	} else if len(dns.Questions) > 0 {
+		questions = dnsWireQuestions(dns.Questions)
+	}
+	outcome, status := dnsOutcome(dns, questions)
 	answer := ""
 	for _, a := range dns.Answers {
 		if a.IP != nil {
@@ -1056,29 +1262,54 @@ func (p *pipeline) dnsResponse(clientIP string, clientPort int, dns *layers.DNS,
 			break
 		}
 	}
-	reqDetail := &api.DNSDetail{ID: pend.id, Questions: pend.questions}
 	respDetail := &api.DNSDetail{
 		ID:            int(dns.ID),
+		Questions:     dnsQuestions(dns.Questions),
 		Answers:       dnsRecords(dns.Answers),
 		Authority:     dnsRecords(dns.Authorities),
 		Additional:    dnsRecords(dns.Additionals),
 		Rcode:         dnsRcodeName(dns.ResponseCode),
 		Authoritative: dns.AA,
 		RecursionAvl:  dns.RA,
+		Outcome:       outcome,
+		Transport:     transport,
+		Truncated:     dns.TC,
 	}
-	now := time.Now()
-	p.sink.emit(&api.Entry{
+	summary := respDetail.Rcode
+	if outcome == "nodata" {
+		summary = "no data"
+	} else if dns.TC {
+		summary += " (truncated)"
+	}
+	entry := &api.Entry{
 		ID:          p.node + "-dns-" + strconv.FormatUint(p.seq.Add(1), 36),
 		Protocol:    api.ProtocolDNS,
-		Timestamp:   pend.ts,
-		ElapsedMs:   now.Sub(pend.ts).Milliseconds(),
+		Timestamp:   time.Now(),
 		Node:        p.node,
 		NodeIP:      p.nodeIP,
-		Source:      pend.src,
-		Destination: pend.dst,
-		Request:     api.Payload{Question: pend.question, Summary: "A? " + pend.question, DNS: reqDetail, Raw: pend.raw},
-		Response:    api.Payload{Answer: answer, Summary: dnsRcode(dns.ResponseCode), DNS: respDetail, Raw: rawViewFromBytes(raw, p.rawCap)},
-		Status:      dnsStatus(dns.ResponseCode),
+		Source:      client,
+		Destination: server,
+		Response:    api.Payload{Answer: answer, Summary: summary, DNS: respDetail, Raw: rawViewFromBytes(raw, p.rawCap)},
+		Status:      status,
+	}
+	if pend == nil {
+		entry.Pairing, entry.PairingReason = api.PairingUnpairedResponse, reason
+	} else {
+		entry.ElapsedMs = entry.Timestamp.Sub(pend.ts).Milliseconds()
+		entry.Timestamp, entry.Request = pend.ts, pend.req
+	}
+	p.sink.emit(entry)
+}
+
+func (p *pipeline) emitDNSNoReply(pend *dnsPending, reason string) {
+	if pend.req.DNS != nil {
+		pend.req.DNS.Outcome = "no-reply"
+	}
+	p.sink.emit(&api.Entry{
+		ID: p.node + "-dns-" + strconv.FormatUint(p.seq.Add(1), 36), Protocol: api.ProtocolDNS,
+		Timestamp: pend.ts, Node: p.node, NodeIP: p.nodeIP,
+		Source: pend.src, Destination: pend.dst, Request: pend.req, Status: "warning",
+		Pairing: api.PairingUnpairedRequest, PairingReason: reason,
 	})
 }
 
@@ -1118,7 +1349,7 @@ func (p *pipeline) consumeDNSTCPID(c connID, r io.Reader, isRequest bool) {
 			return // stream ended mid-message
 		}
 		var dns layers.DNS
-		if err := dns.DecodeFromBytes(msg, gopacket.NilDecodeFeedback); err != nil {
+		if err := decodeDNS(&dns, msg); err != nil {
 			_, _ = io.Copy(io.Discard, r)
 			return // not DNS after all — drop the rest of this direction
 		}
@@ -1128,11 +1359,26 @@ func (p *pipeline) consumeDNSTCPID(c connID, r io.Reader, isRequest bool) {
 			marked = true
 		}
 		if !dns.QR {
-			p.dnsQuery(cli, srv, &dns, msg)
+			p.dnsQuery(cli, srv, "tcp", &dns, msg)
 			continue
 		}
-		p.dnsResponse(cli.IP, cli.Port, &dns, msg)
+		p.dnsResponse(cli, srv, "tcp", &dns, msg)
 	}
+}
+
+// decodeDNS is dns.DecodeFromBytes behind a recover. gopacket's DNS decoder
+// (v1.1.19) can panic on crafted input — a question name ending past the
+// message slices out of range — and DNS-over-TCP calls it directly on stream
+// bytes, unlike the packet path where gopacket.NewPacket already converts a
+// decoder panic into a DecodeFailure layer. Unrecovered, one malformed
+// message would kill the node's whole capture.
+func decodeDNS(dns *layers.DNS, msg []byte) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("dns decode panic: %v", r)
+		}
+	}()
+	return dns.DecodeFromBytes(msg, gopacket.NilDecodeFeedback)
 }
 
 // gcDeleteBatch bounds how many keys one sweep (gc here, flushFlows in
@@ -1146,12 +1392,8 @@ func (p *pipeline) consumeDNSTCPID(c connID, r io.Reader, isRequest bool) {
 // stall to one batch.
 const gcDeleteBatch = 512
 
-// maxPending bounds each of the pending-pairing maps (p.conns, p.dns, p.mongo,
-// p.kafka) the way maxFlows bounds p.flows: gc only reaps by
-// timestamp every 15s, so without a cap a burst of connections — or a capture
-// that only ever sees requests — can grow them without limit in between
-// cycles. A var (not a const) only so tests can shrink it.
-var maxPending = 100000
+// defaultMaxPending bounds each pairing map between the timestamp sweeps in gc.
+const defaultMaxPending = 100000
 
 // sweepStale removes every entry of m for which expired reports true, without
 // ever holding mu for the whole map. The scan does need the lock (iterating a
@@ -1162,9 +1404,9 @@ var maxPending = 100000
 // makes releasing the lock safe: between the scan and the delete the entry may
 // have been refreshed, or the key reused by a brand-new connection, and
 // neither must be reaped.
-func sweepStale[V any](mu *sync.Mutex, m map[string]V, expired func(V) bool) {
+func sweepStale[K comparable, V any](mu *sync.Mutex, m map[K]V, expired func(V) bool, onExpired func(V)) {
 	mu.Lock()
-	var stale []string
+	var stale []K
 	for k, v := range m {
 		if expired(v) {
 			stale = append(stale, k)
@@ -1177,33 +1419,19 @@ func sweepStale[V any](mu *sync.Mutex, m map[string]V, expired func(V) bool) {
 		if end > len(stale) {
 			end = len(stale)
 		}
+		var removed []V
 		mu.Lock()
 		for _, k := range stale[i:end] {
 			if v, ok := m[k]; ok && expired(v) {
 				delete(m, k)
+				if onExpired != nil {
+					removed = append(removed, v)
+				}
 			}
 		}
 		mu.Unlock()
-	}
-}
-
-// trimOverCap drops arbitrary entries from m, in batches, until it is back
-// within cap. Used for the pending maps whose insert sites live in dissectors
-// that don't cap them at insert time; the timestamp sweep above is the primary
-// reclaim, this is only the ceiling that keeps a 15s burst bounded.
-func trimOverCap[V any](mu *sync.Mutex, m map[string]V, cap int) {
-	for {
-		mu.Lock()
-		for n := 0; n < gcDeleteBatch && len(m) > cap; n++ {
-			for k := range m {
-				delete(m, k)
-				break
-			}
-		}
-		over := len(m) > cap
-		mu.Unlock()
-		if !over {
-			return
+		for _, v := range removed {
+			onExpired(v)
 		}
 	}
 }
@@ -1211,18 +1439,29 @@ func trimOverCap[V any](mu *sync.Mutex, m map[string]V, cap int) {
 // gc drops stale pending state so a lossy capture can't leak memory.
 func (p *pipeline) gc() {
 	cutoff := time.Now().Add(-30 * time.Second)
-	sweepStale(&p.mu, p.dns, func(d *dnsPending) bool { return d.ts.Before(cutoff) })
-	sweepStale(&p.mu, p.mongo, func(m *mongoPending) bool { return m.ts.Before(cutoff) })
-	sweepStale(&p.mu, p.kafka, func(m *kafkaPending) bool { return m.ts.Before(cutoff) })
+	sweepStale(&p.mu, p.dns, func(d *dnsPending) bool { return d.ts.Before(cutoff) },
+		func(d *dnsPending) { p.emitDNSNoReply(d, "no reply observed") })
+	sweepStale(&p.mu, p.mongo, func(m *mongoPending) bool { return m.ts.Before(cutoff) }, nil)
+	sweepStale(&p.mu, p.kafka, func(m *kafkaPending) bool { return m.ts.Before(cutoff) }, nil)
 
-	// p.conns is a prune, not a plain delete: expired pending requests are
-	// dropped and the connection removed only once nothing is left. reqs is
-	// append-ordered by ts, so a fresh reqs[0] means none of them are expired
-	// and the connection needn't be visited at all.
+	// Requests are append-ordered: once the oldest expires there is a hole,
+	// so even the newer requests on that connection are no longer pairable.
+	//
+	// A connection whose capture stream is still open is not a hole, though:
+	// its oldest request is just slow (a long-poll, a 45s SQL query, a
+	// BLPOP 60). Invalidating it would leave a pooled connection unpaired for
+	// the rest of its life over one slow call, and its memory is already
+	// bounded by reqBacklogCap. Live streams therefore only expire past
+	// livePendingTimeout, a backstop against a dissector that stopped reading
+	// responses; the 30s cutoff stays for connections no stream feeds.
+	liveCutoff := time.Now().Add(-livePendingTimeout)
 	p.mu.Lock()
 	var stale []string
 	for k, cs := range p.conns {
-		if len(cs.reqs) == 0 || cs.reqs[0].ts.Before(cutoff) {
+		if cs.unsynced != "" {
+			continue
+		}
+		if len(cs.reqs) == 0 || cs.reqs[0].ts.Before(p.pendingCutoffLocked(k, cutoff, liveCutoff)) {
 			stale = append(stale, k)
 		}
 	}
@@ -1232,34 +1471,44 @@ func (p *pipeline) gc() {
 		if end > len(stale) {
 			end = len(stale)
 		}
+		var retired []struct {
+			key  string
+			reqs []*pendingReq
+		}
 		p.mu.Lock()
 		for _, k := range stale[i:end] {
 			cs := p.conns[k]
-			if cs == nil {
+			if cs == nil || cs.unsynced != "" {
 				continue
 			}
-			// Re-filter from scratch: the lock was released between batches, so
-			// fresh requests may have been appended since the scan.
-			kept := cs.reqs[:0]
-			for _, r := range cs.reqs {
-				if !r.ts.Before(cutoff) {
-					kept = append(kept, r)
-				}
-			}
-			cs.reqs = kept
 			if len(cs.reqs) == 0 {
 				delete(p.conns, k)
+			} else if cs.reqs[0].ts.Before(p.pendingCutoffLocked(k, cutoff, liveCutoff)) {
+				retired = append(retired, struct {
+					key  string
+					reqs []*pendingReq
+				}{k, p.invalidatePairingLocked(k, cs, pairingExpired)})
 			}
 		}
 		p.mu.Unlock()
+		for _, conn := range retired {
+			p.emitUnpairedRequests(conn.key, conn.reqs, pairingExpired)
+		}
 	}
+}
 
-	// Capacity ceilings. p.conns and p.dns are also capped at insert time
-	// (enqueueRequestOnly / dnsQuery, both here in pipeline.go); p.mongo,
-	// and p.kafka are only inserted into from the dissectors, so this 15s trim
-	// is their only bound for now.
-	trimOverCap(&p.mu, p.mongo, maxPending)
-	trimOverCap(&p.mu, p.kafka, maxPending)
+// livePendingTimeout is how long a request may wait for its response on a
+// connection whose capture stream is still open before gc treats it as a hole.
+const livePendingTimeout = 10 * time.Minute
+
+// pendingCutoffLocked picks gc's expiry cutoff for one connection: the long
+// live-stream backstop while a capture stream still feeds it, the normal
+// cutoff otherwise. Caller holds p.mu.
+func (p *pipeline) pendingCutoffLocked(key string, cutoff, liveCutoff time.Time) time.Time {
+	if stream := p.pairingStreams[key]; stream != nil && stream.refs > 0 {
+		return liveCutoff
+	}
+	return cutoff
 }
 
 // --- helpers ----------------------------------------------------------------
@@ -1277,13 +1526,6 @@ func flowEndpoints(netFlow, transport gopacket.Flow) (src, dst api.Endpoint) {
 	src = api.Endpoint{IP: netFlow.Src().String(), Port: portOf(transport.Src().String())}
 	dst = api.Endpoint{IP: netFlow.Dst().String(), Port: portOf(transport.Dst().String())}
 	return
-}
-
-// dnsKey keys a pending query by the client's source IP *and port* plus the
-// message ID: on ID+IP alone, two concurrent queries from the same IP
-// (hostNetwork pods, SNAT) with colliding IDs would mispair.
-func dnsKey(clientIP string, clientPort int, id uint16) string {
-	return clientIP + ":" + strconv.Itoa(clientPort) + "/" + strconv.Itoa(int(id))
 }
 
 func portOf(s string) int {
@@ -1452,10 +1694,15 @@ type capReader struct {
 	// snapshot is rebuilt per entry for the life of the connection.
 	cachedData []byte
 	cachedLen  int
+
+	// scrub masks credentials in each new snapshot (SEC-10), nil when no
+	// redaction applies. It runs on the copy, never on buf, so a credential
+	// cut by an earlier, shorter snapshot is re-evaluated in full context.
+	scrub rawScrubber
 }
 
-func newCapReader(r io.Reader, max int) *capReader {
-	return &capReader{r: r, max: max, buf: make([]byte, 0, max)}
+func newCapReader(r io.Reader, max int, scrub rawScrubber) *capReader {
+	return &capReader{r: r, max: max, buf: make([]byte, 0, max), scrub: scrub}
 }
 
 func (c *capReader) Read(p []byte) (int, error) {
@@ -1493,6 +1740,9 @@ func (c *capReader) raw() *api.RawView {
 	if c.cachedLen != len(c.buf) {
 		c.cachedData = append([]byte(nil), c.buf...)
 		c.cachedLen = len(c.buf)
+		if c.scrub != nil {
+			c.scrub(c.cachedData)
+		}
 	}
 	// Only Data is memoised: c.total keeps counting every byte read long after
 	// buf has frozen at max, so Bytes and Truncated must be recomputed on every
@@ -1506,12 +1756,13 @@ func (c *capReader) raw() *api.RawView {
 }
 
 // capture wraps a stream reader with a bounded recording tee (for the Raw view)
-// unless raw capture is disabled (rawCap < 0), in which case cr is nil.
-func (p *pipeline) capture(r io.Reader) (io.Reader, *capReader) {
+// unless raw capture is disabled (rawCap < 0), in which case cr is nil. scrub
+// (see rawScrubberFor) masks credentials in the recorded sample.
+func (p *pipeline) capture(r io.Reader, scrub rawScrubber) (io.Reader, *capReader) {
 	if p.rawCap < 0 {
 		return r, nil
 	}
-	cr := newCapReader(r, p.rawCap)
+	cr := newCapReader(r, p.rawCap, scrub)
 	return cr, cr
 }
 
@@ -1623,12 +1874,13 @@ func redactedRequestURI(u *url.URL, redact bool) string {
 // sensitiveHeaders are credential-bearing headers whose values are scrubbed
 // when redaction is on (keys are kept so their presence stays observable).
 var sensitiveHeaders = map[string]bool{
-	"authorization":       true,
-	"proxy-authorization": true,
-	"cookie":              true,
-	"set-cookie":          true,
-	"x-api-key":           true,
-	"x-auth-token":        true,
+	"authorization":             true,
+	"proxy-authorization":       true,
+	"cookie":                    true,
+	"set-cookie":                true,
+	"x-api-key":                 true,
+	"x-auth-token":              true,
+	"x-crowdsec-appsec-api-key": true,
 }
 
 const redactedValue = "[REDACTED]"
@@ -1701,13 +1953,6 @@ func truncate(s string, n int) string {
 		return s
 	}
 	return s[:n] + "…"
-}
-
-func dnsRcode(c layers.DNSResponseCode) string {
-	if c == layers.DNSResponseCodeNoErr {
-		return "NOERROR"
-	}
-	return c.String()
 }
 
 // dnsRcodeName renders a response code with the canonical short DNS name (e.g.
@@ -1790,9 +2035,28 @@ func dnsRecordData(rr layers.DNSResourceRecord) string {
 	}
 }
 
-func dnsStatus(c layers.DNSResponseCode) string {
-	if c == layers.DNSResponseCodeNoErr {
-		return "success"
+func dnsOutcome(dns *layers.DNS, questions []dnsQuestion) (outcome, status string) {
+	switch dns.ResponseCode {
+	case layers.DNSResponseCodeNXDomain:
+		return "nxdomain", "error"
+	case layers.DNSResponseCodeServFail:
+		return "servfail", "error"
+	case layers.DNSResponseCodeRefused:
+		return "refused", "error"
+	case layers.DNSResponseCodeNoErr:
+		if dns.TC || len(questions) == 0 {
+			return "other", "warning" // an incomplete reply is not proof of no data
+		}
+		const dnsTypeAny = 255
+		for _, q := range questions {
+			for _, a := range dns.Answers {
+				if (q.typ == a.Type || q.typ == dnsTypeAny) && (q.class == a.Class || q.class == layers.DNSClassAny) {
+					return "answer", "success"
+				}
+			}
+		}
+		return "nodata", "warning"
+	default:
+		return "other", "error"
 	}
-	return "error"
 }

@@ -11,8 +11,10 @@ package worker
 
 import (
 	"bytes"
+	"net"
 	"testing"
 
+	"github.com/google/gopacket/layers"
 	"github.com/pablocolson/k8shark/pkg/api"
 )
 
@@ -59,6 +61,61 @@ func FuzzConsumeAMQP(f *testing.F) {
 		rNet, rTr, _, _ := flows(40002, amqpPort)
 		p.consumeAMQP(rNet, rTr, bytes.NewReader(data), true)
 		drain(s)
+	})
+}
+
+// Fuzz both directions of a TCP exchange so responses can reach the same
+// parsing and pairing code as replies to an observed request.
+func fuzzTCPExchange(port int, request, response []byte) {
+	p, s := fuzzPipeline()
+	rNet, rTr, sNet, sTr := flows(40004, port)
+	p.consumeStream(rNet, rTr, bytes.NewReader(request))
+	p.consumeStream(sNet, sTr, bytes.NewReader(response))
+	drain(s)
+}
+
+func FuzzConsumeMySQL(f *testing.F) {
+	f.Add(comQueryPacket("UPDATE t SET x=1"), mysqlPacket(1, []byte{0x00, 0x03, 0x00, 0x02, 0x00, 0x00, 0x00}))
+	errPayload := append([]byte{0xff, 0x7a, 0x04, '#'}, "42S02Table 'shop.nope' doesn't exist"...)
+	f.Add(comQueryPacket("SELECT * FROM nope"), mysqlPacket(1, errPayload))
+	f.Fuzz(func(t *testing.T, request, response []byte) {
+		fuzzTCPExchange(mysqlPort, request, response)
+	})
+}
+
+func FuzzConsumeMongo(f *testing.F) {
+	f.Add(
+		opMsgMsg(100, 0, bsonDoc(bsonStrElem("find", "users"), bsonStrElem("$db", "shop"))),
+		opMsgMsg(200, 100, bsonDoc(bsonDblElem("ok", 1.0))),
+	)
+	f.Add(
+		opMsgMsg(101, 0, bsonDoc(bsonStrElem("insert", "carts"), bsonStrElem("$db", "shop"))),
+		opMsgMsg(201, 101, bsonDoc(bsonDblElem("ok", 0.0), bsonStrElem("errmsg", "not authorized on shop"))),
+	)
+	f.Fuzz(func(t *testing.T, request, response []byte) {
+		fuzzTCPExchange(mongoPort, request, response)
+	})
+}
+
+func FuzzConsumeKafka(f *testing.F) {
+	req := kafkaFrame(append(kafkaReqHeaderBytes(0, 7, 42, "producer-1"), kafkaProduceReqBody("orders")...))
+	f.Add(req, kafkaFrame(kafkaProduceRespPayload(42, "orders", 0)))
+	f.Fuzz(func(t *testing.T, request, response []byte) {
+		fuzzTCPExchange(kafkaPort, request, response)
+	})
+}
+
+func FuzzConsumeDNSTCP(f *testing.F) {
+	q := layers.DNSQuestion{Name: []byte("a.local"), Type: layers.DNSTypeA, Class: layers.DNSClassIN}
+	req := dnsWire(f, &layers.DNS{ID: 21, RD: true, Questions: []layers.DNSQuestion{q}})
+	resp := dnsWire(f, &layers.DNS{
+		ID: 21, QR: true, ResponseCode: layers.DNSResponseCodeNoErr,
+		Questions: []layers.DNSQuestion{q},
+		Answers:   []layers.DNSResourceRecord{{Name: q.Name, Type: q.Type, Class: q.Class, TTL: 30, IP: net.IP{1, 2, 3, 4}}},
+	})
+	f.Add(dnsTCPFrame(req), dnsTCPFrame(resp))
+	f.Fuzz(func(t *testing.T, request, response []byte) {
+		fuzzTCPExchange(dnsPort, request, response)
 	})
 }
 

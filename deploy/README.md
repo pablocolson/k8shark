@@ -14,8 +14,8 @@ instead of Helm. It is hardened for a **Talos Linux + Cilium** cluster.
 You must substitute both before applying, via one of the two paths below.
 
 **Images are built by CI** (`.github/workflows/ci.yml`): every push to `main`
-and every tag pushes `ghcr.io/pablocolson/k8shark` and
-`ghcr.io/pablocolson/k8shark-front` tagged `latest`, the commit short-SHA, and
+and every tag pushes `ghcr.io/pcolson-inherent/k8shark` and
+`ghcr.io/pcolson-inherent/k8shark-front` tagged `latest`, the commit short-SHA, and
 (on a tag) the tag itself — no manual `docker build`/`docker push` needed for
 a normal deploy. `make docker-build`/`docker-push` still exist for local
 iteration.
@@ -24,8 +24,8 @@ iteration.
 
 1. Edit `deploy/kustomization.yaml` and set `images[].newName` /
    `images[].newTag` to your registry and tag (defaults point at
-   `ghcr.io/pablocolson/k8shark:v0.1.0` and
-   `ghcr.io/pablocolson/k8shark-front:v0.1.0`).
+   `ghcr.io/pcolson-inherent/k8shark:v0.1.0` and
+   `ghcr.io/pcolson-inherent/k8shark-front:v0.1.0`).
 2. Apply:
 
    ```sh
@@ -41,7 +41,7 @@ sed 's|__REGISTRY__|<registry>|g; s|__TAG__|<tag>|g' deploy/k8shark.yaml | kubec
 ```
 
 Replace `<registry>` and `<tag>` with your actual registry/repo prefix and
-image tag (e.g. `ghcr.io/pablocolson`
+image tag (e.g. `ghcr.io/pcolson-inherent`
 and `v0.1.0`).
 
 ## Private registry / imagePullSecrets
@@ -71,6 +71,18 @@ automatically by any pod using it).
 (When installing via the Helm chart instead of these manifests, set the
 chart's top-level `imagePullSecrets` value — it wires the reference into all
 three pod specs for you.)
+
+## Optional hub file export
+
+The hub runs as non-root with a read-only root filesystem. To use
+`--export-file=/var/lib/k8shark/export/entries.jsonl`, add `fsGroup: 65532`
+to the hub's pod `securityContext`, an `emptyDir: {}` volume to the pod, and
+mount it read-write at `/var/lib/k8shark/export` in the hub container. The
+files are lost when the pod is replaced. `/metrics` reports
+`k8shark_hub_export_file_disabled 1` if an error disables file export.
+
+For JSON logs, add `--log-format=json` to the hub and worker container
+arguments. The default is text; both formats go to stderr.
 
 ## Verification checklist
 

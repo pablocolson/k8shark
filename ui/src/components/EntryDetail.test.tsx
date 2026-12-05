@@ -10,8 +10,8 @@ const httpEntry: Entry = {
   timestamp: "2026-01-01T00:00:00.000Z",
   elapsedMs: 42,
   node: "node-1",
-  src: { ip: "10.0.0.1", port: 1234, name: "frontend" },
-  dst: { ip: "10.0.0.2", port: 8080, name: "backend" },
+  src: { ip: "10.0.0.1", port: 1234, name: "frontend", namespace: "shop" },
+  dst: { ip: "10.0.0.2", port: 8080, name: "backend", namespace: "orders" },
   request: {
     summary: "POST /api/cart",
     method: "POST",
@@ -44,6 +44,43 @@ describe("EntryDetail", () => {
     expect(screen.getByText("/api/cart")).toBeInTheDocument();
   });
 
+  it("shows a broker confirm's direction and scope without inventing latency", () => {
+    render(<EntryDetail entry={{
+      ...httpEntry, protocol: "amqp", elapsedMs: 0,
+      src: { ip: "10.0.0.2", port: 5672, name: "broker" }, dst: httpEntry.src,
+      request: { method: "Ack", amqp: { channel: 7, deliveryTag: "0", multiple: true } },
+      response: {},
+    }} onClose={vi.fn()} />);
+    expect(screen.getByText("broker → frontend")).toBeInTheDocument();
+    expect(screen.getByRole("row", { name: "channel 7" })).toBeInTheDocument();
+    expect(screen.getByRole("row", { name: "delivery tag 0" })).toBeInTheDocument();
+    expect(screen.getByRole("row", { name: "scope all outstanding tags" })).toBeInTheDocument();
+    expect(screen.queryByText("latency")).not.toBeInTheDocument();
+  });
+
+  it("identifies an AppSec verdict as detection only", () => {
+    const entry: Entry = { ...httpEntry, appsec: { action: "captcha", httpStatus: 403, checkedAt: httpEntry.timestamp } };
+    render(<EntryDetail entry={entry} onClose={vi.fn()} />);
+    expect(screen.getByText("AppSec")).toBeInTheDocument();
+    expect(screen.getByText("captcha (HTTP 403)")).toBeInTheDocument();
+    expect(screen.getByText(/detection only/i)).toBeInTheDocument();
+  });
+
+  it("shows DNS transport and the truncation flag for an incomplete reply", () => {
+    const entry: Entry = {
+      ...httpEntry,
+      protocol: "dns",
+      status: "warning",
+      statusCode: 0,
+      request: { summary: "A? svc.local", question: "svc.local", dns: { transport: "udp" } },
+      response: { summary: "NOERROR (truncated)", dns: { rcode: "NOERROR", transport: "udp", truncated: true, outcome: "other" } },
+    };
+    render(<EntryDetail entry={entry} onClose={vi.fn()} />);
+    expect(screen.getByText("udp")).toBeInTheDocument();
+    expect(screen.getByText("truncated (TC)").nextSibling).toHaveTextContent("yes");
+    expect(screen.queryByText("no data")).not.toBeInTheDocument();
+  });
+
   it("calls onClose from the close button", async () => {
     const user = userEvent.setup();
     const onClose = vi.fn();
@@ -57,21 +94,21 @@ describe("EntryDetail", () => {
     const onApply = vi.fn();
     render(<EntryDetail entry={httpEntry} onClose={vi.fn()} onApply={onApply} />);
 
-    await user.click(screen.getByRole("button", { name: /filter on this source/i }));
-    expect(onApply).toHaveBeenLastCalledWith('dst.name == "frontend" or src.name == "frontend"');
+    await user.click(screen.getByRole("button", { name: /filter to source/i }));
+    expect(onApply).toHaveBeenLastCalledWith('src.name == "frontend" and src.namespace == "shop"');
 
-    await user.click(screen.getByRole("button", { name: /filter on this destination/i }));
-    expect(onApply).toHaveBeenLastCalledWith('dst.name == "backend" or src.name == "backend"');
+    await user.click(screen.getByRole("button", { name: /filter to destination/i }));
+    expect(onApply).toHaveBeenLastCalledWith('dst.name == "backend" and dst.namespace == "orders"');
 
-    await user.click(screen.getByRole("button", { name: /follow this conversation/i }));
-    expect(onApply).toHaveBeenLastCalledWith('src.name == "frontend" and dst.name == "backend"');
+    await user.click(screen.getByRole("button", { name: /follow this pair/i }));
+    expect(onApply).toHaveBeenLastCalledWith('src.name == "frontend" and src.namespace == "shop" and dst.name == "backend" and dst.namespace == "orders"');
   });
 
-  it("has no endpoint filter buttons and a disabled follow-conversation arrow without onApply", () => {
+  it("hides flow filters without onApply", () => {
     render(<EntryDetail entry={httpEntry} onClose={vi.fn()} />);
-    expect(screen.queryByRole("button", { name: /filter on this source/i })).not.toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: /filter on this destination/i })).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /follow this conversation/i })).toBeDisabled();
+    expect(screen.queryByRole("button", { name: /filter to source/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /filter to destination/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /follow this pair/i })).not.toBeInTheDocument();
   });
 
   it("switches tabs on click and via ArrowRight keyboard navigation", async () => {

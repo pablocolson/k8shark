@@ -1,6 +1,9 @@
 package hub
 
 import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/pablocolson/k8shark/pkg/api"
@@ -83,5 +86,47 @@ func TestValidSortField(t *testing.T) {
 	}
 	if validSortField("nonexistent.field") {
 		t.Error("unknown field should not be a valid sort field")
+	}
+}
+
+func TestHandleEntriesSortedPagination(t *testing.T) {
+	s := New(discardLogger(), Options{})
+	for _, ms := range []int64{30, 50, 20, 50, 50} {
+		s.store.add(elapsed(ms))
+	}
+	for _, tc := range []struct {
+		query string
+		seqs  []int64
+	}{
+		{"sort=elapsedMs&order=desc&limit=2", []int64{5, 4}},
+		{"sort=elapsedMs&order=desc&before_elapsed_ms=50&before_seq=4", []int64{2, 1, 3}},
+		{"sort=elapsedMs&order=asc&before_elapsed_ms=30&before_seq=1", []int64{5, 4, 2}},
+		{"sort=seq&order=desc&before_seq=4", []int64{3, 2, 1}},
+		{"sort=elapsedMs&before_elapsed_ms=50", nil},
+		{"sort=elapsedMs&before_elapsed_ms=x&before_seq=4", nil},
+		{"sort=seq&before_seq=x", nil},
+	} {
+		t.Run(tc.query, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			s.handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/entries?"+tc.query, nil))
+			if tc.seqs == nil {
+				if rec.Code != http.StatusBadRequest {
+					t.Fatalf("status = %d, want 400: %s", rec.Code, rec.Body)
+				}
+				return
+			}
+			var got []*api.Entry
+			if err := json.Unmarshal(rec.Body.Bytes(), &got); rec.Code != http.StatusOK || err != nil {
+				t.Fatalf("status = %d, decode = %v: %s", rec.Code, err, rec.Body)
+			}
+			if len(got) != len(tc.seqs) {
+				t.Fatalf("got %d entries, want %d: %s", len(got), len(tc.seqs), rec.Body)
+			}
+			for i, seq := range tc.seqs {
+				if got[i].Seq != seq {
+					t.Errorf("entry %d got seq %d, want %d", i, got[i].Seq, seq)
+				}
+			}
+		})
 	}
 }

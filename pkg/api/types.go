@@ -22,6 +22,7 @@ const (
 	ProtocolTCP      Protocol = "tcp"     // generic L4 flow (undissected TCP)
 	ProtocolUDP      Protocol = "udp"     // generic L4 flow (non-DNS UDP)
 	ProtocolICMP     Protocol = "icmp"    // ICMP echo / errors
+	ProtocolCilium   Protocol = "cilium"  // Cilium policy verdict / drop event, streamed from Hubble (not captured)
 )
 
 // Endpoint is one side of a captured conversation.
@@ -67,11 +68,12 @@ type Payload struct {
 
 	// AMQP (RabbitMQ 0-9-1). The AMQP method name (e.g. "Publish") reuses the
 	// shared Method field above; Class (e.g. "Basic") is AMQP-only.
-	Exchange    string `json:"exchange,omitempty"`
-	RoutingKey  string `json:"routingKey,omitempty"`
-	Queue       string `json:"queue,omitempty"`
-	DeliveryTag uint64 `json:"deliveryTag,omitempty"`
-	Class       string `json:"class,omitempty"`
+	Exchange    string      `json:"exchange,omitempty"`
+	RoutingKey  string      `json:"routingKey,omitempty"`
+	Queue       string      `json:"queue,omitempty"`
+	DeliveryTag uint64      `json:"deliveryTag,omitempty"`
+	Class       string      `json:"class,omitempty"`
+	AMQP        *AMQPDetail `json:"amqp,omitempty"`
 	// Basic content-header properties (DIS-9). The content-type property
 	// reuses the shared ContentType field below.
 	CorrelationID string `json:"correlationId,omitempty"`
@@ -103,6 +105,15 @@ type Payload struct {
 	MySQL       *MySQLDetail `json:"mysql,omitempty"`
 	Mongo       *MongoDetail `json:"mongo,omitempty"`
 	Kafka       *KafkaDetail `json:"kafka,omitempty"`
+}
+
+// AMQPDetail describes the scope of a standalone AMQP method.
+type AMQPDetail struct {
+	Channel     *uint16 `json:"channel,omitempty"`
+	DeliveryTag string  `json:"deliveryTag,omitempty"` // exact uint64, including zero, for JSON clients
+	Multiple    *bool   `json:"multiple,omitempty"`
+	Requeue     *bool   `json:"requeue,omitempty"`
+	Redelivered *bool   `json:"redelivered,omitempty"`
 }
 
 // L4Info is connection-level L2/L3/L4 metadata, captured from the packet
@@ -195,6 +206,9 @@ type DNSDetail struct {
 	Rcode         string        `json:"rcode,omitempty"`
 	Authoritative bool          `json:"authoritative,omitempty"`
 	RecursionAvl  bool          `json:"recursionAvailable,omitempty"`
+	Outcome       string        `json:"outcome,omitempty"`
+	Transport     string        `json:"transport,omitempty"`
+	Truncated     bool          `json:"truncated,omitempty"` // DNS header TC bit
 }
 
 // RedisDetail is the rich RESP request/response extras.
@@ -262,13 +276,30 @@ type MongoDetail struct {
 // and body; error_code from the response body where cheaply parseable. Requests
 // and responses are paired exactly by CorrelationID (not FIFO).
 type KafkaDetail struct {
-	APIKey        string `json:"apiKey,omitempty"`        // request api_key name ("Produce"|"Fetch"|"Metadata"|"ApiVersions"|...) — filter field kafka.apikey
-	APIVersion    int    `json:"apiVersion,omitempty"`    // request api_version
-	Topic         string `json:"topic,omitempty"`         // first topic name for Produce/Fetch/Metadata on non-flexible versions — filter field kafka.topic
-	ClientID      string `json:"clientId,omitempty"`      // request header client_id
-	ErrorCode     int    `json:"errorCode,omitempty"`     // response error_code where surfaced (0 = none)
-	CorrelationID int32  `json:"correlationId,omitempty"` // request/response correlation id used for pairing
+	APIKey         string           `json:"apiKey,omitempty"`        // request api_key name ("Produce"|"Fetch"|"Metadata"|"ApiVersions"|...) — filter field kafka.apikey
+	APIVersion     int              `json:"apiVersion,omitempty"`    // request api_version
+	Topic          string           `json:"topic,omitempty"`         // first topic name for Produce/Fetch/Metadata on non-flexible versions — filter field kafka.topic
+	ClientID       string           `json:"clientId,omitempty"`      // request header client_id
+	ErrorCode      int              `json:"errorCode,omitempty"`     // first observed nonzero response error_code
+	CorrelationID  int32            `json:"correlationId,omitempty"` // request/response correlation id used for pairing
+	GroupID        string           `json:"groupId,omitempty"`
+	DecodeState    KafkaDecodeState `json:"decodeState,omitempty"`
+	ErrorTopic     string           `json:"errorTopic,omitempty"` // name or topic ID
+	ErrorPartition *int32           `json:"errorPartition,omitempty"`
 }
+
+type KafkaDecodeState string
+
+const (
+	KafkaDecoded KafkaDecodeState = "decoded" // a definitive error or all applicable outcomes are known
+	KafkaPartial KafkaDecodeState = "partial" // scanned some outcomes, but cannot determine success
+	KafkaUnknown KafkaDecodeState = "unknown" // no outcome decoded
+)
+
+const (
+	PairingUnpairedRequest  = "unpaired-request"
+	PairingUnpairedResponse = "unpaired-response"
+)
 
 // Entry is a single captured L7 interaction. It is the atomic unit streamed
 // from worker -> hub -> front.
@@ -283,11 +314,15 @@ type Entry struct {
 	Destination Endpoint  `json:"dst"`
 	Request     Payload   `json:"request"`
 	Response    Payload   `json:"response"`
-	// Status is a normalised outcome: "success" | "warning" | "error".
+	// Status is a normalised outcome: "success" | "warning" | "error", or
+	// empty when no outcome is known (e.g. unknown or partial Kafka decoding).
 	Status string `json:"status"`
 	// StatusCode is a protocol-agnostic numeric code (HTTP status, etc.) used
 	// for quick colouring in the UI.
 	StatusCode int `json:"statusCode"`
+	// Pairing marks a one-sided observation for which no latency was measured.
+	Pairing       string `json:"pairing,omitempty"`
+	PairingReason string `json:"pairingReason,omitempty"`
 	// L4 is connection-level L2/L3/L4 metadata for TCP/UDP entries (nil for
 	// entries captured mid-connection or without header context).
 	L4 *L4Info `json:"l4,omitempty"`
@@ -302,6 +337,70 @@ type Entry struct {
 	// front->api->db chain (filter field trace.id). Empty when no correlation
 	// header was present; never fabricated.
 	TraceID string `json:"traceId,omitempty"`
+	// Policy is the Cilium network-policy verdict of a ProtocolCilium entry,
+	// streamed from Hubble by the hub (nil on every captured entry).
+	Policy *PolicyVerdict `json:"policy,omitempty"`
+	AppSec *AppSecVerdict `json:"appsec,omitempty"`
+	// Crossings are hub-classified observations: the direct leg and, if
+	// inferred, a separate logical ingress path.
+	Crossings        []NamespaceCrossing `json:"crossings,omitempty"`
+	IngressAmbiguous bool                `json:"ingressAmbiguous,omitempty"`
+}
+
+// AppSecVerdict is a detection-only annotation, not an applied remediation.
+type AppSecVerdict struct {
+	Action     string    `json:"action"`
+	HTTPStatus int       `json:"httpStatus,omitempty"` // status received from AppSec, not the original response
+	CheckedAt  time.Time `json:"checkedAt"`
+}
+
+type NamespaceCrossing struct {
+	Src      string   `json:"src"`
+	Dst      string   `json:"dst"`
+	Via      string   `json:"via"`
+	Signals  []string `json:"signals"`
+	Expected bool     `json:"expected"`
+}
+
+// PolicyVerdict is one Cilium policy decision (a PolicyVerdict or Drop event
+// from Hubble): what Cilium did with a new flow, and which
+// CiliumNetworkPolicy / CiliumClusterwideNetworkPolicy decided it.
+type PolicyVerdict struct {
+	// Verdict: "FORWARDED" | "DROPPED" | "AUDIT" | "ERROR" | ...
+	Verdict string `json:"verdict"`
+	// Direction: "ingress" | "egress" ("" when Hubble doesn't say).
+	Direction string `json:"direction,omitempty"`
+	// Event: "policy-verdict" (a policy decision on a new flow) or "drop".
+	Event string `json:"event,omitempty"`
+	// MatchType is how the allowing rule matched: "l3-only", "l3-l4",
+	// "l4-only", "all", "none" (policy_match_type).
+	MatchType string `json:"matchType,omitempty"`
+	// DropReason is Cilium's drop reason, e.g. "POLICY_DENIED".
+	DropReason string `json:"dropReason,omitempty"`
+	// L4 is the transport of the flow: "TCP" | "UDP" | "ICMPv4" | ...
+	L4 string `json:"l4,omitempty"`
+	// AllowedBy / DeniedBy are the policies Cilium reports as having
+	// allowed / denied the flow in this direction (Cilium >= 1.15). An empty
+	// DeniedBy on a POLICY_DENIED drop means "no rule allowed it" (default
+	// deny once any policy selects the endpoint).
+	AllowedBy []PolicyRef `json:"allowedBy,omitempty"`
+	DeniedBy  []PolicyRef `json:"deniedBy,omitempty"`
+}
+
+// PolicyRef names a Cilium policy.
+type PolicyRef struct {
+	Kind      string `json:"kind,omitempty"` // CiliumNetworkPolicy | CiliumClusterwideNetworkPolicy | NetworkPolicy
+	Namespace string `json:"namespace,omitempty"`
+	Name      string `json:"name"`
+}
+
+// Key is the "namespace/name" (or bare name for cluster-wide) form used by
+// the policy.name filter field and the /api/policies counters.
+func (r PolicyRef) Key() string {
+	if r.Namespace == "" {
+		return r.Name
+	}
+	return r.Namespace + "/" + r.Name
 }
 
 // --- Wire messages ---------------------------------------------------------

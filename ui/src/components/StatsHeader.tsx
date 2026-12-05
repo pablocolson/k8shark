@@ -4,7 +4,7 @@ import { PROTO_COLORS } from "../constants";
 import { Sparkline } from "./Sparkline";
 import { useTheme } from "../useTheme";
 import { useWorkers } from "../useWorkers";
-import { useCaptureSession } from "../useCaptureSession";
+import type { useCaptureSession } from "../useCaptureSession";
 
 const STATUS_ORDER = ["success", "warning", "error"] as const;
 
@@ -17,6 +17,7 @@ export const StatsHeader = memo(function StatsHeader({
   stats,
   statsHistory,
   connected,
+  capture,
   onProtoClick,
   activeProto,
   onStatusClick,
@@ -25,6 +26,7 @@ export const StatsHeader = memo(function StatsHeader({
   stats: Stats | null;
   statsHistory: StatsPoint[];
   connected: boolean;
+  capture: ReturnType<typeof useCaptureSession>;
   onProtoClick?: (proto: string) => void;
   activeProto?: string | null;
   onStatusClick?: (status: string) => void;
@@ -32,7 +34,7 @@ export const StatsHeader = memo(function StatsHeader({
 }) {
   const { theme, toggleTheme } = useTheme();
   const { workers, setCapturePaused } = useWorkers();
-  const { session, error: captureError, start, stop } = useCaptureSession();
+  const { session, error: captureError, start, stop } = capture;
   const [duration, setDuration] = useState("15m");
   useEffect(() => { if (session?.defaultDuration) setDuration(session.defaultDuration); }, [session?.defaultDuration]);
   const connectedWorkers = workers.filter((w) => w.connected);
@@ -93,7 +95,7 @@ export const StatsHeader = memo(function StatsHeader({
       {!!stats?.broadcastDropped && (
         <span
           className="health-warn"
-          title={`${stats.broadcastDropped} entries dropped because this client couldn't keep up with the live stream (send buffer full) since the hub started. Traffic capture itself is unaffected — only this dashboard's view of it fell behind.`}
+          title={`${stats.broadcastDropped} entries dropped from live WebSocket delivery across dashboard clients since the hub started.`}
         >
           ⚠ {fmt(stats.broadcastDropped)} dropped
         </span>
@@ -106,7 +108,10 @@ export const StatsHeader = memo(function StatsHeader({
 
       {session ? (
         <div className="capture-session" aria-live="polite">
-          <span className={`capture-state ${session.state}`}>{session.state}</span>
+          <span
+            className={`capture-state ${session.state}`}
+            title={session.state === "stopped" ? "capture is off: no worker pod is scheduled on any node, and the hub stops re-listing cluster pods" : undefined}
+          >{session.state === "stopped" ? "capture off" : session.state}</span>
           {session.state === "stopped" ? <>
             <select aria-label="capture duration" value={duration} onChange={(e) => setDuration(e.target.value)}>
               <option value={session.defaultDuration}>{session.defaultDuration}</option>
@@ -115,8 +120,17 @@ export const StatsHeader = memo(function StatsHeader({
             </select>
             <button type="button" className="toggle" onClick={() => start(duration)}>start capture</button>
           </> : <>
-            <span className="capture-detail">{session.readyWorkers}/{session.desiredWorkers} workers{session.expiresAt ? ` · ${remaining(session.expiresAt)} left` : ""}</span>
-            <button type="button" className="toggle active" onClick={stop} disabled={session.state === "stopping"}>stop capture</button>
+            <span
+              className="capture-detail"
+              title={session.idleTimeout ? `stops on its own after ${session.idleTimeout} with no dashboard, API or MCP client` : undefined}
+            >{session.readyWorkers}/{session.desiredWorkers} workers{session.expiresAt ? ` · ${remaining(session.expiresAt)} left` : ""}{session.idleTimeout ? ` · auto-off after ${session.idleTimeout} idle` : ""}</span>
+            <button
+              type="button"
+              className="toggle active"
+              onClick={stop}
+              disabled={session.state === "stopping"}
+              title="stop now: removes every worker pod (no CPU or memory used on the nodes)"
+            >⏻ stop capture</button>
           </>}
           {captureError && <span className="capture-error" title={captureError}>⚠ capture unavailable</span>}
         </div>
@@ -130,7 +144,7 @@ export const StatsHeader = memo(function StatsHeader({
             ? "no workers connected"
             : capturePaused
               ? `resume capture on ${connectedWorkers.length === 1 ? "the connected node" : `all ${connectedWorkers.length} connected nodes`}`
-              : `pause capture on ${connectedWorkers.length === 1 ? "the connected node" : `all ${connectedWorkers.length} connected nodes`} — the worker stays connected, it just stops turning what it reads into entries`
+              : `pause capture on ${connectedWorkers.length === 1 ? "the connected node" : `all ${connectedWorkers.length} connected nodes`} — closes the packet socket, but the worker pods keep running; enable capture.onDemand in the Helm chart to remove them entirely`
         }
       >
         {capturePaused ? "▶ resume capture" : "⏸ pause capture"}

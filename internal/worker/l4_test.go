@@ -396,30 +396,31 @@ func TestCompleteResponsePairWaitSwitch(t *testing.T) {
 	s := newSink("", "", "n", discardLogger())
 	p := newPipeline(s, "n", "1.2.3.4", discardLogger())
 	const key = "10.0.0.1:1234|10.0.0.2:80"
+	flow := connID{srcIP: "10.0.0.2", dstIP: "10.0.0.1", srcPort: 80, dstPort: 1234}.responseFlow(api.ProtocolHTTP)
 	budget := time.Duration(completeResponsePairRetries) * completeResponsePairDelay
 
 	// Not registered as AF_PACKET-fed => the conservative default is kept.
 	start := time.Now()
-	p.completeResponse(key, api.Payload{}, 200, "success", time.Time{})
+	p.completeResponse(flow, api.Payload{}, 200, "success", time.Time{})
 	if el := time.Since(start); el < budget {
 		t.Errorf("unregistered conn gave up after %v, want it to spend the ~%v TLS-race budget", el, budget)
 	}
 
 	// Registered => no wait at all.
-	p.addAFPacketStream(key)
+	p.addPairingStream(key, true)
 	start = time.Now()
-	p.completeResponse(key, api.Payload{}, 200, "success", time.Time{})
+	p.completeResponse(flow, api.Payload{}, 200, "success", time.Time{})
 	if el := time.Since(start); el > completeResponsePairDelay {
 		t.Errorf("AF_PACKET conn slept %v on an unpairable response, want no wait", el)
 	}
-	if got := drain(s); len(got) != 0 {
-		t.Fatalf("unpairable responses emitted %d entries, want 0", len(got))
+	if got := drain(s); len(got) != 2 || got[0].Pairing != api.PairingUnpairedResponse || got[1].Pairing != api.PairingUnpairedResponse {
+		t.Fatalf("unpairable responses = %+v, want two standalone responses", got)
 	}
 
 	// Pairing itself is untouched by the switch.
 	p.enqueueRequest(key, api.ProtocolHTTP, api.Payload{Summary: "GET /x"},
 		api.Endpoint{IP: "10.0.0.1", Port: 1234}, api.Endpoint{IP: "10.0.0.2", Port: 80})
-	p.completeResponse(key, api.Payload{Summary: "200 OK"}, 200, "success", time.Time{})
+	p.completeResponse(flow, api.Payload{Summary: "200 OK"}, 200, "success", time.Time{})
 	got := drain(s)
 	if len(got) != 1 || got[0].Request.Summary != "GET /x" || got[0].Response.Summary != "200 OK" {
 		t.Fatalf("paired emit = %+v, want a single GET /x <-> 200 OK entry", got)
@@ -427,20 +428,20 @@ func TestCompleteResponsePairWaitSwitch(t *testing.T) {
 
 	// Both directions register under the same key, so the refcount must
 	// outlive the first direction's exit and clean up after the last.
-	p.addAFPacketStream(key)
-	p.removeAFPacketStream(key)
+	p.addPairingStream(key, true)
+	p.removePairingStream(key, true)
 	p.mu.Lock()
-	n, present := p.afPacketStreams[key]
+	stream := p.pairingStreams[key]
 	p.mu.Unlock()
-	if !present || n != 1 {
-		t.Errorf("afPacketStreams[key] = %d (present=%v), want 1 — refcount dropped a live direction", n, present)
+	if stream == nil || stream.afPacket != 1 {
+		t.Errorf("pairingStreams[key] = %+v, want one live AF_PACKET direction", stream)
 	}
-	p.removeAFPacketStream(key)
+	p.removePairingStream(key, true)
 	p.mu.Lock()
-	_, present = p.afPacketStreams[key]
+	_, present := p.pairingStreams[key]
 	p.mu.Unlock()
 	if present {
-		t.Error("afPacketStreams entry leaked after the last direction exited")
+		t.Error("pairingStreams entry leaked after the last direction exited")
 	}
 }
 
@@ -572,8 +573,8 @@ func TestConsumeHTTPPairsResponseOvertakingRequestBody(t *testing.T) {
 	key := connKey(rNet, rTr)
 	// AF_PACKET-fed, so completeResponse spends no retry budget: the pairing
 	// has to be right on the first look.
-	p.addAFPacketStream(key)
-	defer p.removeAFPacketStream(key)
+	p.addPairingStream(key, true)
+	defer p.removePairingStream(key, true)
 
 	p.consumeHTTP(rNet, rTr, &stepReader{
 		chunks: []string{
@@ -611,75 +612,48 @@ func TestConsumeHTTPPairsResponseOvertakingRequestBody(t *testing.T) {
 func TestGCSweepsStaleAndKeepsFresh(t *testing.T) {
 	s := newSink("", "", "n", discardLogger())
 	p := newPipeline(s, "n", "1.2.3.4", discardLogger())
-	old := time.Now().Add(-time.Hour)
+	fresh := time.Now()
+	old := fresh.Add(-time.Hour)
 
 	// Enough entries to span several gcDeleteBatch batches.
 	const n = 3 * gcDeleteBatch
 	p.mu.Lock()
 	for i := 0; i < n; i++ {
 		k := "stale-" + strconv.Itoa(i)
-		p.dns[k] = &dnsPending{ts: old}
+		p.dns[dnsPairKey{clientIP: k}] = &dnsPending{ts: old}
 		p.conns[k] = &connState{reqs: []*pendingReq{{ts: old}}}
+		p.pairingStreams[k] = &pairingStream{refs: 1, afPacket: 1}
+		p.mongo[k] = &mongoPending{ts: old}
 		p.kafka[k] = &kafkaPending{ts: old}
 	}
-	p.dns["fresh"] = &dnsPending{ts: time.Now()}
-	p.conns["fresh"] = &connState{reqs: []*pendingReq{{ts: time.Now()}}}
-	p.kafka["fresh"] = &kafkaPending{ts: time.Now()}
-	// A connection whose oldest request is stale but which also holds a fresh
-	// one must be pruned, not deleted.
-	p.conns["mixed"] = &connState{reqs: []*pendingReq{{ts: old}, {ts: time.Now()}}}
+	dnsFresh := dnsPairKey{clientIP: "fresh"}
+	p.dns[dnsFresh] = &dnsPending{ts: fresh}
+	p.conns["fresh"] = &connState{reqs: []*pendingReq{{ts: fresh}}}
+	p.mongo["fresh"] = &mongoPending{ts: fresh}
+	p.kafka["fresh"] = &kafkaPending{ts: fresh}
+	// A live mixed connection must retire its whole queue but stay unsynced.
+	p.conns["mixed"] = &connState{reqs: []*pendingReq{{ts: old}, {ts: fresh}}}
+	p.pairingStreams["mixed"] = &pairingStream{refs: 1, afPacket: 1}
 	p.mu.Unlock()
 
 	p.gc()
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if len(p.dns) != 1 || p.dns["fresh"] == nil {
+	if len(p.dns) != 1 || p.dns[dnsFresh] == nil {
 		t.Errorf("p.dns = %d entries, want just the fresh one", len(p.dns))
+	}
+	if len(p.mongo) != 1 || p.mongo["fresh"] == nil {
+		t.Errorf("p.mongo = %d entries, want just the fresh one", len(p.mongo))
 	}
 	if len(p.kafka) != 1 || p.kafka["fresh"] == nil {
 		t.Errorf("p.kafka = %d entries, want just the fresh one", len(p.kafka))
 	}
-	if len(p.conns) != 2 || p.conns["fresh"] == nil {
-		t.Errorf("p.conns = %d entries, want fresh + mixed", len(p.conns))
+	if len(p.conns) != 1 || p.conns["fresh"] == nil {
+		t.Errorf("p.conns = %d entries, want only the fresh connection", len(p.conns))
 	}
-	if cs := p.conns["mixed"]; cs == nil || len(cs.reqs) != 1 {
-		t.Errorf("mixed conn = %+v, want its one fresh request kept", cs)
-	}
-}
-
-// TestMaxPendingCapEvicts is the p.conns/p.dns analogue of
-// TestMaxFlowsCapEvicts: a capture that only ever sees requests (or queries)
-// must not grow the pairing maps without bound between gc cycles.
-func TestMaxPendingCapEvicts(t *testing.T) {
-	orig := maxPending
-	maxPending = 4
-	defer func() { maxPending = orig }()
-
-	s := newSink("", "", "n", discardLogger())
-	p := newPipeline(s, "n", "1.2.3.4", discardLogger())
-	for i := 0; i < 20; i++ {
-		p.enqueueRequestOnly("c"+strconv.Itoa(i), api.ProtocolHTTP, api.Payload{}, api.Endpoint{}, api.Endpoint{})
-	}
-	p.mu.Lock()
-	nConns := len(p.conns)
-	// p.mongo/p.kafka are only inserted into from dissectors this file doesn't
-	// own, so their ceiling is enforced by gc's trim rather than at insert.
-	for i := 0; i < 20; i++ {
-		p.mongo["m"+strconv.Itoa(i)] = &mongoPending{ts: time.Now()}
-		p.kafka["k"+strconv.Itoa(i)] = &kafkaPending{ts: time.Now()}
-	}
-	p.mu.Unlock()
-	if nConns > maxPending {
-		t.Errorf("len(p.conns) = %d, want <= maxPending (%d)", nConns, maxPending)
-	}
-
-	p.gc()
-
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if len(p.mongo) > maxPending || len(p.kafka) > maxPending {
-		t.Errorf("after gc: mongo=%d kafka=%d, want both <= %d", len(p.mongo), len(p.kafka), maxPending)
+	if reason := p.unsyncedLocked("mixed"); reason != pairingExpired {
+		t.Errorf("mixed conn pairing reason = %q, want %q", reason, pairingExpired)
 	}
 }
 

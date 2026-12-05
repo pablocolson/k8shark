@@ -42,6 +42,7 @@ var amqpOps = []struct {
 	{"Basic", "Deliver", "DELIVER orders/new tag=42", "orders", "new", "", `{"order":4821}`, "success", 42, "req-4821", ""},
 	{"Queue", "Declare", "QUEUE.DECLARE payments", "", "", "payments", "", "success", 0, "", ""},
 	{"Basic", "Ack", "ACK tag=42", "", "", "", "", "success", 42, "", ""},
+	{"Basic", "Reject", "REJECT tag=42", "", "", "", "", "error", 42, "", ""},
 	{"Basic", "Return", "RETURN 312 orders/lost", "orders", "lost", "", "", "error", 0, "", ""},
 	{"Connection", "Close", "CONNECTION.CLOSE 320 CONNECTION_FORCED", "", "", "", "", "error", 0, "", ""},
 }
@@ -82,12 +83,14 @@ var kafkaOpsDemo = []struct {
 	apiKey     string
 	apiVersion int
 	topic      string
+	groupID    string
 }{
-	{"Produce", 9, "orders"},
-	{"Fetch", 12, "orders"},
-	{"Produce", 9, "payments"},
-	{"Metadata", 9, ""},
-	{"ApiVersions", 3, ""},
+	{"Produce", 9, "orders", ""},
+	{"Fetch", 12, "", ""},
+	{"Produce", 9, "payments", ""},
+	{"Metadata", 9, "", ""},
+	{"ApiVersions", 3, "", ""},
+	{"Heartbeat", 4, "", "shop-orders"},
 }
 
 // runDemo emits synthetic entries to the sink at roughly rps until stopped.
@@ -120,6 +123,16 @@ func genEntry(rnd *rand.Rand, node, nodeIP string, seq int64) *api.Entry {
 	for dst.name == src.name {
 		dst = demoServices[rnd.Intn(len(demoServices))]
 	}
+	kind := rnd.Intn(12)
+	hairpin := false
+	switch seq % 20 {
+	case 0:
+		src, dst, kind = demoServices[0], demoServices[5], 11
+	case 1:
+		src, dst, kind = demoServices[5], demoServices[1], 11
+	case 2:
+		src, dst, kind, hairpin = demoServices[0], service{ip: "192.0.2.10"}, 11, true
+	}
 	now := time.Now()
 	id := node + "-" + strconv.FormatInt(now.UnixNano(), 36) + "-" + strconv.FormatInt(seq, 36)
 	elapsed := int64(rnd.Intn(180) + 1)
@@ -133,7 +146,7 @@ func genEntry(rnd *rand.Rand, node, nodeIP string, seq int64) *api.Entry {
 		Source:    api.Endpoint{IP: src.ip, Port: 30000 + rnd.Intn(20000), Name: src.name, Namespace: src.ns},
 	}
 
-	switch rnd.Intn(12) {
+	switch kind {
 	case 0, 1: // DNS
 		q := dnsNames[rnd.Intn(len(dnsNames))]
 		e.Protocol = api.ProtocolDNS
@@ -141,18 +154,23 @@ func genEntry(rnd *rand.Rand, node, nodeIP string, seq int64) *api.Entry {
 		id := rnd.Intn(65535)
 		e.Request = api.Payload{
 			Question: q, Summary: "A? " + q,
-			DNS: &api.DNSDetail{ID: id, Questions: []api.DNSQuestion{{Name: q, Type: "A", Class: "IN"}}},
+			DNS: &api.DNSDetail{ID: id, Transport: "udp", Questions: []api.DNSQuestion{{Name: q, Type: "A", Class: "IN"}}},
 		}
-		if rnd.Intn(12) == 0 { // NXDOMAIN
+		switch rnd.Intn(12) {
+		case 0:
 			e.Response = api.Payload{Summary: "NXDOMAIN", DNS: &api.DNSDetail{
-				ID: id, Rcode: "NXDOMAIN", RecursionAvl: true,
+				ID: id, Rcode: "NXDOMAIN", Transport: "udp", Outcome: "nxdomain", RecursionAvl: true,
 				Authority: []api.DNSRecord{{Name: "cluster.local", Type: "SOA", TTL: 30, Data: "ns.dns.svc.cluster.local. hostmaster. 1 3600"}},
 			}}
 			e.Status, e.StatusCode = "error", 0
-		} else {
+		case 1:
+			e.Request.DNS.Outcome = "no-reply"
+			e.Pairing, e.PairingReason = api.PairingUnpairedRequest, "no reply observed"
+			e.Status, e.ElapsedMs = "warning", 0
+		default:
 			answer := fmt.Sprintf("10.0.%d.%d", rnd.Intn(4), rnd.Intn(255))
 			e.Response = api.Payload{Answer: answer, Summary: "answer", DNS: &api.DNSDetail{
-				ID: id, Rcode: "NOERROR", RecursionAvl: true,
+				ID: id, Rcode: "NOERROR", Transport: "udp", Outcome: "answer", RecursionAvl: true,
 				Answers: []api.DNSRecord{{Name: q, Type: "A", TTL: uint32(30 + rnd.Intn(300)), Data: answer}},
 			}}
 			e.Status, e.StatusCode = "success", 0
@@ -220,10 +238,29 @@ func genEntry(rnd *rand.Rand, node, nodeIP string, seq int64) *api.Entry {
 		op := amqpOps[rnd.Intn(len(amqpOps))]
 		e.Protocol = api.ProtocolAMQP
 		e.Destination = api.Endpoint{IP: "10.0.2.25", Port: 5672, Name: "rabbitmq", Namespace: "platform"}
+		detail := &api.AMQPDetail{Channel: new(uint16(1))}
+		switch op.method {
+		case "Deliver":
+			detail.Redelivered = new(true)
+			e.Source, e.Destination = e.Destination, e.Source
+		case "Ack":
+			detail.Multiple = new(true)
+		case "Reject":
+			detail.Requeue = new(false)
+		case "Return":
+			e.Source, e.Destination = e.Destination, e.Source
+		case "Close":
+			detail.Channel = new(uint16(0))
+			e.Source, e.Destination = e.Destination, e.Source
+		}
+		if op.tag != 0 {
+			detail.DeliveryTag = strconv.FormatUint(op.tag, 10)
+		}
 		e.Request = api.Payload{
 			Class: op.class, Method: op.method,
 			Exchange: op.exchange, RoutingKey: op.rk, Queue: op.queue, DeliveryTag: op.tag,
 			CorrelationID: op.corrID, ReplyTo: op.replyTo,
+			AMQP:    detail,
 			Summary: op.summary,
 		}
 		if op.body != "" {
@@ -233,6 +270,7 @@ func genEntry(rnd *rand.Rand, node, nodeIP string, seq int64) *api.Entry {
 		}
 		e.Response = api.Payload{Summary: op.summary}
 		e.Status, e.StatusCode = op.status, 0
+		e.ElapsedMs = 0
 	default: // HTTP
 		method := httpMethods[rnd.Intn(len(httpMethods))]
 		path := httpPaths[rnd.Intn(len(httpPaths))]
@@ -244,6 +282,9 @@ func genEntry(rnd *rand.Rand, node, nodeIP string, seq int64) *api.Entry {
 			reqCT = "application/json"
 		}
 		host := dst.name + "." + dst.ns
+		if hairpin {
+			e.Destination.Port, host = 80, "auth.demo.example"
+		}
 		e.Request = api.Payload{
 			Method:      method,
 			Path:        path,
@@ -519,17 +560,28 @@ func genKafka(rnd *rand.Rand, e *api.Entry) {
 		Summary: kafkaSummary(op.apiKey, op.apiVersion, op.topic),
 		Kafka: &api.KafkaDetail{
 			APIKey: op.apiKey, APIVersion: op.apiVersion, Topic: op.topic,
-			ClientID: "demo-producer", CorrelationID: corrID,
+			ClientID: "demo-client", CorrelationID: corrID, GroupID: op.groupID,
 		},
 	}
-	if rnd.Intn(20) == 0 {
+	detail := &api.KafkaDetail{DecodeState: api.KafkaDecoded}
+	switch {
+	case op.apiKey == "Fetch" || op.apiKey == "Metadata":
+		detail.DecodeState = api.KafkaUnknown
+		e.Response = api.Payload{Summary: "outcome unknown", Kafka: detail}
+		e.Status, e.StatusCode = "", 0
+	case op.apiKey == "Produce" && rnd.Intn(20) == 0:
 		// UNKNOWN_TOPIC_OR_PARTITION (3)
-		e.Response = api.Payload{Summary: "error 3", Kafka: &api.KafkaDetail{ErrorCode: 3}}
+		detail.ErrorCode, detail.ErrorTopic, detail.ErrorPartition = 3, op.topic, new(int32(1))
+		e.Response = api.Payload{Summary: "error 3", Kafka: detail}
 		e.Status, e.StatusCode = "error", 0
-		return
+	case op.apiKey == "Produce" && rnd.Intn(20) == 0:
+		detail.DecodeState = api.KafkaPartial
+		e.Response = api.Payload{Summary: "outcome partially decoded", Kafka: detail}
+		e.Status, e.StatusCode = "", 0
+	default:
+		e.Response = api.Payload{Summary: "ok", Kafka: detail}
+		e.Status, e.StatusCode = "success", 0
 	}
-	e.Response = api.Payload{Summary: "ok"}
-	e.Status, e.StatusCode = "success", 0
 }
 
 // pgDemoTag builds a plausible CommandComplete tag from a demo SQL statement.

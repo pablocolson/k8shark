@@ -8,9 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
-	"net/url"
 	"os"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -23,6 +21,11 @@ import (
 // can't wedge the pump for the OS TCP timeout (minutes) while the buffer
 // silently drops all capture.
 const sinkWriteTimeout = 10 * time.Second
+
+const (
+	sinkConnectTimeout = 3 * time.Second // dial, upgrade and hello share this bound
+	sinkDrainTimeout   = 2 * time.Second // including an in-flight write
+)
 
 // sinkStatsInterval is how often the sink self-reports drop counters and
 // capture state to the hub (surfaced at /api/workers).
@@ -109,9 +112,6 @@ type sink struct {
 	// the FIFO request/response pairing can't silently desync across the hole
 	// (see pipeline.go lossReader). Set by the pipeline via p.sink.tcpLossEvents.
 	tcpLossEvents atomic.Uint64
-
-	mu   sync.Mutex
-	conn *websocket.Conn
 }
 
 func newSink(hubURL, hubToken, node string, log *slog.Logger) *sink {
@@ -172,7 +172,8 @@ func (s *sink) run(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		if err := s.connect(); err != nil {
+		conn, err := s.connect(ctx)
+		if err != nil {
 			s.log.Debug("hub connect failed, retrying", "url", s.hubURL, "err", err)
 			if !sleepCtx(ctx, 2*time.Second) {
 				return
@@ -180,7 +181,10 @@ func (s *sink) run(ctx context.Context) {
 			continue
 		}
 		s.log.Info("connected to hub", "url", s.hubURL)
-		s.pump(ctx)
+		s.pump(ctx, conn)
+		if ctx.Err() != nil {
+			return
+		}
 		s.log.Debug("hub connection lost, reconnecting")
 		if !sleepCtx(ctx, time.Second) {
 			return
@@ -198,28 +202,29 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 	}
 }
 
-func (s *sink) connect() error {
-	u, err := url.Parse(s.hubURL)
-	if err != nil {
-		return err
-	}
+func (s *sink) connect(ctx context.Context) (*websocket.Conn, error) {
+	ctx, cancel := context.WithTimeout(ctx, sinkConnectTimeout)
+	defer cancel()
 	var hdr http.Header
 	if s.hubToken != "" {
 		hdr = http.Header{"Authorization": {"Bearer " + s.hubToken}}
 	}
-	conn, _, err := s.dialer.Dial(u.String(), hdr)
+	conn, _, err := s.dialer.DialContext(ctx, s.hubURL, hdr)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	s.mu.Lock()
-	s.conn = conn
-	s.mu.Unlock()
 
 	hello, _ := json.Marshal(api.Envelope{
 		Type:  api.MsgHello,
 		Hello: &api.Hello{Node: s.node, Version: config.Ver()},
 	})
-	return conn.WriteMessage(websocket.TextMessage, hello)
+	deadline, _ := ctx.Deadline()
+	_ = conn.SetWriteDeadline(deadline)
+	if err := conn.WriteMessage(websocket.TextMessage, hello); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	return conn, nil
 }
 
 // reader consumes control frames (currently just pause/resume) from the hub
@@ -313,28 +318,44 @@ drain:
 }
 
 // pump writes buffered entries (plus a periodic self-report frame) to the
-// current connection until it errors or ctx is cancelled.
-func (s *sink) pump(ctx context.Context) {
-	s.mu.Lock()
-	conn := s.conn
-	s.mu.Unlock()
-	if conn == nil {
-		return
-	}
-	defer conn.Close()
-	go s.reader(conn)
+// current connection until it errors. Cancellation drains the queue and
+// closes the connection within the shutdown budget.
+func (s *sink) pump(ctx context.Context, conn *websocket.Conn) {
+	readerDone := make(chan struct{})
+	go func() {
+		defer close(readerDone)
+		s.reader(conn)
+	}()
+	defer func() {
+		_ = conn.Close()
+		<-readerDone
+	}()
 
-	write := func(b []byte) error {
-		_ = conn.SetWriteDeadline(time.Now().Add(sinkWriteTimeout))
-		return conn.WriteMessage(websocket.TextMessage, b)
-	}
+	// A write already in progress may have the longer normal write deadline.
+	// Close the socket if it outlives the shutdown budget.
+	pumpDone := make(chan struct{})
+	defer close(pumpDone)
+	stopWatch := context.AfterFunc(ctx, func() {
+		select {
+		case <-pumpDone:
+		case <-time.After(sinkDrainTimeout):
+			_ = conn.Close()
+		}
+	})
+	defer stopWatch()
 
 	stats := time.NewTicker(sinkStatsInterval)
 	defer stats.Stop()
 
 	for {
+		if ctx.Err() != nil {
+			s.drain(conn, time.Now().Add(sinkDrainTimeout))
+			return
+		}
 		select {
 		case <-ctx.Done():
+			continue
+		case <-readerDone:
 			return
 		case <-stats.C:
 			b, err := json.Marshal(api.Envelope{Type: api.MsgWorkerStats, WorkerStats: &api.WorkerStats{
@@ -354,24 +375,49 @@ func (s *sink) pump(ctx context.Context) {
 			if err != nil {
 				continue
 			}
-			if write(b) != nil {
+			_ = conn.SetWriteDeadline(time.Now().Add(sinkWriteTimeout))
+			if conn.WriteMessage(websocket.TextMessage, b) != nil {
 				return
 			}
 		case e := <-s.ch:
-			frame, batched := s.assembleBatch(e)
-			if len(batched) == 0 {
-				continue
-			}
-			if write(frame) != nil {
-				// Requeue everything we failed to send, then bail to
-				// reconnect. emit() drops on a full buffer exactly as it does
-				// for fresh capture, so a wedged hub can't grow the queue.
-				for _, re := range batched {
-					s.emit(re)
-				}
+			if err := s.writeEntries(conn, e, time.Now().Add(sinkWriteTimeout)); err != nil {
 				return
 			}
-			s.sent.Add(uint64(len(batched)))
+		}
+	}
+}
+
+func (s *sink) writeEntries(conn *websocket.Conn, first *api.Entry, deadline time.Time) error {
+	frame, batched := s.assembleBatch(first)
+	if len(batched) == 0 {
+		return nil
+	}
+	_ = conn.SetWriteDeadline(deadline)
+	if err := conn.WriteMessage(websocket.TextMessage, frame); err != nil {
+		// Requeue exactly the in-flight entries so a reconnect can retry.
+		// emit keeps the buffer bounded if fresh capture has filled it.
+		for _, e := range batched {
+			s.emit(e)
+		}
+		return err
+	}
+	s.sent.Add(uint64(len(batched)))
+	return nil
+}
+
+func (s *sink) drain(conn *websocket.Conn, deadline time.Time) {
+	defer func() {
+		_ = conn.WriteControl(websocket.CloseMessage,
+			websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), deadline)
+	}()
+	for time.Now().Before(deadline) {
+		select {
+		case e := <-s.ch:
+			if err := s.writeEntries(conn, e, deadline); err != nil {
+				return
+			}
+		default:
+			return
 		}
 	}
 }

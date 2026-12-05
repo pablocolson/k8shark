@@ -1,0 +1,23 @@
+k8shark {{ .Chart.AppVersion }} installed in namespace {{ .Release.Namespace }}.
+
+Open the dashboard:
+  kubectl -n {{ .Release.Namespace }} port-forward svc/k8shark-front 8899:{{ .Values.front.port }}
+  then browse http://localhost:8899
+{{- if .Values.capture.onDemand.enabled }}
+
+Capture is on demand: no worker runs until you start a session in the UI.
+{{- end }}
+{{- if not (or .Values.hub.apiToken .Values.hub.workerToken .Values.hub.adminToken) }}
+
+WARNING: the hub API is UNAUTHENTICATED.
+{{- if .Values.networkPolicy.enabled }}
+  networkPolicy limits who can reach it, but any allowed pod (and anyone with
+  port-forward rights) can read all captured traffic, inject entries and
+  start/pause capture.
+{{- else }}
+  Any pod in the cluster can read all captured traffic (including request
+  bodies and eBPF-decrypted TLS), inject forged entries and start/pause capture.
+{{- end }}
+  Set --set hub.apiToken=$(openssl rand -hex 24), or install with
+  `k8shark tap`, which generates one. /metrics is never authenticated.
+{{- end }}

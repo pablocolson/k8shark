@@ -75,6 +75,15 @@ func TestHandleEntriesTimeRange(t *testing.T) {
 	}
 
 	rec = httptest.NewRecorder()
+	q := "/api/entries?since=" + now.Add(-time.Hour).UTC().Format(time.RFC3339Nano) +
+		"&until=" + now.UTC().Format(time.RFC3339Nano)
+	s.handleEntries(rec, httptest.NewRequest(http.MethodGet, q, nil))
+	body = rec.Body.String()
+	if !strings.Contains(body, `"old"`) || strings.Contains(body, `"new"`) {
+		t.Errorf("[since, until) returned wrong window:\n%s", body)
+	}
+
+	rec = httptest.NewRecorder()
 	s.handleEntries(rec, httptest.NewRequest(http.MethodGet, "/api/entries?since=bogus", nil))
 	if rec.Code != http.StatusBadRequest {
 		t.Errorf("since=bogus status = %d, want 400", rec.Code)

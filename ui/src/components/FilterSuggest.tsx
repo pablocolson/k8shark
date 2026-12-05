@@ -1,3 +1,4 @@
+import { iflString } from "../iflClause";
 import { useEffect, useMemo, useState } from "react";
 import type { CaretContext } from "../filterParse";
 import type { FieldMeta, FieldType, FieldValue } from "../types";
@@ -108,7 +109,7 @@ function buildItems(
 export function renderInsertion(kind: CaretContext["kind"], fieldType: FieldType | undefined, text: string): string {
   if (kind === "value") {
     if (fieldType === "number") return text;
-    return `"${text.replace(/(["\\])/g, "\\$1")}"`;
+    return iflString(text);
   }
   return `${text} `;
 }

@@ -1,9 +1,10 @@
 import type { KeyboardEvent, PointerEvent as ReactPointerEvent, ReactNode } from "react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { curlCommand } from "../curl";
-import { conversationClause, endpointClause } from "../iflClause";
+import { conversationClause, endpointSideClause, iflString } from "../iflClause";
 import { rawBytes, renderHexDump } from "../rawView";
-import type { Entry, L4Info, Payload, PGColumn, RawView } from "../types";
+import type { Entry, KafkaDetail, L4Info, Payload, PGColumn, PolicyRef, PolicyVerdict, RawView } from "../types";
+import { policyKey } from "../policy";
 
 type TabId = "overview" | "request" | "response" | "headers" | "body" | "raw" | "l4";
 
@@ -72,15 +73,20 @@ export function EntryDetail({
   entry,
   onClose,
   onApply,
+  onOpenTrace,
 }: {
   entry: Entry;
   onClose: () => void;
-  onApply?: (filter: string) => void;
+  onApply?: (clause: string) => void;
+  onOpenTrace?: (clause: string) => void;
 }) {
   const tabs = useMemo(() => visibleTabs(entry), [entry]);
   const [tab, setTab] = useState<TabId>("overview");
   const tabRefs = useRef<Partial<Record<TabId, HTMLButtonElement | null>>>({});
   const { width, onResizeStart, onReset } = usePanelWidth();
+  const closeRef = useRef<HTMLButtonElement>(null);
+  useEffect(() => closeRef.current?.focus(), []);
+
 
   // Reset to Overview when switching entries so we never land on a now-empty tab.
   useEffect(() => setTab("overview"), [entry.id]);
@@ -115,57 +121,63 @@ export function EntryDetail({
       />
       <div className="detail-head">
         <span className={`proto-badge big st-${entry.status}`}>{entry.protocol}</span>
-        <span className="detail-title mono">{entry.request.summary}</span>
-        {entry.protocol === "http" && <CurlButton entry={entry} />}
-        <button className="icon-btn" onClick={onClose} title="close" aria-label="close">
+        {entry.pairing && (
+          <span className="pairing-badge" title={entry.pairingReason}>
+            {entry.pairing === "unpaired-request" ? "unpaired request" : "unpaired response"}
+          </span>
+        )}
+        <span className="detail-title mono">
+          {entry.pairing === "unpaired-response" ? entry.response.summary : entry.request.summary}
+        </span>
+        {entry.protocol === "http" && entry.pairing !== "unpaired-response" && <CurlButton entry={entry} />}
+        <button ref={closeRef} type="button" className="icon-btn" onClick={onClose} title="close" aria-label="close">
           ✕
         </button>
       </div>
 
       <div className="detail-meta">
-        <Meta k="status" v={String(entry.statusCode || entry.status || "—")} />
-        <Meta k="latency" v={`${entry.elapsedMs} ms`} />
+        <Meta k="status" v={String(entry.statusCode || entry.status || (entry.protocol === "kafka" ? "unknown" : "—"))} />
+        {entry.protocol !== "amqp" && <Meta k="latency" v={entry.pairing ? "—" : `${entry.elapsedMs} ms`} />}
         <Meta k="node" v={entry.node} sub={entry.nodeIp} />
         <Meta k="time" v={new Date(entry.timestamp).toLocaleString([], { hour12: false })} />
+        {entry.appsec && (
+          <Meta
+            k="AppSec"
+            v={`${entry.appsec.action}${entry.appsec.httpStatus ? ` (HTTP ${entry.appsec.httpStatus})` : ""}`}
+            sub={`Detection only · ${new Date(entry.appsec.checkedAt).toLocaleString()}`}
+          />
+        )}
+        {entry.pairingReason && <Meta k="pairing" v={entry.pairingReason} />}
       </div>
 
-      {/* EXT-3: end-to-end trace/request id, with a pivot to every entry sharing
-          it — mirrors the endpoint/conversation onApply actions below. */}
       {entry.traceId && (
         <div className="detail-meta detail-trace">
           <Meta k="trace" v={entry.traceId} />
-          {onApply && (
-            <button
-              type="button"
-              className="toggle"
-              onClick={() => onApply(`trace.id == "${entry.traceId}"`)}
-              title="view whole trace — filter to every entry sharing this trace/request id"
-              aria-label="view whole trace — filter to every entry sharing this trace/request id"
+          {onOpenTrace && (
+            <button type="button" className="toggle"
+              onClick={() => onOpenTrace(`trace.id == ${iflString(entry.traceId!)}`)}
+              title="Search the whole retained history for this trace"
             >
-              view whole trace
+              Open whole trace
             </button>
           )}
         </div>
       )}
 
+      {entry.policy && <PolicySection pv={entry.policy} onApply={onApply} />}
+
       <div className="detail-flow">
-        <EndpointCard title="source" ep={entry.src} onFilter={onApply && (() => onApply(endpointClause(entry.src)))} />
-        <button
-          type="button"
-          className="arrow"
-          disabled={!onApply}
-          onClick={() => onApply?.(conversationClause(entry.src, entry.dst))}
-          title="follow this conversation — filter to just this src/dst pair"
-          aria-label="follow this conversation — filter to just this src/dst pair"
-        >
-          →
-        </button>
-        <EndpointCard
-          title="destination"
-          ep={entry.dst}
-          onFilter={onApply && (() => onApply(endpointClause(entry.dst)))}
-        />
+        <EndpointCard title="source" ep={entry.src} />
+        <span className="arrow" aria-hidden="true">→</span>
+        <EndpointCard title="destination" ep={entry.dst} />
       </div>
+      {onApply && (
+        <div className="detail-pivots" role="group" aria-label="Filter this flow">
+          <button type="button" className="toggle" onClick={() => onApply(endpointSideClause("src", entry.src))}>Filter to source</button>
+          <button type="button" className="toggle" onClick={() => onApply(endpointSideClause("dst", entry.dst))}>Filter to destination</button>
+          <button type="button" className="toggle" onClick={() => onApply(conversationClause(entry.src, entry.dst))}>Follow this pair</button>
+        </div>
+      )}
 
       <div className="tabs" role="tablist" aria-label="entry detail sections" onKeyDown={onTabKeyDown}>
         {tabs.map((t) => (
@@ -226,10 +238,15 @@ function OverviewTab({ entry }: { entry: Entry }) {
     push(rows, "status", rs.statusCode);
     push(rows, "content-type", rs.contentType);
   } else if (proto === "dns") {
+    const dns = rs.dns ?? rq.dns;
     push(rows, "question", rq.question);
     push(rows, "type", rq.dns?.questions?.[0]?.type);
     push(rows, "answer", rs.answer);
     push(rows, "rcode", rs.dns?.rcode);
+    const outcome = dns?.outcome;
+    push(rows, "outcome", outcome === "no-reply" ? "no reply observed" : outcome === "nodata" ? "no data" : outcome);
+    push(rows, "transport", dns?.transport);
+    push(rows, "truncated (TC)", dns?.transport ? (dns.truncated ? "yes" : "no") : undefined);
   } else if (proto === "redis" || proto === "valkey") {
     push(rows, "command", rq.command);
     push(rows, "db", rq.redis?.dbIndex);
@@ -259,13 +276,11 @@ function OverviewTab({ entry }: { entry: Entry }) {
     push(rows, "version", rq.kafka?.apiVersion);
     push(rows, "topic", rq.kafka?.topic);
     push(rows, "client id", rq.kafka?.clientId);
-    push(rows, "error code", rs.kafka?.errorCode);
+    push(rows, "group id", rq.kafka?.groupId);
+    kafkaResponseRows(rows, rs.kafka);
   } else if (proto === "amqp") {
-    push(rows, "class", rq.class);
-    push(rows, "method", rq.method);
-    push(rows, "exchange", rq.exchange);
-    push(rows, "routing key", rq.routingKey);
-    push(rows, "queue", rq.queue);
+    push(rows, "direction", `${entry.src.name || entry.src.ip} → ${entry.dst.name || entry.dst.ip}`);
+    amqpRows(rows, rq);
   } else if (proto === "ws") {
     push(rows, "opcode", rq.wsOpcode);
     push(rows, "preview", rq.body);
@@ -347,21 +362,17 @@ function MessageTab({
       push(rows, "version", p.kafka?.apiVersion);
       push(rows, "topic", p.kafka?.topic);
       push(rows, "client id", p.kafka?.clientId);
+      push(rows, "group id", p.kafka?.groupId);
       push(rows, "correlation id", p.kafka?.correlationId);
     } else {
-      push(rows, "error code", p.kafka?.errorCode);
+      kafkaResponseRows(rows, p.kafka);
     }
   } else if (protocol === "dns" && side === "response") {
     push(rows, "rcode", p.dns?.rcode);
     push(rows, "authoritative", p.dns?.authoritative ? "yes" : undefined);
     push(rows, "recursion available", p.dns?.recursionAvailable ? "yes" : undefined);
   } else if (protocol === "amqp" && side === "request") {
-    push(rows, "class", p.class);
-    push(rows, "method", p.method);
-    push(rows, "exchange", p.exchange);
-    push(rows, "routing key", p.routingKey);
-    push(rows, "queue", p.queue);
-    push(rows, "delivery tag", p.deliveryTag);
+    amqpRows(rows, p);
   } else if (protocol === "ws" && side === "request") {
     push(rows, "opcode", p.wsOpcode);
     push(rows, "size", p.size ? `${p.size} B` : undefined);
@@ -558,6 +569,31 @@ function L4Tab({ l4 }: { l4: L4Info }) {
 
 type Row = [string, string];
 
+function kafkaResponseRows(rows: Row[], k: KafkaDetail | undefined) {
+  push(rows, "decode state", k?.decodeState);
+  push(rows, "error code", k?.errorCode?.toString() ?? (k?.decodeState === "decoded" ? "0" : undefined));
+  push(rows, "error topic", k?.errorTopic);
+  push(rows, "error partition", k?.errorPartition?.toString());
+}
+
+function amqpRows(rows: Row[], p: Payload) {
+  const a = p.amqp;
+  push(rows, "class", p.class);
+  push(rows, "method", p.method);
+  push(rows, "exchange", p.exchange);
+  push(rows, "routing key", p.routingKey);
+  push(rows, "queue", p.queue);
+  push(rows, "channel", a?.channel?.toString());
+  push(rows, "delivery tag", a?.deliveryTag ?? p.deliveryTag);
+  if (a?.multiple !== undefined || (p.method === "Reject" && a?.requeue !== undefined)) {
+    push(rows, "scope", a?.multiple
+      ? a.deliveryTag === "0" ? "all outstanding tags" : "all through this tag"
+      : "this tag only");
+  }
+  push(rows, "requeue", a?.requeue?.toString());
+  push(rows, "redelivered", a?.redelivered?.toString());
+}
+
 function push(rows: Row[], k: string, v: string | number | undefined) {
   if (v === undefined || v === null || v === "" || v === 0) return;
   rows.push([k, String(v)]);
@@ -670,6 +706,51 @@ function PGErrorBlock({ err }: { err: NonNullable<Payload["postgres"]>["error"] 
   );
 }
 
+// The Cilium verdict of a Hubble event: what Cilium did and which policy
+// decided it, each policy a pivot to every flow it decided.
+function PolicySection({ pv, onApply }: { pv: PolicyVerdict; onApply?: (clause: string) => void }) {
+  const rows: Row[] = [];
+  push(rows, "verdict", pv.verdict);
+  push(rows, "direction", pv.direction);
+  push(rows, "event", pv.event);
+  push(rows, "match", pv.matchType);
+  push(rows, "drop reason", pv.dropReason);
+  push(rows, "transport", pv.l4);
+  const refs: [string, PolicyRef][] = [
+    ...(pv.allowedBy ?? []).map((r): [string, PolicyRef] => ["allowed by", r]),
+    ...(pv.deniedBy ?? []).map((r): [string, PolicyRef] => ["denied by", r]),
+  ];
+  return (
+    <Section title="cilium policy">
+      <KV rows={rows} />
+      {refs.length === 0 && pv.dropReason === "POLICY_DENIED" && (
+        <div className="empty-note">no rule allows this flow (default deny once a policy selects the endpoint)</div>
+      )}
+      {refs.length > 0 && (
+        <ul className="policy-refs">
+          {refs.map(([label, r]) => (
+            <li key={label + policyKey(r)}>
+              <span className="policy-ref-label">{label}</span>{" "}
+              <span className="mono">{policyKey(r)}</span>
+              {r.kind && <span className="policy-kind"> {r.kind}</span>}
+              {onApply && (
+                <button
+                  type="button"
+                  className="toggle"
+                  onClick={() => onApply(`policy.name == "${policyKey(r)}"`)}
+                  title="show every flow this policy decided"
+                >
+                  flows
+                </button>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+    </Section>
+  );
+}
+
 function Section({ title, children }: { title: string; children: ReactNode }) {
   return (
     <div className="section">
@@ -679,31 +760,10 @@ function Section({ title, children }: { title: string; children: ReactNode }) {
   );
 }
 
-function EndpointCard({
-  title,
-  ep,
-  onFilter,
-}: {
-  title: string;
-  ep: Entry["src"];
-  onFilter?: () => void;
-}) {
+function EndpointCard({ title, ep }: { title: string; ep: Entry["src"] }) {
   return (
     <div className="ep-card">
-      <div className="ep-title-row">
-        <div className="ep-title">{title}</div>
-        {onFilter && (
-          <button
-            type="button"
-            className="icon-btn ep-filter-btn"
-            onClick={onFilter}
-            title={`filter on this ${title}`}
-            aria-label={`filter on this ${title} (${ep.name || ep.ip})`}
-          >
-            ⌕
-          </button>
-        )}
-      </div>
+      <div className="ep-title">{title}</div>
       <div className="ep-name mono">{ep.name || ep.ip}</div>
       <div className="ep-sub mono">
         {ep.namespace ? `${ep.namespace} · ` : ""}

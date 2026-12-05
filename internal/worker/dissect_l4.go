@@ -113,12 +113,16 @@ func (fp *segFingerprint) seenRecently(seq uint32, length int, ts time.Time) boo
 //
 // The bytes are copied because f.rawBuf keeps being appended to for the life of
 // the flow, while the emitted entry is marshaled later on the sink goroutine.
-func (f *flowState) rawView() *api.RawView {
+func (f *flowState) rawView(scrub rawScrubber) *api.RawView {
 	if len(f.rawBuf) == 0 {
 		return nil
 	}
+	data := append([]byte(nil), f.rawBuf...)
+	if scrub != nil {
+		scrub(data) // SEC-10: an undissected flow may still carry plaintext credentials
+	}
 	return &api.RawView{
-		Data:      append([]byte(nil), f.rawBuf...),
+		Data:      data,
 		Bytes:     f.rawTotal,
 		Truncated: f.rawTotal > len(f.rawBuf),
 	}
@@ -195,17 +199,18 @@ var maxFlows = 100000
 // periodic sweeps (flushFlows for p.flows, gc for the pairing maps) already
 // reap stale entries properly, by timestamp, every 15s; this cap only matters
 // for the burst between those cycles. Callers must hold the mutex guarding m.
-func evictOverCapLocked[V any](m map[string]V, cap int, counter *atomic.Uint64) {
+func evictOverCapLocked[K comparable, V any](m map[K]V, cap int, counter *atomic.Uint64) (evicted V) {
 	if len(m) <= cap {
 		return
 	}
-	for k := range m {
+	for k, v := range m {
 		delete(m, k)
 		if counter != nil {
 			counter.Add(1)
 		}
-		return
+		return v
 	}
+	return
 }
 
 // evictOverCapLocked applies the cap above to p.flows. Callers must hold flowMu.
@@ -531,7 +536,7 @@ func (p *pipeline) emitFlow(f *flowState, reason string) {
 		NodeIP:      p.nodeIP,
 		Source:      f.src,
 		Destination: f.dst,
-		Request:     api.Payload{Summary: flowLabel(f), Packets: f.packets, Bytes: f.bytes, Flags: f.flagStr(), Raw: f.rawView()},
+		Request:     api.Payload{Summary: flowLabel(f), Packets: f.packets, Bytes: f.bytes, Flags: f.flagStr(), Raw: f.rawView(p.rawScrubberFor(f.proto, true))},
 		Response:    api.Payload{Summary: reason + " · " + humanBytes(f.bytes) + " · " + strconv.FormatInt(f.packets, 10) + " pkts"},
 		Status:      status,
 		L4:          buildL4Info(f),

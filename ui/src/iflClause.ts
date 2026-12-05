@@ -1,46 +1,46 @@
-// Minimal shape for a node/endpoint that can be pivoted to via an IFL clause
-// -- satisfied structurally by both ServiceMap's graph Node and an Entry's
-// src/dst Endpoint.
 interface Locatable {
   name?: string;
+  namespace?: string;
   ip: string;
 }
 
-// endpointClause pivots to all traffic touching this identity in either role
-// (src or dst) -- preferring the k8s-resolved name, falling back to the raw
-// IP when unresolved. Shared by ServiceMap's node click and EntryDetail's
-// "filter on this source/destination" actions.
+export function iflString(value: string): string {
+  return `"${value.replace(/(["\\])/g, "\\$1")}"`;
+}
+
+export function endpointSideClause(side: "src" | "dst", ep: Locatable): string {
+  const identity = ep.name ? `${side}.name == ${iflString(ep.name)}` : `${side}.ip == ${iflString(ep.ip)}`;
+  return ep.namespace ? `${identity} and ${side}.namespace == ${iflString(ep.namespace)}` : identity;
+}
+
 export function endpointClause(ep: Locatable): string {
-  return ep.name ? `dst.name == "${ep.name}" or src.name == "${ep.name}"` : `dst.ip == "${ep.ip}" or src.ip == "${ep.ip}"`;
+  const src = endpointSideClause("src", ep);
+  const dst = endpointSideClause("dst", ep);
+  return ep.namespace ? `(${dst}) or (${src})` : `${dst} or ${src}`;
 }
 
-// conversationClause pins the filter to one exact src/dst pair (Wireshark's
-// "Follow TCP Stream" equivalent): resolved names when both sides have one
-// (more durable across a pod's ephemeral IP than pinning by IP), else the
-// raw IP pair.
 export function conversationClause(src: Locatable, dst: Locatable): string {
-  if (src.name && dst.name) return `src.name == "${src.name}" and dst.name == "${dst.name}"`;
-  return `src.ip == "${src.ip}" and dst.ip == "${dst.ip}"`;
+  return `${endpointSideClause("src", src)} and ${endpointSideClause("dst", dst)}`;
 }
 
-// groupClause pivots the Top view's aggregated rows back to matching traffic,
-// keyed on the group-by field. A namespace key is a plain name; a workload key
-// is the hub's "namespace/workload" node label (see nodeLabel in graph.go), so
-// it splits into a namespace-scoped workload match on either endpoint. When a
-// workload key has no namespace prefix (the label fell back to a bare
-// name/IP), it matches the workload field alone.
-export function groupClause(groupBy: "workload" | "namespace", key: string): string {
+// The workload union follows nodeLabel in graph.go: workload, then name, then IP.
+function workloadLabelClause(side: "src" | "dst", namespace: string, label: string): string {
+  const value = iflString(label);
+  return `${side}.namespace == ${iflString(namespace)} and (${side}.workload == ${value} or ` +
+    `(${side}.workload == "" and (${side}.name == ${value} or (${side}.name == "" and ${side}.ip == ${value}))))`;
+}
+
+export function groupClause(groupBy: "workload" | "namespace" | "src.workload" | "dst.workload" | "http_route", key: string): string {
   if (groupBy === "namespace") {
-    return `src.namespace == "${key}" or dst.namespace == "${key}"`;
+    return `src.namespace == ${iflString(key)} or dst.namespace == ${iflString(key)}`;
   }
+  if (groupBy !== "workload") return `${groupBy} == ${iflString(key)}`;
   const slash = key.indexOf("/");
-  if (slash < 0) {
-    return `src.workload == "${key}" or dst.workload == "${key}"`;
-  }
-  const ns = key.slice(0, slash);
-  const wl = key.slice(slash + 1);
-  return (
-    `(src.namespace == "${ns}" and src.workload == "${wl}") or ` +
-    `(dst.namespace == "${ns}" and dst.workload == "${wl}")`
-  );
+  const namespace = slash < 0 ? "" : key.slice(0, slash);
+  const label = key.slice(slash + 1);
+  return `(${workloadLabelClause("src", namespace, label)}) or (${workloadLabelClause("dst", namespace, label)})`;
+}
+
+export function entryIdsClause(ids: string[]): string {
+  return ids.map((id) => `entry.id == ${iflString(id)}`).join(" or ");
 }

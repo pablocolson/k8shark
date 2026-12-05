@@ -1,7 +1,7 @@
 # Default values for k8shark.
 
 image:
-  registry: ghcr.io/pablocolson
+  registry: ghcr.io/pcolson-inherent
   # binary image runs both the hub and the worker
   binary: k8shark
   # front image is nginx serving the built dashboard
@@ -19,7 +19,8 @@ image:
 # e.g. [{name: my-registry-secret}]; create the Secret itself out-of-band.
 imagePullSecrets: []
 
-# priorityClassName is applied to the hub pods when set (empty = cluster default).
+# priorityClassName applies only to hub pods (empty = cluster default). Set
+# worker.priorityClassName independently for the capture DaemonSet.
 priorityClassName: ""
 
 # pdb: PodDisruptionBudget for the hub. minAvailable: 1 protects the
@@ -64,7 +65,10 @@ hub:
   # Empty (default) keeps the API open — anyone who can reach the hub Service
   # can read all captured traffic. `k8shark tap` auto-generates a token unless
   # given --no-auth or an explicit `--set hub.apiToken=...`; installing
-  # straight from this chart (helm install, not tap) still defaults to open.
+  # straight from this chart (helm install, not tap) still defaults to open,
+  # and the hub logs a WARN at startup plus the install NOTES say so.
+  # /metrics is never authenticated by any token — restrict it with
+  # networkPolicy if the metrics themselves are sensitive.
   apiToken: ""
   # workerToken: when set, /ws/worker (the entry-ingest channel) requires this
   # distinct token instead of apiToken — a leaked read token can then no
@@ -136,7 +140,11 @@ hub:
   # counts them (k8shark_hub_export_dropped_total) rather than slowing capture.
   # (OTLP is not implemented yet.)
   export:
-    # file: append each entry as JSONL to this path (rotates by size).
+    # file: append each entry as JSONL (rotates by size). Use an absolute
+    # path directly under /var/lib/k8shark/export, e.g.
+    # /var/lib/k8shark/export/entries.jsonl. The chart mounts a writable
+    # emptyDir there; files are lost when the hub pod is replaced.
+    # k8shark_hub_export_file_disabled is 1 if an error disables file export.
     file: ""
     # webhook: POST batches of entries (a JSON array) to this URL.
     webhook: ""
@@ -174,17 +182,83 @@ front:
 # an explicit, expiring investigation session. It is on by default: a fresh
 # Helm install has no worker pods until an operator starts a capture in the UI.
 # Set enabled=false only for the legacy continuously-capturing DaemonSet mode.
+# cilium.hubble: watch CiliumNetworkPolicies in action. The hub streams
+# Cilium's policy verdicts and policy drops from hubble-relay (no worker pod
+# needed) into the traffic table as protocol=cilium entries, filterable with
+# policy.verdict / policy.name / policy.direction / policy.dropReason, and
+# the Policies tab lists every CNP / CCNP / NetworkPolicy with live
+# allowed/denied counters. By default the stream only runs while someone has
+# the dashboard (or API/MCP) open. Requires Hubble with hubble-relay enabled in
+# Cilium; "allowed by"/"denied by" policy names need Cilium >= 1.15.
+cilium:
+  hubble:
+    enabled: false
+    alwaysOn: false
+    relayAddress: hubble-relay.kube-system.svc.cluster.local:80
+    tls:
+      # enabled: relay serves TLS (Cilium hubble.relay.tls.server.enabled).
+      enabled: false
+      # secretName: a Secret in this namespace with ca.crt, tls.crt, tls.key
+      # (a client certificate trusted by hubble-relay, for mTLS).
+      secretName: ""
+      serverName: ""
+
+# Mirror reconstructed HTTP to CrowdSec for detection, never inline blocking.
+# Read docs/crowdsec-appsec.md and configure notification-only profiles first.
+crowdsec:
+  appsec:
+    enabled: false
+    url: http://crowdsec-appsec-service.crowdsec:7422
+    apiKeySecret:
+      name: ""
+      key: api-key
+    filter: protocol == http
+    ratePerSecond: 10
+    maxConcurrency: 4
+    maxBodyBytes: 4096
+    timeout: 2s
+
+isolation:
+  enabled: false
+  # Names apply to either side. Use src:name or dst:name for one side only.
+  allowedNamespaces: []
+  # Directional pairs, e.g. ["shop->payments"].
+  allowedPairs: []
+  ingress:
+    namespace: "" # all namespaces
+    selector: app.kubernetes.io/name=traefik # matches controller Pods and Services
+    hostsFromIngress: true
+    hostsFromIngressRoute: true
+  alerts:
+    enabled: false # requires the PrometheusRule CRD and a hub scrape
+    additionalLabels: {}
+
 capture:
   onDemand:
     enabled: true
     defaultDuration: 15m
     maxDuration: 1h
+    # idleTimeout stops a running session early once nobody has had the
+    # dashboard open (or called the API/MCP) for this long, so worker pods
+    # don't keep running on every node for a session nobody watches.
+    # While capture is stopped the hub also pauses its k8s enrichment
+    # re-list. "0s" keeps sessions running until they expire.
+    idleTimeout: 10m
 
 worker:
+  # Empty uses the cluster default. Set to system-node-critical to match
+  # deploy/k8shark.yaml, or choose another existing PriorityClass.
+  priorityClassName: ""
+  # Must leave room for the worker's bounded shutdown drain: an open hub
+  # connection gets up to two seconds to send queued entries and a
+  # WebSocket close frame.
+  terminationGracePeriodSeconds: 10
   # demo: generate synthetic traffic instead of capturing real packets.
   # Handy for a first look on clusters where privileged capture is disallowed.
   demo: false
-  # capture interface ("" = any)
+  # Capture interface ("" = any). If the running packet source fails, the
+  # worker exits so Kubernetes can restart it. Startup without NET_RAW
+  # can still run eBPF TLS capture when enabled.
   iface: ""
   # valkeyPorts: RESP ports to relabel as "valkey" instead of "redis" in the
   # dashboard. Valkey and Redis speak the identical wire protocol, so this is
@@ -231,8 +305,11 @@ worker:
     # redactHeaders: scrub credential-bearing HTTP header values
     # (authorization, cookie, x-api-key, ...), sensitive query params (token,
     # api_key, ...) and RESP auth command args (AUTH, HELLO, CONFIG SET
-    # requirepass) from captured entries. The raw hex view is separate — set
-    # rawBytes to -1 to close that path too.
+    # requirepass) from captured entries. The raw hex view is scrubbed too:
+    # those values, plus Postgres/MySQL/AMQP/Kafka SASL/Mongo SASL credentials,
+    # are masked with '*' in place (same length, so PCAP export still frames).
+    # Other secrets in raw bodies are not detected — set rawBytes to -1 to
+    # close the raw path entirely.
     redactHeaders: true
     # redactPGParams: replace every Postgres Bind parameter value with
     # [REDACTED]. Off by default — unlike redactHeaders, bind params carry no
@@ -315,3 +392,6 @@ metrics:
     additionalLabels: {}
 
 logLevel: info
+# logFormat: structured logs on stderr for the hub and worker (text or json).
+# text uses the binary's default and needs no flag, including on older images.
+logFormat: text

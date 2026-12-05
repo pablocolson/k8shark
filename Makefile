@@ -2,7 +2,7 @@
 BINARY      := bin/k8shark
 PKG         := ./cmd/k8shark
 VERSION     ?= dev
-REGISTRY    ?= ghcr.io/pablocolson
+REGISTRY    ?= ghcr.io/pcolson-inherent
 TAG         ?= latest
 PLATFORM    ?= linux/amd64
 PLATFORMS   ?= linux/amd64,linux/arm64
@@ -82,6 +82,8 @@ fuzz:
 	@for pkg_tgt in \
 		internal/worker:FuzzConsumeRedis internal/worker:FuzzConsumePostgres \
 		internal/worker:FuzzConsumeAMQP internal/worker:FuzzConsumeStream \
+		internal/worker:FuzzConsumeMySQL internal/worker:FuzzConsumeMongo \
+		internal/worker:FuzzConsumeKafka internal/worker:FuzzConsumeDNSTCP \
 		internal/hub:FuzzCompileFilter; do \
 		pkg=$${pkg_tgt%%:*}; tgt=$${pkg_tgt##*:}; \
 		echo "=== fuzz $$tgt ($$pkg) ==="; \
