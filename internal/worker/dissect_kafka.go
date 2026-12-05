@@ -94,7 +94,7 @@ type kafkaPending struct {
 // client -> server (requests); the other direction carries responses. Both feed
 // the same correlation_id-keyed pairing map.
 func (p *pipeline) consumeKafkaID(c connID, r io.Reader, isRequest bool) {
-	r, cr := p.capture(r)
+	r, cr := p.capture(r, p.rawScrubberFor(api.ProtocolKafka, isRequest))
 	br := bufio.NewReader(r)
 	key := c.key()
 	if isRequest {

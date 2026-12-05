@@ -42,7 +42,7 @@ func (p *pipeline) consumeRedis(netFlow, transport gopacket.Flow, r io.Reader, i
 // standalone rather than paired, so they don't desync request/response
 // correlation. Fed by both AF_PACKET and eBPF-decrypted TLS streams.
 func (p *pipeline) consumeRedisID(c connID, r io.Reader, isRequest bool, proto api.Protocol) {
-	r, cr := p.capture(r)
+	r, cr := p.capture(r, p.rawScrubberFor(proto, isRequest))
 	br := bufio.NewReader(r)
 	key := c.key()
 

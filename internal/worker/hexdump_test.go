@@ -195,7 +195,7 @@ func TestHexDumpSingleAllocation(t *testing.T) {
 func TestCapReaderRawMemoisesSample(t *testing.T) {
 	// max = 8, so the first 8 bytes are the frozen "connection head" and every
 	// later read only advances total.
-	cr := newCapReader(strings.NewReader("abcdefghIJKLMNOPqrst"), 8)
+	cr := newCapReader(strings.NewReader("abcdefghIJKLMNOPqrst"), 8, nil)
 	buf := make([]byte, 4)
 	read := func() {
 		t.Helper()

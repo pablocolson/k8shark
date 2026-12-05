@@ -57,7 +57,7 @@ func (p *pipeline) consumeAMQP(netFlow, transport gopacket.Flow, r io.Reader, is
 // emitting garbage. AMQPS (port 5671) is out of scope for the eBPF TLS layer
 // too — it is not fed through here.
 func (p *pipeline) consumeAMQPID(c connID, r io.Reader, isClient bool) {
-	r, cr := p.capture(r)
+	r, cr := p.capture(r, p.rawScrubberFor(api.ProtocolAMQP, isClient))
 	br := bufio.NewReader(r)
 
 	// The client opens with an 8-byte protocol header "AMQP" + version. Consume

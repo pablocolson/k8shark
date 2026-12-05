@@ -72,7 +72,7 @@ const clientSSLCapability = 0x00000800
 // consumeMySQLID dissects one direction of a MySQL connection. isRequest means
 // client -> server (commands); the other direction carries server replies.
 func (p *pipeline) consumeMySQLID(c connID, r io.Reader, isRequest bool) {
-	r, cr := p.capture(r)
+	r, cr := p.capture(r, p.rawScrubberFor(api.ProtocolMySQL, isRequest))
 	br := bufio.NewReader(r)
 	key := c.key()
 	if isRequest {

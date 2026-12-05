@@ -67,7 +67,7 @@ type mongoPending struct {
 // decided from the header's responseTo (0 = request), so both directions feed
 // the same requestID-keyed pairing map correctly.
 func (p *pipeline) consumeMongoID(c connID, r io.Reader, isRequest bool) {
-	r, cr := p.capture(r)
+	r, cr := p.capture(r, p.rawScrubberFor(api.ProtocolMongo, isRequest))
 	br := bufio.NewReader(r)
 	key := c.key()
 	src, dst := c.endpoints()
