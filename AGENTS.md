@@ -173,8 +173,11 @@ user-visible capability.
   `get_namespace_flows` (crossings, `unexpected_only`, bounded edges, explicit `enabled=false`), `get_appsec_status`
   (mirror counters by action/error kind; `/api/appsec` gained additive `filter`/`mirrored`/`dropped`/`verdicts`/`errors`), `get_timeline`
   (auto-coarsened buckets), `get_workers`, `get_capture_status` (continuous vs on-demand session state + worker
-  capturing/paused rollup, so "no traffic" is distinguishable from "capture off"), `list_filter_fields`, `list_namespaces`, `list_workloads`, gated
-  `start_pcap`/`export_pcap` (`--allow-capture`, single rolling `latest.pcap`).
+  capturing/paused rollup, so "no traffic" is distinguishable from "capture off"), `list_filter_fields` (`prefix`, `include_values`), `list_namespaces`,
+  `list_workloads`, gated `start_pcap`/`export_pcap` (`--allow-capture`, single rolling `latest.pcap`).
+- Prompt `investigate_incident(service, since?, symptom?)` (cheap-first triage order, validated args); resources
+  `k8shark://ifl/quick-reference` (generated from `/api/fields`) and template `k8shark://entry/{id}` (compact
+  record, explicit `expired`). `initialize` advertises tools, prompts and resources.
 - Argument validation (unknown/mistyped args → tool error), structured results for capable clients, logs on
   stderr only. Guide: `docs/mcp.md`.
 

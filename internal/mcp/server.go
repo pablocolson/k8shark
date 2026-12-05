@@ -36,7 +36,10 @@ const serverInstructions = "Start with get_stats or get_traffic_summary for the 
 	"you're looking for, and get_entry for a single entry (use detail=full for headers and bodies). " +
 	"find_error_clusters and diff_traffic answer \"what's failing\" and \"what changed\" directly, without " +
 	"needing to page through entries yourself; get_service_graph maps who calls whom when you need the " +
-	"dependency chain around a service."
+	"dependency chain around a service (direction=inbound/outbound). Call get_capture_status before reading an " +
+	"empty result as \"nothing happened\". compare_http_examples diffs a failure against a nearby success; " +
+	"find_policy_verdicts checks Cilium drops and says when its coverage is unknown. The investigate_incident " +
+	"prompt gives a full triage order."
 
 // Server exposes the hub REST API to an AI agent over MCP/stdio.
 type Server struct {
@@ -232,7 +235,7 @@ func (s *Server) dispatch(ctx context.Context, req rpcRequest) rpcResponse {
 		s.structured.Store(protocolVersion >= "2025-06-18")
 		return s.ok(req.ID, map[string]any{
 			"protocolVersion": protocolVersion,
-			"capabilities":    map[string]any{"tools": map[string]any{}},
+			"capabilities":    map[string]any{"tools": map[string]any{}, "prompts": map[string]any{}, "resources": map[string]any{}},
 			"serverInfo":      map[string]any{"name": config.Name, "version": config.Ver()},
 			"instructions":    serverInstructions,
 		})
@@ -242,6 +245,24 @@ func (s *Server) dispatch(ctx context.Context, req rpcRequest) rpcResponse {
 		return s.ok(req.ID, map[string]any{"tools": s.toolDefs()})
 	case "tools/call":
 		return s.callTool(ctx, req)
+	case "prompts/list":
+		return s.ok(req.ID, map[string]any{"prompts": prompts})
+	case "prompts/get":
+		result, rerr := s.getPrompt(req.Params)
+		if rerr != nil {
+			return s.fail(req.ID, rerr.Code, rerr.Message)
+		}
+		return s.ok(req.ID, result)
+	case "resources/list":
+		return s.ok(req.ID, resourceList())
+	case "resources/templates/list":
+		return s.ok(req.ID, resourceTemplateList())
+	case "resources/read":
+		result, rerr := s.readResource(ctx, req.Params)
+		if rerr != nil {
+			return s.fail(req.ID, rerr.Code, rerr.Message)
+		}
+		return s.ok(req.ID, result)
 	default:
 		return s.fail(req.ID, -32601, "method not found")
 	}
@@ -659,10 +680,16 @@ func (s *Server) registerTools() {
 		},
 		{
 			name: "list_filter_fields",
-			description: "List every IFL filter field with its type, operators and most-seen values — call this before " +
-				"writing non-trivial filters.",
-			inputSchema: noArgs(),
-			handler:     s.handleListFilterFields,
+			description: "List IFL filter fields with type, operators and most-seen values — call this before " +
+				"writing non-trivial filters. Narrow with prefix (e.g. \"dns.\") and skip values for a cheaper listing.",
+			inputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"prefix":         map[string]any{"type": "string", "description": "Only fields whose name starts with this."},
+					"include_values": map[string]any{"type": "boolean", "description": "Include up to 8 observed values per field (default true)."},
+				},
+			},
+			handler: s.handleListFilterFields,
 		},
 		{
 			name:        "list_namespaces",
@@ -861,30 +888,27 @@ func (s *Server) handleGetWorkers(ctx context.Context, _ map[string]any) (string
 
 // handleListFilterFields renders the hub's field catalog, truncating each
 // field's observed values so the result stays compact.
-func (s *Server) handleListFilterFields(ctx context.Context, _ map[string]any) (string, error) {
-	var catalog struct {
-		Fields []struct {
-			Name      string   `json:"name"`
-			Type      string   `json:"type"`
-			Operators []string `json:"operators"`
-			Values    []struct {
-				Value string `json:"value"`
-				Count int64  `json:"count"`
-			} `json:"values"`
-		} `json:"fields"`
-	}
-	if err := s.getJSON(ctx, "/api/fields", &catalog); err != nil {
+func (s *Server) handleListFilterFields(ctx context.Context, args map[string]any) (string, error) {
+	fields, err := s.fieldCatalog(ctx)
+	if err != nil {
 		return "", err
 	}
-	const maxValues = 8
+	prefix := argString(args, "prefix")
+	maxValues := 8
+	if v, ok := args["include_values"].(bool); ok && !v {
+		maxValues = 0
+	}
 	type field struct {
 		Name      string   `json:"name"`
 		Type      string   `json:"type"`
 		Operators []string `json:"operators"`
 		Values    []string `json:"values,omitempty"`
 	}
-	out := make([]field, 0, len(catalog.Fields))
-	for _, f := range catalog.Fields {
+	out := make([]field, 0, len(fields))
+	for _, f := range fields {
+		if !strings.HasPrefix(f.Name, prefix) {
+			continue
+		}
 		vals := make([]string, 0, min(len(f.Values), maxValues))
 		for _, v := range f.Values[:min(len(f.Values), maxValues)] {
 			vals = append(vals, v.Value)

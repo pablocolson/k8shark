@@ -87,7 +87,7 @@ generates one by default), pass it with `--hub-token` or the
 | `get_appsec_status` | CrowdSec AppSec mirror (`/api/appsec`): enabled, endpoint, filter, mirrored/dropped counts, verdicts by action, errors by kind, last error. `enabled: false` with a `reason` when not configured. |
 | `get_workers` | Per-node capture status: ring drops, TLS capture, paused state. |
 | `get_capture_status` | Whether anything is being captured now: `mode` (`continuous` when on-demand capture is disabled, else `on-demand` with session `state`, `expiresAt`, `idleTimeout`, desired/ready workers, `error`), a connected/capturing/paused worker rollup, `capturing`, and a `note`. Check before reading an empty result as "nothing happened". |
-| `list_filter_fields` | The IFL field catalog (call before writing non-trivial filters). |
+| `list_filter_fields` | The IFL field catalog (call before writing non-trivial filters). `prefix` (e.g. `dns.`) narrows it; `include_values: false` drops the observed values. |
 | `list_namespaces`, `list_workloads` | Observed namespaces/workloads to scope filters. |
 | `start_pcap` (`export_pcap`) | Exports buffered traffic as a synthesized PCAP. Available only with `--allow-capture`. Returns the path to `k8shark/captures/latest.pcap` in the user's cache; copy it elsewhere to keep it before another export replaces it. |
 
@@ -122,6 +122,27 @@ same group counts once, and unknown groups are omitted. `groupCountMode:
 `groups[].count / totalContributions` for shares of grouped traffic when the
 denominator is nonzero: `totalContributions` sums all group counts before the
 group limit, so it can differ from `total`.
+
+## Prompts and resources
+
+`initialize` advertises the `prompts` and `resources` capabilities.
+
+- **Prompt `investigate_incident`** (`service` required, optionally
+  namespace-qualified; `since`, default `30m`; `symptom`) returns a short
+  triage workflow. It covers capture coverage, then traffic shape, error
+  clusters and changes, dependencies in both directions, one failure compared
+  with a success, Cilium drops and namespace crossings, AppSec, and a report
+  with coverage caveats. `service` must be a Kubernetes name and `since` a
+  valid time; invalid values return JSON-RPC error `-32602`.
+- **Resource `k8shark://ifl/quick-reference`** (`text/markdown`) gives the
+  filter syntax, then every field grouped by type and operators, with enum
+  domains inline. It is generated from the hub's live `/api/fields` catalog,
+  so new fields appear without an MCP change. Header fields are collapsed to
+  `request.header.<name>` / `response.header.<name>`.
+- **Resource template `k8shark://entry/{id}`** (`application/json`) returns
+  the compact entry record used by `list_entries`, with `status: "retained"`
+  and no bodies or headers. An evicted entry returns `status: "expired"` as a
+  normal result. An unknown URI returns error `-32002`.
 
 ## Notes
 
