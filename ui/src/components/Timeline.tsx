@@ -33,6 +33,9 @@ export const Timeline = memo(function Timeline({ filter, onRangeSelect }: Props)
   const { buckets, bucketSeconds } = useTimeline(filter);
   const svgRef = useRef<SVGSVGElement>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
+  const rangeTrigger = useRef<HTMLButtonElement>(null);
+  const [pickingRange, setPickingRange] = useState(false);
+  const [bounds, setBounds] = useState<{ first?: string; last?: string }>({});
   const [drag, setDrag] = useState<{ start: number; end: number } | null>(null);
   const [hover, setHover] = useState<Tooltip | null>(null);
 
@@ -55,17 +58,23 @@ export const Timeline = memo(function Timeline({ filter, onRangeSelect }: Props)
     if (!drag) return;
     setDrag((d) => (d ? { ...d, end: indexAt(e.clientX) } : d));
   };
-  const endDrag = () => {
-    if (!drag) return;
-    const lo = Math.min(drag.start, drag.end);
-    const hi = Math.max(drag.start, drag.end);
-    const since = buckets[lo]?.start;
-    const untilBucket = buckets[hi];
+  const applyBuckets = (start: number, end: number) => {
+    const since = buckets[Math.min(start, end)]?.start;
+    const untilBucket = buckets[Math.max(start, end)];
     if (since && untilBucket) {
       const until = new Date(Date.parse(untilBucket.start) + bucketSeconds * 1000).toISOString();
       onRangeSelect(since, until);
     }
+  };
+  const endDrag = () => {
+    if (!drag) return;
+    applyBuckets(drag.start, drag.end);
     setDrag(null);
+  };
+
+  const closeRangePicker = () => {
+    setPickingRange(false);
+    rangeTrigger.current?.focus();
   };
 
   const showTooltip = (e: React.MouseEvent, bucket: TimelineBucket) => {
@@ -86,7 +95,7 @@ export const Timeline = memo(function Timeline({ filter, onRangeSelect }: Props)
         preserveAspectRatio="none"
         className="timeline-svg"
         role="img"
-        aria-label={`traffic histogram, ${buckets.length} buckets of ${bucketSeconds}s — drag to select a time range`}
+        aria-label={`traffic histogram, ${buckets.length} buckets of ${bucketSeconds}s — drag or use Select timeline range`}
         onMouseDown={onMouseDown}
         onMouseMove={onMouseMoveSvg}
         onMouseUp={endDrag}
@@ -126,6 +135,45 @@ export const Timeline = memo(function Timeline({ filter, onRangeSelect }: Props)
           />
         )}
       </svg>
+
+      <div className="timeline-range" onKeyDown={(event) => {
+        if (event.key === "Escape" && pickingRange) {
+          event.preventDefault();
+          closeRangePicker();
+        }
+      }}>
+        <button ref={rangeTrigger} type="button" className="toggle" aria-expanded={pickingRange}
+          aria-controls={pickingRange ? "timeline-range-picker" : undefined}
+          onClick={() => setPickingRange(!pickingRange)}>Select timeline range</button>
+        {pickingRange && (
+          <form id="timeline-range-picker" onSubmit={(event) => {
+            event.preventDefault();
+            const fields = new FormData(event.currentTarget);
+            applyBuckets(buckets.findIndex((bucket) => bucket.start === fields.get("first")),
+              buckets.findIndex((bucket) => bucket.start === fields.get("last")));
+            closeRangePicker();
+          }}>
+            {(["first", "last"] as const).map((end) => {
+              const value = buckets.some((bucket) => bucket.start === bounds[end]) ? bounds[end]
+                : buckets[end === "first" ? 0 : buckets.length - 1].start;
+              return (
+                <label key={end}>
+                  {end === "first" ? "First bucket" : "Last bucket"}{" "}
+                  <select name={end} value={value}
+                    onChange={(event) => setBounds({ ...bounds, [end]: event.target.value })}>
+                    {buckets.map((bucket) => (
+                      <option key={bucket.start} value={bucket.start}>
+                        {new Date(bucket.start).toLocaleTimeString([], { hour12: false })} · {bucket.entries} entries · {bucket.errors} errors
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              );
+            })}
+            <button type="submit" className="toggle">Apply timeline range</button>
+          </form>
+        )}
+      </div>
 
       {hover && (
         <div className="timeline-tooltip" style={{ left: hover.x + 12, top: hover.y + 12 }}>

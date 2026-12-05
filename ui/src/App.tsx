@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { effectiveFilter, incidentLink, incidentParams, readIncidentQuery, type HistoricalRange, type IncidentQuery } from "./query";
 import { RangeBar } from "./components/RangeBar";
 import { useHub } from "./useHub";
@@ -46,8 +46,10 @@ export function App() {
   const [pendingEntry, setPendingEntry] = useState(() => new URLSearchParams(location.search).get("entry"));
   const [entryError, setEntryError] = useState<"missing" | "failed" | null>(null);
   const [selected, setSelected] = useState<Entry | null>(null);
+  const [keepListFocus, setKeepListFocus] = useState(false);
   const [pinned, setPinned] = useState<Entry[]>([]);
   const [showCompare, setShowCompare] = useState(false);
+  const compareTrigger = useRef<(() => void) | null>(null);
 
   // Selecting a row to read its detail auto-pauses the live stream (unless
   // already paused), so the table doesn't keep scrolling out from under
@@ -58,9 +60,18 @@ export function App() {
   // during selection is left alone.
   const autoPausedRef = useRef(false);
   const detailTriggerRef = useRef<HTMLElement | null>(null);
+  const focusListOnOpen = useRef(false);
+
+  useLayoutEffect(() => {
+    if (view === "list" && focusListOnOpen.current) {
+      focusListOnOpen.current = false;
+      document.getElementById("traffic-list")?.focus();
+    }
+  }, [view]);
 
   const selectEntry = useCallback(
-    (e: Entry) => {
+    (e: Entry, keepFocus = false) => {
+      setKeepListFocus(keepFocus);
       if (document.activeElement instanceof HTMLElement) detailTriggerRef.current = document.activeElement;
       if (!range && !ranked && !paused) {
         autoPausedRef.current = true;
@@ -115,7 +126,11 @@ export function App() {
     });
   }, []);
 
-  const openCompare = useCallback(() => setShowCompare(true), []);
+  const openCompare = useCallback((restoreFocus: () => void) => {
+    compareTrigger.current = restoreFocus;
+    setShowCompare(true);
+  }, []);
+  const restoreCompareFocus = useCallback(() => compareTrigger.current?.(), []);
   const closeCompare = useCallback(() => setShowCompare(false), []);
 
   const onApply = useCallback(
@@ -237,6 +252,7 @@ export function App() {
   // closes the detail panel.
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || document.activeElement?.closest("dialog[open]")) return;
       if (e.key === "/" && !isTypingTarget(e.target)) {
         e.preventDefault();
         focusFilter();
@@ -244,7 +260,7 @@ export function App() {
         e.preventDefault();
         autoPausedRef.current = false;
         setPaused(!paused);
-      } else if (e.key === "Escape" && selected && !e.defaultPrevented) {
+      } else if (e.key === "Escape" && selected) {
         closeDetail();
       }
     };
@@ -273,15 +289,17 @@ export function App() {
   // Memoised for the same reason as the callbacks above: ServiceMap memoises
   // its node subcomponents on this identity.
   const applyClauseAndShowList = useCallback(
-    (clause: string) => {
+    (clause: string, focusList = false) => {
       setQuery((current) => current.chips.some((chip) => chip.kind === "clause" && chip.value === clause)
         ? current : { ...current, chips: [...current.chips, { kind: "clause", value: clause }] });
       closeSelection();
       setView("list");
-      focusFilter();
+      if (focusList) focusListOnOpen.current = true;
+      else focusFilter();
     },
     [closeSelection]
   );
+  const openGraphCalls = useCallback((clause: string) => applyClauseAndShowList(clause, true), [applyClauseAndShowList]);
 
   const openSlowest = useCallback(() => {
     resetSelectionAndPause();
@@ -383,10 +401,11 @@ export function App() {
             olderError={hub.olderError}
           />
           {selectedLive && (
-            <EntryDetail entry={selectedLive} onClose={closeDetail} onApply={applyClauseAndShowList} onOpenTrace={openTrace} />
+            <EntryDetail entry={selectedLive} onClose={closeDetail} onApply={applyClauseAndShowList} onOpenTrace={openTrace}
+              focusOnOpen={!keepListFocus} />
           )}
           {showCompare && pinned.length === 2 && (
-            <CompareView a={pinned[0]} b={pinned[1]} onClose={closeCompare} />
+            <CompareView a={pinned[0]} b={pinned[1]} onClose={closeCompare} restoreFocus={restoreCompareFocus} />
           )}
         </div>
       ) : view === "map" ? (
@@ -394,7 +413,7 @@ export function App() {
           {!mapFocus && range && (hub.loadingRange || hub.requestError)
             ? <div className="map-empty">{emptyState}</div>
             : <ServiceMap entries={hub.entries} filter={filter} range={range} focus={mapFocus}
-                onFocus={setMapFocus} onApply={applyClauseAndShowList} />}
+                onFocus={setMapFocus} onApply={openGraphCalls} />}
         </div>
       ) : view === "policies" ? (
         <div className="main">

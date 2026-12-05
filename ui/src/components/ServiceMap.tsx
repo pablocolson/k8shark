@@ -270,6 +270,12 @@ export function ServiceMap({
               <option value="p95">p95 latency</option>
             </select>
           </label>
+          {serverEdges && onApply && (
+            <button type="button" className="toggle"
+              onClick={() => mapRef.current?.querySelector<HTMLElement>(".map-edges")?.focus()}>
+              Jump to edges
+            </button>
+          )}
         </> : fixedRange ? <span className="label">{entries.length} loaded entries in range</span> : <>
         <span className="label">window</span>
         <div className="view-switch">
@@ -294,78 +300,80 @@ export function ServiceMap({
           {result?.error && (result.data ? " Graph refresh failed." : "Could not load dependencies.")}
         </div>
       )}
-      {hasNodes && <div className="map-svg-area" ref={wrapRef}>
-        <svg
-          ref={svgRef}
-          viewBox={`${vb.x} ${vb.y} ${vb.w} ${vb.h}`}
-          className="map-svg"
-          preserveAspectRatio="xMidYMid meet"
-          onMouseDown={onMouseDown}
-          onMouseMove={onMouseMoveSvg}
-          onMouseUp={endDrag}
-          onMouseLeave={endDrag}
-        >
-          <defs>
-            <marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
-              <path d="M0,0 L8,4 L0,8 Z" fill="var(--text-faint)" />
-            </marker>
-            <marker id="arrow-err" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
-              <path d="M0,0 L8,4 L0,8 Z" fill="var(--err)" />
-            </marker>
-          </defs>
+      <div className={focus ? "map-content focused" : "map-content"}>
+        {hasNodes && <div className="map-svg-area" ref={wrapRef}>
+          <svg
+            ref={svgRef}
+            viewBox={`${vb.x} ${vb.y} ${vb.w} ${vb.h}`}
+            className="map-svg"
+            preserveAspectRatio="xMidYMid meet"
+            onMouseDown={onMouseDown}
+            onMouseMove={onMouseMoveSvg}
+            onMouseUp={endDrag}
+            onMouseLeave={endDrag}
+          >
+            <defs>
+              <marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+                <path d="M0,0 L8,4 L0,8 Z" fill="var(--text-faint)" />
+              </marker>
+              <marker id="arrow-err" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+                <path d="M0,0 L8,4 L0,8 Z" fill="var(--err)" />
+              </marker>
+            </defs>
 
-          {edges.map((e) => {
-            const a = pos.get(e.from);
-            const b = pos.get(e.to);
-            if (!a || !b) return null;
-            return (
-              <MapEdge
-                key={`${e.from}-${e.to}`}
-                edge={e}
-                a={a}
-                b={b}
-                maxCount={maxCount}
+            {edges.map((e) => {
+              const a = pos.get(e.from);
+              const b = pos.get(e.to);
+              if (!a || !b) return null;
+              return (
+                <MapEdge
+                  key={`${e.from}-${e.to}`}
+                  edge={e}
+                  a={a}
+                  b={b}
+                  maxCount={maxCount}
+                  onShowTooltip={showTooltip}
+                  onHideTooltip={hideTooltip}
+                />
+              );
+            })}
+
+            {nodes.map((n) => (
+              <MapNode
+                key={n.id}
+                n={n}
                 onShowTooltip={showTooltip}
                 onHideTooltip={hideTooltip}
+                onNodeClick={focusNode}
               />
-            );
-          })}
-
-          {nodes.map((n) => (
-            <MapNode
-              key={n.id}
-              n={n}
-              onShowTooltip={showTooltip}
-              onHideTooltip={hideTooltip}
-              onNodeClick={focusNode}
-            />
-          ))}
-        </svg>
-
-        {hover && (
-          <div className="map-tooltip" style={{ left: hover.x + 14, top: hover.y + 14 }}>
-            <div className="tt-title">{hover.title}</div>
-            {hover.rows.map(([k, v]) => (
-              <div className="tt-row" key={k}>
-                <span>{k}</span>
-                <b>{v}</b>
-              </div>
             ))}
-          </div>
-        )}
+          </svg>
 
-        {nsList.length > 0 && (
-          <div className="map-legend">
-            {nsList.map((ns) => (
-              <div className="map-legend-item" key={ns || "(none)"}>
-                <span className="map-legend-dot" style={{ background: nsColor(ns) }} />
-                {ns || "(no namespace)"}
-              </div>
-            ))}
-          </div>
-        )}
-      </div>}
-      {serverEdges && onApply && <GraphEdges edges={serverEdges} focus={focus} onApply={onApply} />}
+          {hover && (
+            <div className="map-tooltip" style={{ left: hover.x + 14, top: hover.y + 14 }}>
+              <div className="tt-title">{hover.title}</div>
+              {hover.rows.map(([k, v]) => (
+                <div className="tt-row" key={k}>
+                  <span>{k}</span>
+                  <b>{v}</b>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {nsList.length > 0 && (
+            <div className="map-legend">
+              {nsList.map((ns) => (
+                <div className="map-legend-item" key={ns || "(none)"}>
+                  <span className="map-legend-dot" style={{ background: nsColor(ns) }} />
+                  {ns || "(no namespace)"}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>}
+        {serverEdges && onApply && <GraphEdges edges={serverEdges} focus={focus} onApply={onApply} />}
+      </div>
     </div>
   );
 }

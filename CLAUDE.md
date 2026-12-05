@@ -144,7 +144,7 @@ user-visible capability.
   "open whole trace" with one-click restore of the previous scope.
 - **Filter bar**: IFL with autocomplete (fields, operators, observed values), recent filters, examples, locally saved incident views, and a Copy link action for the current scope and
   selected entry. A missing linked entry leaves the incident scope open.
-- **Timeline** with brush-to-range; **Top** (server-ranked groups by calls/errors/error %/p50/p95 with
+- **Timeline** with drag or keyboard selection of a bucket range; **Top** (server-ranked groups by calls/errors/error %/p50/p95 with
   min-samples, "slowest requests"); **Map** (live overview and hub-ranked inbound/outbound dependencies for the focused service, with
   directed call/error drill-downs); **Policies** (Cilium); **Namespaces** (crossing
   matrix, ingress hairpins, policy readiness).
@@ -153,7 +153,8 @@ user-visible capability.
 - **Explained empty/stale states** (capture off, workers starting, no matches, request failed, stale Top).
 - **Capture controls**: start/stop on-demand sessions with duration, "capture off" state, auto-off notice.
 - **Exports**: JSON, CSV, pcap (hub-synthesized).
-- Light/dark theme, keyboard navigation, resizable detail panel.
+- Light/dark theme, keyboard sorting and row navigation, a focus-trapped comparison dialog with focus
+  restoration, and a resizable detail panel.
 
 ### MCP server (`k8shark mcp`, stdio JSON-RPC, no SDK)
 - Tools: `get_stats`, `list_entries` (bounded JSON pages, `nextCursor`, `sort: newest|slowest`), `get_entry`

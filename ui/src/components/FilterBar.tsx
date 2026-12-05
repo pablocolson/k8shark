@@ -162,7 +162,7 @@ export function FilterBar({
   };
 
   const handleKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
-    if (!open || activeCount === 0) return;
+    if (!open || (activeCount === 0 && e.key !== "Escape")) return;
     switch (e.key) {
       case "ArrowDown":
         e.preventDefault();

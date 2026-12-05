@@ -82,11 +82,13 @@ export function EntryDetail({
   onClose,
   onApply,
   onOpenTrace,
+  focusOnOpen = true,
 }: {
   entry: Entry;
   onClose: () => void;
   onApply?: (clause: string) => void;
   onOpenTrace?: (clause: string) => void;
+  focusOnOpen?: boolean;
 }) {
   const tabs = useMemo(() => visibleTabs(entry), [entry]);
   const [tab, setTab] = useState<TabId>("overview");
@@ -94,7 +96,7 @@ export function EntryDetail({
   const tabRefs = useRef<Partial<Record<TabId, HTMLButtonElement | null>>>({});
   const { width, onResizeStart, onReset } = usePanelWidth();
   const closeRef = useRef<HTMLButtonElement>(null);
-  useEffect(() => closeRef.current?.focus(), []);
+  useEffect(() => { if (focusOnOpen) closeRef.current?.focus(); }, [focusOnOpen, entry.id]);
 
 
   // Reset to Overview when switching entries so we never land on a now-empty tab.
