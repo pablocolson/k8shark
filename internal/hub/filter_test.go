@@ -331,6 +331,36 @@ func TestCompileFilterKafka(t *testing.T) {
 	}
 }
 
+func TestCompileFilterKafkaOutcome(t *testing.T) {
+	tests := []struct {
+		expr string
+		want []bool // unknown, partial, success, error
+	}{
+		{`kafka.decodeState in (unknown, partial)`, []bool{true, true, false, false}},
+		{`kafka.errorCode >= 0`, []bool{false, false, true, true}},
+		{`kafka.errorCode == 0`, []bool{false, false, true, false}},
+		{`kafka.groupId == shop and kafka.errorCode == 23`, []bool{false, false, false, true}},
+	}
+	states := []api.KafkaDecodeState{api.KafkaUnknown, api.KafkaPartial, api.KafkaDecoded, api.KafkaDecoded}
+	for _, tt := range tests {
+		pred, err := CompileFilter(tt.expr)
+		if err != nil {
+			t.Errorf("CompileFilter(%q): %v", tt.expr, err)
+			continue
+		}
+		for i, state := range states {
+			e := &api.Entry{Protocol: api.ProtocolKafka, Response: api.Payload{Kafka: &api.KafkaDetail{DecodeState: state}}}
+			if i == 3 {
+				e.Request.Kafka = &api.KafkaDetail{GroupID: "shop"}
+				e.Response.Kafka.ErrorCode = 23
+			}
+			if got := pred(e); got != tt.want[i] {
+				t.Errorf("%s on Kafka state %s (code %d) = %v, want %v", tt.expr, state, e.Response.Kafka.ErrorCode, got, tt.want[i])
+			}
+		}
+	}
+}
+
 // ws.opcode resolves against a post-101 WebSocket frame entry (DIS-6).
 func TestCompileFilterWebSocket(t *testing.T) {
 	e := &api.Entry{

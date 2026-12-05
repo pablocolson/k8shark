@@ -121,6 +121,10 @@ var fieldCatalog = []FieldSpec{
 	// closed domain (Produce/Fetch/Metadata/...), so both are value-tracked.
 	{Name: "kafka.topic", Type: FieldTypeString, Operators: opsString, TrackValues: true},
 	{Name: "kafka.apikey", Type: FieldTypeEnum, Operators: opsEnum, TrackValues: true},
+	{Name: "kafka.groupId", Type: FieldTypeString, Operators: opsString, TrackValues: true},
+	{Name: "kafka.errorCode", Type: FieldTypeNumber, Operators: opsNumber, TrackValues: true},
+	{Name: "kafka.decodeState", Type: FieldTypeEnum, Operators: opsEnum,
+		EnumValues: []string{string(api.KafkaDecoded), string(api.KafkaPartial), string(api.KafkaUnknown)}},
 	{Name: "l4.ttl", Type: FieldTypeNumber, Operators: opsNumber, TrackValues: true},
 	{Name: "l4.retransmits", Type: FieldTypeNumber, Operators: opsNumber, TrackValues: false},
 	{Name: "l4.window", Type: FieldTypeNumber, Operators: opsNumber, TrackValues: false},
@@ -279,7 +283,8 @@ var facetGates = []facetGate{
 	{func(e *api.Entry) bool { return e.Request.MySQL != nil }, []string{"mysql.command"}},
 	{func(e *api.Entry) bool { return e.Response.MySQL != nil }, []string{"mysql.error"}},
 	{func(e *api.Entry) bool { return e.Request.Mongo != nil }, []string{"mongo.collection", "mongo.command"}},
-	{func(e *api.Entry) bool { return e.Request.Kafka != nil }, []string{"kafka.topic", "kafka.apikey"}},
+	{func(e *api.Entry) bool { return e.Request.Kafka != nil }, []string{"kafka.topic", "kafka.apikey", "kafka.groupId"}},
+	{func(e *api.Entry) bool { return e.Response.Kafka != nil }, []string{"kafka.errorCode"}},
 	{func(e *api.Entry) bool { return e.Policy != nil }, []string{
 		"policy.verdict", "policy.name", "policy.direction", "policy.dropReason", "policy.matchType",
 	}},

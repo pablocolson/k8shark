@@ -56,6 +56,14 @@ describe("TrafficTable", () => {
     expect(screen.getByText(/waiting for traffic/i)).toBeInTheDocument();
   });
 
+  it("does not label a status-neutral Kafka exchange as ok", () => {
+    render(<TrafficTable {...baseProps} entries={[
+      entry({ id: "fetch", protocol: "kafka", status: "", statusCode: 0 }),
+    ]} />);
+    expect(screen.getByText("unknown")).toBeInTheDocument();
+    expect(screen.queryByText("ok")).not.toBeInTheDocument();
+  });
+
   it("renders a row per entry and calls onSelect on click", async () => {
     const user = userEvent.setup();
     const onSelect = vi.fn();

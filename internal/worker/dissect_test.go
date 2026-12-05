@@ -1916,15 +1916,15 @@ func kafkaProduceReqBody(topic string) []byte {
 }
 
 // kafkaProduceRespPayload builds a non-flexible Produce response payload
-// (response header v0 = just correlation_id, then the body up to the first
-// partition's error_code).
+// (response header v0 = just correlation_id, followed by a v7 body).
 func kafkaProduceRespPayload(corrID int32, topic string, errCode int16) []byte {
 	b := appendU32(nil, uint32(corrID)) // response header: correlation_id
 	b = appendU32(b, 1)                 // responses count
 	b = kafkaString(b, topic)           // topic name
 	b = appendU32(b, 1)                 // partition_responses count
 	b = appendU32(b, 0)                 // partition index
-	return appendU16(b, uint16(errCode))
+	b = appendU16(b, uint16(errCode))
+	return append(b, make([]byte, 8+8+8+4)...) // offsets/time and throttle_time_ms
 }
 
 // A Produce request pairs with its response by correlation_id, surfacing the
@@ -1964,9 +1964,7 @@ func TestKafkaProducePairing(t *testing.T) {
 	if e.Request.Summary != "PRODUCE topic=orders (v7)" {
 		t.Errorf("summary = %q", e.Request.Summary)
 	}
-	if e.Status != "success" {
-		t.Errorf("status = %q, want success", e.Status)
-	}
+	assertKafkaOutcome(t, e, "success", "decoded", 0, "")
 }
 
 // Two requests on one connection whose responses arrive in the opposite order
@@ -2008,6 +2006,7 @@ func TestKafkaOutOfOrderCorrelation(t *testing.T) {
 	if meta == nil || meta.Request.Kafka.APIKey != "Metadata" || meta.Request.Kafka.CorrelationID != 1 {
 		t.Fatalf("metadata entry = %+v", meta)
 	}
+	assertKafkaOutcome(t, meta, "", "unknown", 0, "")
 	prod := byTopic["orders"]
 	if prod == nil || prod.Request.Kafka.APIKey != "Produce" || prod.Request.Kafka.CorrelationID != 2 {
 		t.Fatalf("produce entry = %+v", prod)
@@ -2052,8 +2051,7 @@ func TestKafkaFlexibleVersionSurfaced(t *testing.T) {
 	// Header fields stay fixed-position (incl. the non-compact client_id); the
 	// trailing bytes stand in for tagged fields + compact body.
 	req := kafkaFrame(append(kafkaReqHeaderBytes(0, 9, 7, "producer"), 0x00, 0x0a, 0x03, 0x01))
-	// Flexible response header: correlation_id + tagged fields + compact body,
-	// none of which we touch beyond the correlation_id.
+	// Flexible response with a null (invalid) compact responses array.
 	resp := kafkaFrame(append(appendU32(nil, 7), 0x00, 0x00, 0x01))
 
 	p.consumeStream(rNet, rTr, strings.NewReader(string(req)))
@@ -2073,8 +2071,210 @@ func TestKafkaFlexibleVersionSurfaced(t *testing.T) {
 	if k.ClientID != "producer" {
 		t.Errorf("client id = %q, want producer", k.ClientID)
 	}
-	if got[0].Status != "success" {
-		t.Errorf("status = %q, want success", got[0].Status)
+	assertKafkaOutcome(t, got[0], "", "unknown", 0, "")
+}
+
+func TestKafkaProduceChecksLaterPartitions(t *testing.T) {
+	for v := range int16(14) {
+		t.Run(strconv.Itoa(int(v)), func(t *testing.T) {
+			flex := v >= 9
+			const topicID = "\x13\x12\x11\x10\x09\x08\x07\x06\x05\x04\x03\x02\x01\x00\xff\xfe"
+			expectedTopic := "orders"
+			req := append(kafkaProduceReqBody("orders"), "\x00\x00\x00\x01\x00\x00\x00\x00\xff\xff\xff\xff"...)
+			res := []byte("\x00\x00\x00\x01\x00\x06orders\x00\x00\x00\x02")
+			if v < 3 {
+				req = req[2:] // no transactional ID
+			}
+			if flex {
+				topic := "\x07orders"
+				if v == 13 {
+					topic = topicID
+					expectedTopic = "1312111009080706050403020100fffe"
+				}
+				req = []byte("\x00\x00\x01\x00\x00\x75\x30\x02" + topic + "\x02\x00\x00\x00\x00\x00\x00\x00\x00")
+				res = []byte("\x02" + topic + "\x03")
+			}
+			for i, code := range []uint16{0, 3} {
+				res = appendU32(res, uint32(i))
+				res = appendU16(res, code)
+				res = append(res, make([]byte, 8)...) // base offset
+				if v >= 2 {
+					res = append(res, make([]byte, 8)...) // log append time
+				}
+				if v >= 5 {
+					res = append(res, make([]byte, 8)...) // log start offset
+				}
+				switch {
+				case v == 8:
+					// One record error message; it isn't a partition outcome.
+					res = append(res, "\x00\x00\x00\x01\x00\x00\x00\x00\x00\x03bad\xff\xff"...)
+				case flex:
+					res = append(res, "\x02\x00\x00\x00\x00\x04bad\x00\x00\x01\x02\x01X"...)
+				}
+			}
+			if flex {
+				res = append(res, 0) // topic tags
+			}
+			if v >= 1 {
+				res = appendU32(res, 0) // throttle
+			}
+			if flex {
+				res = append(res, 0) // body tags
+			}
+			entry := kafkaWireExchange(t, 0, v, flex, req, res)
+			assertKafkaOutcome(t, entry, "error", "decoded", 3, "")
+			raw, err := json.Marshal(entry.Response.Kafka)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Contains(raw, []byte(`"errorPartition":1`)) || !bytes.Contains(raw, []byte(`"errorTopic":"`+expectedTopic+`"`)) {
+				t.Errorf("missing failing topic/partition: %s", raw)
+			}
+		})
+	}
+}
+
+func TestKafkaOffsetCommitScanCapCannotReportSuccess(t *testing.T) {
+	req := []byte("\x00\x01g\x00\x00\x00\x00") // group g, empty topics (v0)
+	res := kafkaString(appendU32(nil, 1), "orders")
+	res = appendU32(res, 1400)
+	for i := range 1400 {
+		res = appendU32(res, uint32(i))
+		code := uint16(0)
+		if i == 1399 {
+			code = 3
+		}
+		res = appendU16(res, code)
+	}
+	entry := kafkaWireExchange(t, 8, 0, false, req, res)
+	assertKafkaOutcome(t, entry, "", "partial", 0, "g")
+}
+
+func TestKafkaApiVersionsUsesClassicResponseHeader(t *testing.T) {
+	// v3 request uses compact client software fields; the response starts
+	// immediately with UNSUPPORTED_VERSION because its header is always v0.
+	entry := kafkaWireExchange(t, 18, 3, true, []byte("\x02c\x021\x00"),
+		[]byte("\x00\x23\x00\x00\x00\x00")) // the unsupported-version fallback body is v0 as well
+	assertKafkaOutcome(t, entry, "error", "decoded", 35, "")
+}
+
+func TestKafkaFetchOutcomeIsUnknown(t *testing.T) {
+	// Fetch v12 carries a top-level error, but its partition outcomes are
+	// not scanned. An observed zero elsewhere in the frame is not success.
+	entry := kafkaWireExchange(t, 1, 12, true,
+		[]byte("\xff\xff\xff\xff\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x01\x01\x00"),
+		[]byte("\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00"))
+	assertKafkaOutcome(t, entry, "", "unknown", 0, "")
+}
+
+func TestKafkaConsumerGroupOutcomes(t *testing.T) {
+	const classic = "\x00\x01g"
+	const compact = "\x02g"
+	const throttle = "\x00\x00\x00\x00"
+	const failed = "\x00\x17"
+	const topics = "\x00\x00\x00\x01\x00\x01t\x00\x00\x00\x01"
+	const commitClassic = topics + throttle + failed
+	const commitFlex = throttle + "\x02\x02t\x02" + throttle + failed + "\x00\x00\x00"
+	const offset = "\x00\x00\x00\x00\x00\x00\x00\x00"
+	tests := []struct {
+		name              string
+		key               int16
+		versions          []int16
+		flex              bool
+		request, response string
+	}{
+		{"JoinGroup", 11, []int16{0}, false, classic + throttle + "\x00\x00\x00\x00" + throttle, failed + throttle + "\x00\x00\x00\x00\x00\x00" + throttle},
+		{"JoinGroup", 11, []int16{1}, false, classic + offset + "\x00\x00\x00\x00" + throttle, failed + throttle + "\x00\x00\x00\x00\x00\x00" + throttle},
+		{"JoinGroup", 11, []int16{2, 3, 4}, false, classic + offset + "\x00\x00\x00\x00" + throttle, throttle + failed + throttle + "\x00\x00\x00\x00\x00\x00" + throttle},
+		{"JoinGroup", 11, []int16{5}, false, classic + offset + "\x00\x00\xff\xff\x00\x00" + throttle, throttle + failed + throttle + "\x00\x00\x00\x00\x00\x00" + throttle},
+		{"JoinGroup", 11, []int16{6}, true, compact + offset + "\x01\x00\x01\x01\x00", throttle + failed + throttle + "\x01\x01\x01\x01\x00"},
+		{"JoinGroup", 11, []int16{7}, true, compact + offset + "\x01\x00\x01\x01\x00", throttle + failed + throttle + "\x00\x00\x01\x01\x01\x00"},
+		{"JoinGroup", 11, []int16{8}, true, compact + offset + "\x01\x00\x01\x01\x00\x00", throttle + failed + throttle + "\x00\x00\x01\x01\x01\x00"},
+		{"JoinGroup", 11, []int16{9}, true, compact + offset + "\x01\x00\x01\x01\x00\x00", throttle + failed + throttle + "\x00\x00\x01\x00\x01\x01\x00"},
+		{"SyncGroup", 14, []int16{0}, false, classic + throttle + "\x00\x00" + throttle, failed + throttle},
+		{"SyncGroup", 14, []int16{1, 2}, false, classic + throttle + "\x00\x00" + throttle, throttle + failed + throttle},
+		{"SyncGroup", 14, []int16{3}, false, classic + throttle + "\x00\x00\xff\xff" + throttle, throttle + failed + throttle},
+		{"SyncGroup", 14, []int16{4}, true, compact + throttle + "\x01\x00\x01\x00", throttle + failed + "\x01\x00"},
+		{"SyncGroup", 14, []int16{5}, true, compact + throttle + "\x01\x00\x00\x00\x01\x00", throttle + failed + "\x00\x00\x01\x00"},
+		{"Heartbeat", 12, []int16{0}, false, classic + throttle + "\x00\x00", failed},
+		{"Heartbeat", 12, []int16{1, 2}, false, classic + throttle + "\x00\x00", throttle + failed},
+		{"Heartbeat", 12, []int16{3}, false, classic + throttle + "\x00\x00\xff\xff", throttle + failed},
+		{"Heartbeat", 12, []int16{4}, true, compact + throttle + "\x01\x00\x00", throttle + failed + "\x00"},
+		{"OffsetCommit", 8, []int16{0}, false, classic + throttle, commitClassic},
+		{"OffsetCommit", 8, []int16{1}, false, classic + throttle + "\x00\x00" + throttle, commitClassic},
+		{"OffsetCommit", 8, []int16{2}, false, classic + throttle + "\x00\x00" + offset + throttle, commitClassic},
+		{"OffsetCommit", 8, []int16{3, 4}, false, classic + throttle + "\x00\x00" + offset + throttle, throttle + commitClassic},
+		{"OffsetCommit", 8, []int16{5, 6}, false, classic + throttle + "\x00\x00" + throttle, throttle + commitClassic},
+		{"OffsetCommit", 8, []int16{7}, false, classic + throttle + "\x00\x00\xff\xff" + throttle, throttle + commitClassic},
+		{"OffsetCommit", 8, []int16{8, 9}, true, compact + throttle + "\x01\x00\x01\x00", commitFlex},
+		{"OffsetCommit", 8, []int16{10}, true, compact + throttle + "\x01\x00\x01\x00", throttle + "\x02" + offset + offset + "\x02" + throttle + failed + "\x00\x00\x00"},
+		{"OffsetFetch", 9, []int16{0, 1}, false, classic + throttle, topics + throttle + offset + "\xff\xff" + failed},
+		{"OffsetFetch", 9, []int16{2}, false, classic + throttle, throttle + failed},
+		{"OffsetFetch", 9, []int16{3, 4}, false, classic + throttle, throttle + throttle + failed},
+		{"OffsetFetch", 9, []int16{5}, false, classic + "\xff\xff\xff\xff", throttle + topics + throttle + offset + throttle + "\xff\xff" + failed + "\x00\x00"},
+		{"OffsetFetch", 9, []int16{6}, true, compact + "\x01\x00", throttle + "\x01" + failed + "\x00"},
+		{"OffsetFetch", 9, []int16{7}, true, compact + "\x01\x00\x00", throttle + "\x01" + failed + "\x00"},
+		{"OffsetFetch", 9, []int16{8}, true, "\x02" + compact + "\x01\x00\x00\x00", throttle + "\x02" + compact + "\x01" + failed + "\x00\x00"},
+		{"OffsetFetch", 9, []int16{9, 10}, true, "\x02" + compact + "\x00" + throttle + "\x01\x00\x00\x00", throttle + "\x02" + compact + "\x01" + failed + "\x00\x00"},
+		{"FindCoordinator", 10, []int16{0}, false, classic, failed + throttle + "\x00\x00" + throttle},
+		{"FindCoordinator", 10, []int16{1, 2}, false, classic + "\x00", throttle + failed + "\xff\xff" + throttle + "\x00\x00" + throttle},
+		{"FindCoordinator", 10, []int16{3}, true, compact + "\x00\x00", throttle + failed + "\x00" + throttle + "\x01" + throttle + "\x00"},
+		{"FindCoordinator", 10, []int16{4, 5, 6}, true, "\x00\x02" + compact + "\x00", throttle + "\x02" + compact + throttle + "\x01" + throttle + failed + "\x00\x00\x00"},
+	}
+	for _, tt := range tests {
+		for _, v := range tt.versions {
+			t.Run(tt.name+"-v"+strconv.Itoa(int(v)), func(t *testing.T) {
+				entry := kafkaWireExchange(t, tt.key, v, tt.flex, []byte(tt.request), []byte(tt.response))
+				assertKafkaOutcome(t, entry, "error", "decoded", 23, "g")
+			})
+		}
+	}
+}
+
+func kafkaWireExchange(t *testing.T, key, version int16, flex bool, request, response []byte) *api.Entry {
+	t.Helper()
+	s := newSink("", "", "n", discardLogger())
+	p := newPipeline(s, "n", "1.2.3.4", discardLogger())
+	rNet, rTr, sNet, sTr := flows(40604, kafkaPort)
+	req := kafkaReqHeaderBytes(key, version, 42, "c")
+	res := appendU32(nil, 42)
+	if flex {
+		req = append(req, 1, 2, 1, 'Q') // unknown request header tag
+	}
+	if flex && key != 18 { // ApiVersions always uses the classic response header.
+		res = append(res, 1, 3, 1, 'A') // unknown response header tag
+	}
+	p.consumeStream(rNet, rTr, bytes.NewReader(kafkaFrame(append(req, request...))))
+	p.consumeStream(sNet, sTr, bytes.NewReader(kafkaFrame(append(res, response...))))
+	if got := drain(s); len(got) == 1 {
+		return got[0]
+	}
+	t.Fatal("wanted one paired Kafka exchange")
+	return nil
+}
+
+func assertKafkaOutcome(t *testing.T, e *api.Entry, status, state string, code int, group string) {
+	t.Helper()
+	b, err := json.Marshal(e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields struct {
+		Request  struct{ Kafka struct{ GroupID string } }
+		Response struct {
+			Kafka struct {
+				DecodeState string
+				ErrorCode   int
+			}
+		}
+	}
+	if err := json.Unmarshal(b, &fields); err != nil {
+		t.Fatal(err)
+	}
+	if e.Status != status || fields.Response.Kafka.DecodeState != state ||
+		fields.Response.Kafka.ErrorCode != code || fields.Request.Kafka.GroupID != group {
+		t.Errorf("want status %q, decode state %q, error %d, group %q; got status %q, response %+v, group %q",
+			status, state, code, group, e.Status, fields.Response.Kafka, fields.Request.Kafka.GroupID)
 	}
 }
 

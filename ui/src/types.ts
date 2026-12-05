@@ -156,8 +156,12 @@ export interface KafkaDetail {
   apiVersion?: number;
   topic?: string;
   clientId?: string;
+  groupId?: string;
   errorCode?: number;
   correlationId?: number;
+  decodeState?: "decoded" | "partial" | "unknown";
+  errorTopic?: string;
+  errorPartition?: number;
 }
 
 export interface AMQPDetail {

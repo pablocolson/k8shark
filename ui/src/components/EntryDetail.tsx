@@ -3,7 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { curlCommand } from "../curl";
 import { conversationClause, endpointClause } from "../iflClause";
 import { rawBytes, renderHexDump } from "../rawView";
-import type { Entry, L4Info, Payload, PGColumn, PolicyRef, PolicyVerdict, RawView } from "../types";
+import type { Entry, KafkaDetail, L4Info, Payload, PGColumn, PolicyRef, PolicyVerdict, RawView } from "../types";
 import { policyKey } from "../policy";
 
 type TabId = "overview" | "request" | "response" | "headers" | "body" | "raw" | "l4";
@@ -124,7 +124,7 @@ export function EntryDetail({
       </div>
 
       <div className="detail-meta">
-        <Meta k="status" v={String(entry.statusCode || entry.status || "—")} />
+        <Meta k="status" v={String(entry.statusCode || entry.status || (entry.protocol === "kafka" ? "unknown" : "—"))} />
         {entry.protocol !== "amqp" && <Meta k="latency" v={`${entry.elapsedMs} ms`} />}
         <Meta k="node" v={entry.node} sub={entry.nodeIp} />
         <Meta k="time" v={new Date(entry.timestamp).toLocaleString([], { hour12: false })} />
@@ -262,7 +262,8 @@ function OverviewTab({ entry }: { entry: Entry }) {
     push(rows, "version", rq.kafka?.apiVersion);
     push(rows, "topic", rq.kafka?.topic);
     push(rows, "client id", rq.kafka?.clientId);
-    push(rows, "error code", rs.kafka?.errorCode);
+    push(rows, "group id", rq.kafka?.groupId);
+    kafkaResponseRows(rows, rs.kafka);
   } else if (proto === "amqp") {
     push(rows, "direction", `${entry.src.name || entry.src.ip} → ${entry.dst.name || entry.dst.ip}`);
     amqpRows(rows, rq);
@@ -347,9 +348,10 @@ function MessageTab({
       push(rows, "version", p.kafka?.apiVersion);
       push(rows, "topic", p.kafka?.topic);
       push(rows, "client id", p.kafka?.clientId);
+      push(rows, "group id", p.kafka?.groupId);
       push(rows, "correlation id", p.kafka?.correlationId);
     } else {
-      push(rows, "error code", p.kafka?.errorCode);
+      kafkaResponseRows(rows, p.kafka);
     }
   } else if (protocol === "dns" && side === "response") {
     push(rows, "rcode", p.dns?.rcode);
@@ -552,6 +554,13 @@ function L4Tab({ l4 }: { l4: L4Info }) {
 // --- shared building blocks --------------------------------------------------
 
 type Row = [string, string];
+
+function kafkaResponseRows(rows: Row[], k: KafkaDetail | undefined) {
+  push(rows, "decode state", k?.decodeState);
+  push(rows, "error code", k?.errorCode?.toString() ?? (k?.decodeState === "decoded" ? "0" : undefined));
+  push(rows, "error topic", k?.errorTopic);
+  push(rows, "error partition", k?.errorPartition?.toString());
+}
 
 function amqpRows(rows: Row[], p: Payload) {
   const a = p.amqp;

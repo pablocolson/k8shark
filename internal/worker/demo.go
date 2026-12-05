@@ -83,12 +83,14 @@ var kafkaOpsDemo = []struct {
 	apiKey     string
 	apiVersion int
 	topic      string
+	groupID    string
 }{
-	{"Produce", 9, "orders"},
-	{"Fetch", 12, "orders"},
-	{"Produce", 9, "payments"},
-	{"Metadata", 9, ""},
-	{"ApiVersions", 3, ""},
+	{"Produce", 9, "orders", ""},
+	{"Fetch", 12, "", ""},
+	{"Produce", 9, "payments", ""},
+	{"Metadata", 9, "", ""},
+	{"ApiVersions", 3, "", ""},
+	{"Heartbeat", 4, "", "shop-orders"},
 }
 
 // runDemo emits synthetic entries to the sink at roughly rps until stopped.
@@ -540,17 +542,28 @@ func genKafka(rnd *rand.Rand, e *api.Entry) {
 		Summary: kafkaSummary(op.apiKey, op.apiVersion, op.topic),
 		Kafka: &api.KafkaDetail{
 			APIKey: op.apiKey, APIVersion: op.apiVersion, Topic: op.topic,
-			ClientID: "demo-producer", CorrelationID: corrID,
+			ClientID: "demo-client", CorrelationID: corrID, GroupID: op.groupID,
 		},
 	}
-	if rnd.Intn(20) == 0 {
+	detail := &api.KafkaDetail{DecodeState: api.KafkaDecoded}
+	switch {
+	case op.apiKey == "Fetch" || op.apiKey == "Metadata":
+		detail.DecodeState = api.KafkaUnknown
+		e.Response = api.Payload{Summary: "outcome unknown", Kafka: detail}
+		e.Status, e.StatusCode = "", 0
+	case op.apiKey == "Produce" && rnd.Intn(20) == 0:
 		// UNKNOWN_TOPIC_OR_PARTITION (3)
-		e.Response = api.Payload{Summary: "error 3", Kafka: &api.KafkaDetail{ErrorCode: 3}}
+		detail.ErrorCode, detail.ErrorTopic, detail.ErrorPartition = 3, op.topic, new(int32(1))
+		e.Response = api.Payload{Summary: "error 3", Kafka: detail}
 		e.Status, e.StatusCode = "error", 0
-		return
+	case op.apiKey == "Produce" && rnd.Intn(20) == 0:
+		detail.DecodeState = api.KafkaPartial
+		e.Response = api.Payload{Summary: "outcome partially decoded", Kafka: detail}
+		e.Status, e.StatusCode = "", 0
+	default:
+		e.Response = api.Payload{Summary: "ok", Kafka: detail}
+		e.Status, e.StatusCode = "success", 0
 	}
-	e.Response = api.Payload{Summary: "ok"}
-	e.Status, e.StatusCode = "success", 0
 }
 
 // pgDemoTag builds a plausible CommandComplete tag from a demo SQL statement.
