@@ -131,11 +131,32 @@ func (p *pipeline) pgResponses(br *bufio.Reader, cr *capReader, key string) {
 	rows := 0
 	var cols []api.PGColumn
 	txStatus := ""
+	// A simple Query ('Q') holding several statements ("BEGIN; UPDATE ...;
+	// COMMIT") gets one CommandComplete per statement but only one request
+	// slot, so completing on each 'C' would pop the following requests too
+	// (DIS-14). When the request being answered is a simple query, results are
+	// coalesced here and completed once at ReadyForQuery, the real end of the
+	// cycle. Extended-protocol Executes keep completing per result.
+	var batch []pgResult
+	complete := func(r pgResult) {
+		if req, ok := p.peekPendingRequest(key); ok && req.Postgres == nil {
+			if len(batch) < pgMaxBatch {
+				batch = append(batch, r)
+				return
+			}
+		}
+		p.completeResponse(key, r.payload, 0, r.status, time.Time{})
+	}
 	for {
 		// DataRow ('D') is only counted, so its payload — the bulk of a big
 		// resultset — is discarded without allocating.
 		typ, payload, err := readPGMessage(br, "TZCE")
 		if err != nil {
+			if len(batch) > 0 {
+				// Stream ended (or misframed) before ReadyForQuery: still answer
+				// the query with what was seen.
+				p.completeResponse(key, mergePGResults(batch), 0, batchStatus(batch), time.Time{})
+			}
 			return
 		}
 		switch typ {
@@ -144,6 +165,10 @@ func (p *pipeline) pgResponses(br *bufio.Reader, cr *capReader, key string) {
 		case 'D': // DataRow
 			rows++
 		case 'Z': // ReadyForQuery: 1-byte transaction status (I|T|E)
+			if len(batch) > 0 {
+				p.completeResponse(key, mergePGResults(batch), 0, batchStatus(batch), time.Time{})
+				batch = batch[:0]
+			}
 			if len(payload) >= 1 {
 				txStatus = string(payload[0])
 			}
@@ -153,29 +178,92 @@ func (p *pipeline) pgResponses(br *bufio.Reader, cr *capReader, key string) {
 			if rows > 0 {
 				summary = tag + " (" + strconv.Itoa(rows) + " rows)"
 			}
-			p.completeResponse(key, api.Payload{
+			complete(pgResult{api.Payload{
 				Summary:  summary,
 				RowCount: rows,
 				Raw:      rawOf(cr),
 				Postgres: &api.PGDetail{Tag: tag, Columns: cols, TxStatus: txStatus},
-			}, 0, "success", time.Time{})
+			}, "success"})
 			rows, cols = 0, nil
 		case 'E': // ErrorResponse
-			p.completeResponse(key, api.Payload{
+			complete(pgResult{api.Payload{
 				Summary:  pgErrorMessage(payload),
 				Raw:      rawOf(cr),
 				Postgres: &api.PGDetail{Error: pgParseError(payload), TxStatus: txStatus},
-			}, 0, "error", time.Time{})
+			}, "error"})
 			rows, cols = 0, nil
 		case 'I': // EmptyQueryResponse
-			p.completeResponse(key, api.Payload{
+			complete(pgResult{api.Payload{
 				Summary:  "empty query",
 				Raw:      rawOf(cr),
 				Postgres: &api.PGDetail{TxStatus: txStatus},
-			}, 0, "success", time.Time{})
+			}, "success"})
+			rows, cols = 0, nil
+		case 's': // PortalSuspended: Execute hit its row limit; that Execute is answered
+			complete(pgResult{api.Payload{
+				Summary:  "portal suspended (" + strconv.Itoa(rows) + " rows)",
+				RowCount: rows,
+				Raw:      rawOf(cr),
+				Postgres: &api.PGDetail{Columns: cols, TxStatus: txStatus},
+			}, "success"})
 			rows, cols = 0, nil
 		}
 	}
+}
+
+// pgResult is one statement's outcome within a simple-query cycle.
+type pgResult struct {
+	payload api.Payload
+	status  string
+}
+
+// pgMaxBatch bounds how many statement results one simple query coalesces;
+// past it results complete individually rather than growing without a 'Z'.
+const pgMaxBatch = 256
+
+// mergePGResults folds a simple query's per-statement results into the single
+// response its one request slot expects: tags joined in order ("BEGIN; UPDATE
+// 3; COMMIT"), rows summed, the last result set's columns, and the first
+// error (a failed statement aborts the rest of the query string).
+func mergePGResults(batch []pgResult) api.Payload {
+	if len(batch) == 1 {
+		return batch[0].payload
+	}
+	out := api.Payload{Postgres: &api.PGDetail{}}
+	summaries := make([]string, 0, len(batch))
+	tags := make([]string, 0, len(batch))
+	for _, r := range batch {
+		pl := r.payload
+		summaries = append(summaries, pl.Summary)
+		out.RowCount += pl.RowCount
+		out.Raw = pl.Raw
+		if d := pl.Postgres; d != nil {
+			if d.Tag != "" {
+				tags = append(tags, d.Tag)
+			}
+			if d.Columns != nil {
+				out.Postgres.Columns = d.Columns
+			}
+			if d.Error != nil && out.Postgres.Error == nil {
+				out.Postgres.Error = d.Error
+			}
+			if out.Postgres.TxStatus == "" {
+				out.Postgres.TxStatus = d.TxStatus
+			}
+		}
+	}
+	out.Postgres.Tag = strings.Join(tags, "; ")
+	out.Summary = truncate(strings.Join(summaries, "; "), 160)
+	return out
+}
+
+func batchStatus(batch []pgResult) string {
+	for _, r := range batch {
+		if r.status == "error" {
+			return "error"
+		}
+	}
+	return "success"
 }
 
 // readPGMessage reads one typed message: 1 type byte + int32 length (incl. the

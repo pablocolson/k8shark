@@ -337,6 +337,19 @@ func (p *pipeline) peekPendingMethod(key string) string {
 	return ""
 }
 
+// peekPendingRequest returns a copy of the oldest pending request's payload on
+// key without consuming it, for dissectors whose response framing depends on
+// what was asked (a MySQL COM_STMT_PREPARE reply, a Postgres simple query
+// spanning several statements). ok=false when nothing is pending yet.
+func (p *pipeline) peekPendingRequest(key string) (req api.Payload, ok bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if cs := p.conns[key]; cs != nil && len(cs.reqs) > 0 {
+		return cs.reqs[0].req, true
+	}
+	return api.Payload{}, false
+}
+
 // isInterimStatus reports whether code is a 1xx informational response (100
 // Continue, 103 Early Hints, ...). 101 Switching Protocols is excluded: it is
 // the final response to its Upgrade request (and ends HTTP framing on the
