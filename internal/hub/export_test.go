@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -90,6 +91,49 @@ func TestExportFileRotates(t *testing.T) {
 	}
 }
 
+func TestExportFileMetrics(t *testing.T) {
+	dir := t.TempDir()
+	blocked := filepath.Join(dir, "blocked.jsonl")
+	for i := 1; i <= exportFileRotations; i++ {
+		slot := blocked + "." + strconv.Itoa(i)
+		if err := os.Mkdir(slot, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(slot, "keep"), []byte("block rotation"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tt := range []struct {
+		name string
+		path string
+		want string
+	}{
+		{name: "unconfigured"},
+		{name: "writable", path: filepath.Join(dir, "entries.jsonl"), want: "0"},
+		{name: "open failure", path: filepath.Join(dir, "missing", "entries.jsonl"), want: "1"},
+		{name: "rotation failure", path: blocked, want: "1"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s := New(discardLogger(), Options{ExportFile: tt.path, ExportFileMaxBytes: 1})
+			if s.exporter != nil {
+				stop := runExporter(s.exporter)
+				s.exporter.export(rawEntry("entry"))
+				stop()
+			}
+
+			rec := httptest.NewRecorder()
+			s.handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+			const name = "k8shark_hub_export_file_disabled"
+			body := rec.Body.String()
+			if rec.Code != http.StatusOK ||
+				(tt.want == "" && strings.Contains(body, name)) ||
+				(tt.want != "" && !strings.Contains(body, "\n"+name+" "+tt.want+"\n")) {
+				t.Fatalf("GET /metrics status %d, want %s=%q (empty means absent):\n%s", rec.Code, name, tt.want, body)
+			}
+		})
+	}
+}
+
 func TestExportWebhook(t *testing.T) {
 	got := make(chan []byte, 4)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -101,8 +145,12 @@ func TestExportWebhook(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	e := newExporter(discardLogger(), ExportOptions{Webhook: srv.URL, WebhookInterval: 20 * time.Millisecond})
+	e := newExporter(discardLogger(), ExportOptions{
+		File:    filepath.Join(t.TempDir(), "missing", "entries.jsonl"),
+		Webhook: srv.URL, WebhookInterval: 20 * time.Millisecond,
+	})
 	stop := runExporter(e)
+	defer stop()
 	for i := 0; i < 3; i++ {
 		e.export(rawEntry("w" + strconv.Itoa(i)))
 	}
@@ -122,7 +170,6 @@ func TestExportWebhook(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("webhook never received a batch")
 	}
-	stop()
 }
 
 func TestExportDropsOnBackpressure(t *testing.T) {

@@ -84,11 +84,12 @@ type exporter struct {
 	dropped atomic.Uint64 // entries/batches lost to a full buffer or failed delivery
 	done    chan struct{} // closed when run returns (shutdown flush barrier)
 
-	// file backend (touched only by the drain goroutine).
+	// file backend; only fileDisabled can change while metrics read it.
 	filePath     string
 	fileMaxBytes int64
 	file         *os.File
 	fileSize     int64
+	fileDisabled atomic.Bool
 
 	// webhook backend (touched only by the drain goroutine).
 	webhookURL      string
@@ -158,8 +159,7 @@ func (e *exporter) run(ctx context.Context) {
 
 	if e.filePath != "" {
 		if err := e.openFile(); err != nil {
-			e.log.Error("export file open failed; file export disabled", "path", e.filePath, "err", err)
-			e.filePath = ""
+			e.disableFile("open", err)
 		}
 	}
 	defer e.closeFile()
@@ -236,8 +236,7 @@ func (e *exporter) writeFile(raw []byte) {
 		n += m
 	}
 	if err != nil {
-		e.log.Error("export file write failed; disabling file export", "err", err)
-		e.closeFile()
+		e.disableFile("write", err)
 		return
 	}
 	e.fileSize += int64(n)
@@ -256,12 +255,18 @@ func (e *exporter) rotate() {
 		_ = os.Rename(fmt.Sprintf("%s.%d", e.filePath, i), fmt.Sprintf("%s.%d", e.filePath, i+1))
 	}
 	if err := os.Rename(e.filePath, e.filePath+".1"); err != nil {
-		e.log.Error("export file rotate failed; disabling file export", "err", err)
+		e.disableFile("rotate", err)
 		return
 	}
 	if err := e.openFile(); err != nil {
-		e.log.Error("export file reopen after rotate failed; disabling file export", "err", err)
+		e.disableFile("reopen after rotate", err)
 	}
+}
+
+func (e *exporter) disableFile(operation string, err error) {
+	e.fileDisabled.Store(true)
+	e.log.Error("file export disabled", "operation", operation, "path", e.filePath, "err", err)
+	e.closeFile()
 }
 
 func (e *exporter) closeFile() {

@@ -1605,6 +1605,14 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 		metric("k8shark_hub_export_dropped_total", "counter",
 			"Entries/batches dropped by the export sink (full buffer or failed delivery).",
 			strconv.FormatUint(s.exporter.drops(), 10))
+		if s.exporter.filePath != "" {
+			disabled := "0"
+			if s.exporter.fileDisabled.Load() {
+				disabled = "1"
+			}
+			metric("k8shark_hub_export_file_disabled", "gauge",
+				"Whether an error disabled the configured file export backend.", disabled)
+		}
 	}
 	metric("k8shark_hub_entries_per_sec", "gauge",
 		"Entries ingested per second, trailing 5s window.", strconv.FormatFloat(st.EntriesPerSec, 'f', -1, 64))

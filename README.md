@@ -150,6 +150,7 @@ verify a private-CA cert on its `wss://` hub connection).
 | `hub.workerToken` | `""` | Distinct token required on `/ws/worker` (entry ingest); the worker DaemonSet picks it up automatically. Falls back to `apiToken`. |
 | `hub.adminToken` | `""` | Distinct token required on mutating API calls (capture pause/resume), also grants reads. Falls back to `apiToken`. |
 | `hub.tls.enabled` | `false` | Serve the hub over HTTPS/wss from `hub.tls.secretName` (a `kubernetes.io/tls` Secret, cert-manager compatible). Workers, the front proxy, probes and scrape config all switch automatically. |
+| `hub.export.file` | `""` | Rotating JSONL file, e.g. `/var/lib/k8shark/export/entries.jsonl`. Must be directly under `/var/lib/k8shark/export`, a writable volume lost when the hub pod is replaced. Alert on `k8shark_hub_export_file_disabled == 1` in `/metrics` to detect failures. |
 | `pdb.enabled` | `true` | PodDisruptionBudget protecting the hub during node drains. |
 | `worker.demo` | `false` | Generate synthetic traffic instead of capturing (opt-in only). |
 | `worker.iface` | `""` | Capture interface (`""` = any). |

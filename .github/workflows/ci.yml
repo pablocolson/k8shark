@@ -99,6 +99,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: azure/setup-helm@v5
       - run: helm lint helm/k8shark
+      - run: ruby scripts/test-helm.rb
 
       # Anti-drift guard (OPS-6): fail if the hand-maintained deploy/k8shark.yaml
       # ClusterRole grants more than the canonical chart's (helm/k8shark). Uses

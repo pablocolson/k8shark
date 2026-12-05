@@ -139,7 +139,11 @@ hub:
   # counts them (k8shark_hub_export_dropped_total) rather than slowing capture.
   # (OTLP is not implemented yet.)
   export:
-    # file: append each entry as JSONL to this path (rotates by size).
+    # file: append each entry as JSONL (rotates by size). Use an absolute
+    # path directly under /var/lib/k8shark/export, e.g.
+    # /var/lib/k8shark/export/entries.jsonl. The chart mounts a writable
+    # emptyDir there; files are lost when the hub pod is replaced.
+    # k8shark_hub_export_file_disabled is 1 if an error disables file export.
     file: ""
     # webhook: POST batches of entries (a JSON array) to this URL.
     webhook: ""
