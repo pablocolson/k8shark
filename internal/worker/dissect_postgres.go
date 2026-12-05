@@ -51,7 +51,7 @@ func (p *pipeline) consumePostgres(netFlow, transport gopacket.Flow, r io.Reader
 // the first misframe; the decrypted stream reaches here instead via eBPF (see
 // tls_pipeline.go), same as HTTP.
 func (p *pipeline) consumePostgresID(c connID, r io.Reader, isRequest bool) {
-	r, cr := p.capture(r)
+	r, cr := p.capture(r, p.rawScrubberFor(api.ProtocolPostgres, isRequest))
 	br := bufio.NewReader(r)
 	key := c.key()
 	if isRequest {

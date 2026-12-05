@@ -640,7 +640,7 @@ func (p *pipeline) consumeHTTP(netFlow, transport gopacket.Flow, r io.Reader) {
 // hybrid capture layer: decrypted HTTPS lands in the exact same dissector as
 // plaintext HTTP.
 func (p *pipeline) consumeHTTPID(c connID, r io.Reader) {
-	r, cr := p.capture(r)
+	r, cr := p.capture(r, p.rawScrubberFor(api.ProtocolHTTP, true))
 	br := bufio.NewReader(r)
 	peek, err := br.Peek(5)
 	if err != nil {
@@ -1452,10 +1452,15 @@ type capReader struct {
 	// snapshot is rebuilt per entry for the life of the connection.
 	cachedData []byte
 	cachedLen  int
+
+	// scrub masks credentials in each new snapshot (SEC-10), nil when no
+	// redaction applies. It runs on the copy, never on buf, so a credential
+	// cut by an earlier, shorter snapshot is re-evaluated in full context.
+	scrub rawScrubber
 }
 
-func newCapReader(r io.Reader, max int) *capReader {
-	return &capReader{r: r, max: max, buf: make([]byte, 0, max)}
+func newCapReader(r io.Reader, max int, scrub rawScrubber) *capReader {
+	return &capReader{r: r, max: max, buf: make([]byte, 0, max), scrub: scrub}
 }
 
 func (c *capReader) Read(p []byte) (int, error) {
@@ -1493,6 +1498,9 @@ func (c *capReader) raw() *api.RawView {
 	if c.cachedLen != len(c.buf) {
 		c.cachedData = append([]byte(nil), c.buf...)
 		c.cachedLen = len(c.buf)
+		if c.scrub != nil {
+			c.scrub(c.cachedData)
+		}
 	}
 	// Only Data is memoised: c.total keeps counting every byte read long after
 	// buf has frozen at max, so Bytes and Truncated must be recomputed on every
@@ -1506,12 +1514,13 @@ func (c *capReader) raw() *api.RawView {
 }
 
 // capture wraps a stream reader with a bounded recording tee (for the Raw view)
-// unless raw capture is disabled (rawCap < 0), in which case cr is nil.
-func (p *pipeline) capture(r io.Reader) (io.Reader, *capReader) {
+// unless raw capture is disabled (rawCap < 0), in which case cr is nil. scrub
+// (see rawScrubberFor) masks credentials in the recorded sample.
+func (p *pipeline) capture(r io.Reader, scrub rawScrubber) (io.Reader, *capReader) {
 	if p.rawCap < 0 {
 		return r, nil
 	}
-	cr := newCapReader(r, p.rawCap)
+	cr := newCapReader(r, p.rawCap, scrub)
 	return cr, cr
 }
 
