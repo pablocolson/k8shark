@@ -3,7 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { curlCommand } from "../curl";
 import { conversationClause, endpointClause } from "../iflClause";
 import { rawBytes, renderHexDump } from "../rawView";
-import type { Entry, L4Info, Payload, PGColumn, PolicyRef, PolicyVerdict, RawView } from "../types";
+import type { Entry, KafkaDetail, L4Info, Payload, PGColumn, PolicyRef, PolicyVerdict, RawView } from "../types";
 import { policyKey } from "../policy";
 
 type TabId = "overview" | "request" | "response" | "headers" | "body" | "raw" | "l4";
@@ -124,8 +124,8 @@ export function EntryDetail({
       </div>
 
       <div className="detail-meta">
-        <Meta k="status" v={String(entry.statusCode || entry.status || "—")} />
-        <Meta k="latency" v={`${entry.elapsedMs} ms`} />
+        <Meta k="status" v={String(entry.statusCode || entry.status || (entry.protocol === "kafka" ? "unknown" : "—"))} />
+        {entry.protocol !== "amqp" && <Meta k="latency" v={`${entry.elapsedMs} ms`} />}
         <Meta k="node" v={entry.node} sub={entry.nodeIp} />
         <Meta k="time" v={new Date(entry.timestamp).toLocaleString([], { hour12: false })} />
       </div>
@@ -262,13 +262,11 @@ function OverviewTab({ entry }: { entry: Entry }) {
     push(rows, "version", rq.kafka?.apiVersion);
     push(rows, "topic", rq.kafka?.topic);
     push(rows, "client id", rq.kafka?.clientId);
-    push(rows, "error code", rs.kafka?.errorCode);
+    push(rows, "group id", rq.kafka?.groupId);
+    kafkaResponseRows(rows, rs.kafka);
   } else if (proto === "amqp") {
-    push(rows, "class", rq.class);
-    push(rows, "method", rq.method);
-    push(rows, "exchange", rq.exchange);
-    push(rows, "routing key", rq.routingKey);
-    push(rows, "queue", rq.queue);
+    push(rows, "direction", `${entry.src.name || entry.src.ip} → ${entry.dst.name || entry.dst.ip}`);
+    amqpRows(rows, rq);
   } else if (proto === "ws") {
     push(rows, "opcode", rq.wsOpcode);
     push(rows, "preview", rq.body);
@@ -350,21 +348,17 @@ function MessageTab({
       push(rows, "version", p.kafka?.apiVersion);
       push(rows, "topic", p.kafka?.topic);
       push(rows, "client id", p.kafka?.clientId);
+      push(rows, "group id", p.kafka?.groupId);
       push(rows, "correlation id", p.kafka?.correlationId);
     } else {
-      push(rows, "error code", p.kafka?.errorCode);
+      kafkaResponseRows(rows, p.kafka);
     }
   } else if (protocol === "dns" && side === "response") {
     push(rows, "rcode", p.dns?.rcode);
     push(rows, "authoritative", p.dns?.authoritative ? "yes" : undefined);
     push(rows, "recursion available", p.dns?.recursionAvailable ? "yes" : undefined);
   } else if (protocol === "amqp" && side === "request") {
-    push(rows, "class", p.class);
-    push(rows, "method", p.method);
-    push(rows, "exchange", p.exchange);
-    push(rows, "routing key", p.routingKey);
-    push(rows, "queue", p.queue);
-    push(rows, "delivery tag", p.deliveryTag);
+    amqpRows(rows, p);
   } else if (protocol === "ws" && side === "request") {
     push(rows, "opcode", p.wsOpcode);
     push(rows, "size", p.size ? `${p.size} B` : undefined);
@@ -560,6 +554,31 @@ function L4Tab({ l4 }: { l4: L4Info }) {
 // --- shared building blocks --------------------------------------------------
 
 type Row = [string, string];
+
+function kafkaResponseRows(rows: Row[], k: KafkaDetail | undefined) {
+  push(rows, "decode state", k?.decodeState);
+  push(rows, "error code", k?.errorCode?.toString() ?? (k?.decodeState === "decoded" ? "0" : undefined));
+  push(rows, "error topic", k?.errorTopic);
+  push(rows, "error partition", k?.errorPartition?.toString());
+}
+
+function amqpRows(rows: Row[], p: Payload) {
+  const a = p.amqp;
+  push(rows, "class", p.class);
+  push(rows, "method", p.method);
+  push(rows, "exchange", p.exchange);
+  push(rows, "routing key", p.routingKey);
+  push(rows, "queue", p.queue);
+  push(rows, "channel", a?.channel?.toString());
+  push(rows, "delivery tag", a?.deliveryTag ?? p.deliveryTag);
+  if (a?.multiple !== undefined || (p.method === "Reject" && a?.requeue !== undefined)) {
+    push(rows, "scope", a?.multiple
+      ? a.deliveryTag === "0" ? "all outstanding tags" : "all through this tag"
+      : "this tag only");
+  }
+  push(rows, "requeue", a?.requeue?.toString());
+  push(rows, "redelivered", a?.redelivered?.toString());
+}
 
 function push(rows: Row[], k: string, v: string | number | undefined) {
   if (v === undefined || v === null || v === "" || v === 0) return;

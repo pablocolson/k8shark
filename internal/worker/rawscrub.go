@@ -53,9 +53,6 @@ func (p *pipeline) rawScrubberFor(proto api.Protocol, isRequest bool) rawScrubbe
 	case api.ProtocolRedis, api.ProtocolValkey:
 		return scrubRESPRaw
 	case api.ProtocolAMQP:
-		if !isRequest {
-			return nil
-		}
 		return scrubAMQPRaw
 	case api.ProtocolMySQL:
 		if !isRequest {

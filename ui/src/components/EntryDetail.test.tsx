@@ -44,6 +44,20 @@ describe("EntryDetail", () => {
     expect(screen.getByText("/api/cart")).toBeInTheDocument();
   });
 
+  it("shows a broker confirm's direction and scope without inventing latency", () => {
+    render(<EntryDetail entry={{
+      ...httpEntry, protocol: "amqp", elapsedMs: 0,
+      src: { ip: "10.0.0.2", port: 5672, name: "broker" }, dst: httpEntry.src,
+      request: { method: "Ack", amqp: { channel: 7, deliveryTag: "0", multiple: true } },
+      response: {},
+    }} onClose={vi.fn()} />);
+    expect(screen.getByText("broker → frontend")).toBeInTheDocument();
+    expect(screen.getByRole("row", { name: "channel 7" })).toBeInTheDocument();
+    expect(screen.getByRole("row", { name: "delivery tag 0" })).toBeInTheDocument();
+    expect(screen.getByRole("row", { name: "scope all outstanding tags" })).toBeInTheDocument();
+    expect(screen.queryByText("latency")).not.toBeInTheDocument();
+  });
+
   it("calls onClose from the close button", async () => {
     const user = userEvent.setup();
     const onClose = vi.fn();

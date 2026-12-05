@@ -583,6 +583,11 @@ func numericFieldGetter(field string) func(*api.Entry) (float64, bool) {
 			}
 			return float64(e.Response.MySQL.ErrorCode), true
 		}
+	case "kafka.errorcode":
+		return func(e *api.Entry) (float64, bool) {
+			code, ok := kafkaErrorCode(e)
+			return float64(code), ok
+		}
 	case "l4.ttl":
 		return func(e *api.Entry) (float64, bool) {
 			if e.L4 == nil {
@@ -641,6 +646,13 @@ func numericFieldGetter(field string) func(*api.Entry) (float64, bool) {
 		}
 	case "amqp.deliverytag", "deliverytag":
 		return func(e *api.Entry) (float64, bool) { return float64(e.Request.DeliveryTag), true }
+	case "amqp.channel":
+		return func(e *api.Entry) (float64, bool) {
+			if a := e.Request.AMQP; a != nil && a.Channel != nil {
+				return float64(*a.Channel), true
+			}
+			return 0, false
+		}
 	case "postgres.rowcount", "rowcount":
 		return func(e *api.Entry) (float64, bool) { return float64(e.Response.RowCount), true }
 	case "http.ttfbms":
@@ -936,6 +948,27 @@ func fieldGetter(field string) func(*api.Entry) string {
 			}
 			return ""
 		}
+	case "kafka.groupid":
+		return func(e *api.Entry) string {
+			if e.Request.Kafka != nil {
+				return e.Request.Kafka.GroupID
+			}
+			return ""
+		}
+	case "kafka.decodestate":
+		return func(e *api.Entry) string {
+			if e.Response.Kafka != nil {
+				return string(e.Response.Kafka.DecodeState)
+			}
+			return ""
+		}
+	case "kafka.errorcode":
+		return func(e *api.Entry) string {
+			if code, ok := kafkaErrorCode(e); ok {
+				return strconv.Itoa(code)
+			}
+			return ""
+		}
 	case "l4.ttl":
 		return func(e *api.Entry) string { return l4Int(e, func(l *api.L4Info) int { return l.TTL }) }
 	case "l4.retransmits":
@@ -989,6 +1022,27 @@ func fieldGetter(field string) func(*api.Entry) string {
 		return func(e *api.Entry) string { return e.Request.Queue }
 	case "amqp.deliverytag", "deliverytag":
 		return func(e *api.Entry) string { return strconv.FormatUint(e.Request.DeliveryTag, 10) }
+	case "amqp.channel":
+		return func(e *api.Entry) string {
+			if a := e.Request.AMQP; a != nil && a.Channel != nil {
+				return strconv.Itoa(int(*a.Channel))
+			}
+			return ""
+		}
+	case "amqp.requeue":
+		return func(e *api.Entry) string {
+			if a := e.Request.AMQP; a != nil && a.Requeue != nil {
+				return strconv.FormatBool(*a.Requeue)
+			}
+			return ""
+		}
+	case "amqp.redelivered":
+		return func(e *api.Entry) string {
+			if a := e.Request.AMQP; a != nil && a.Redelivered != nil {
+				return strconv.FormatBool(*a.Redelivered)
+			}
+			return ""
+		}
 	case "amqp.correlationid", "amqp.correlation-id":
 		return func(e *api.Entry) string { return e.Request.CorrelationID }
 	case "amqp.replyto", "amqp.reply-to":
@@ -1101,6 +1155,14 @@ func fieldGetter(field string) func(*api.Entry) string {
 
 // l4Int reads an int field off e.L4, returning "" (not "0") when L4 is absent so
 // numeric comparisons don't spuriously match on missing data.
+func kafkaErrorCode(e *api.Entry) (int, bool) {
+	k := e.Response.Kafka
+	if k == nil || (k.ErrorCode == 0 && k.DecodeState != api.KafkaDecoded) {
+		return 0, false
+	}
+	return k.ErrorCode, true
+}
+
 func l4Int(e *api.Entry, get func(*api.L4Info) int) string {
 	if e.L4 == nil {
 		return ""

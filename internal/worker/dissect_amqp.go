@@ -53,9 +53,7 @@ func (p *pipeline) consumeAMQP(netFlow, transport gopacket.Flow, r io.Reader, is
 // is true for the client->broker direction (dst == 5672). AMQP is
 // asynchronous and channel-multiplexed, so methods are emitted as standalone
 // entries (like the Redis-push model) rather than FIFO-paired. Only AMQP
-// 0-9-1 is handled; a 1.0 (or TLS) stream is detected and skipped without
-// emitting garbage. AMQPS (port 5671) is out of scope for the eBPF TLS layer
-// too — it is not fed through here.
+// 0-9-1 is handled, as plaintext bytes or after TLS decryption.
 func (p *pipeline) consumeAMQPID(c connID, r io.Reader, isClient bool) {
 	r, cr := p.capture(r, p.rawScrubberFor(api.ProtocolAMQP, isClient))
 	br := bufio.NewReader(r)
@@ -90,10 +88,11 @@ func (p *pipeline) consumeAMQPID(c connID, r io.Reader, isClient bool) {
 			if !surfaced {
 				continue // skip handshake/*Ok chatter
 			}
+			info.detail.Channel = new(ch)
 			if info.content {
 				channels[ch] = &amqpPending{info: info}
 			} else {
-				p.emitAMQPMethod(isClient, c, cr, info)
+				p.emitAMQPMethod(c, cr, info)
 			}
 		case amqpFrameHeader:
 			if pend := channels[ch]; pend != nil {
@@ -102,7 +101,7 @@ func (p *pipeline) consumeAMQPID(c connID, r io.Reader, isClient bool) {
 					pend.props = parseAMQPBasicProps(payload[12:])
 				}
 				if pend.bodySize == 0 {
-					p.emitAMQPContent(isClient, c, cr, pend)
+					p.emitAMQPContent(c, cr, pend)
 					delete(channels, ch)
 				}
 			}
@@ -117,7 +116,7 @@ func (p *pipeline) consumeAMQPID(c connID, r io.Reader, isClient bool) {
 					pend.body = append(pend.body, payload[:take]...)
 				}
 				if uint64(pend.total) >= pend.bodySize {
-					p.emitAMQPContent(isClient, c, cr, pend)
+					p.emitAMQPContent(c, cr, pend)
 					delete(channels, ch)
 				}
 			}
@@ -133,6 +132,7 @@ type amqpMethodInfo struct {
 	exchange, routingKey, queue             string
 	consumerTag, exchType, vhost, replyText string
 	deliveryTag                             uint64
+	detail                                  api.AMQPDetail
 	replyCode                               uint16
 	content                                 bool // Publish/Deliver/Return/GetOk carry a message body
 }
@@ -220,8 +220,12 @@ func parseAMQPArgs(classID, methodID uint16, args []byte) (amqpMethodInfo, bool)
 		info.content = true
 	case classID == amqpClassBasic && methodID == 60: // Deliver
 		info.consumerTag, o = amqpShortStr(args, o)
-		info.deliveryTag, o = amqpLongLong(args, o)
-		o = amqpSkipBits(args, o) // redelivered
+		bits, ok := info.readDeliveryTagAndBits(args[o:])
+		if !ok {
+			return amqpMethodInfo{}, false
+		}
+		info.detail.Redelivered = new(bits&1 != 0)
+		o += 9
 		info.exchange, o = amqpShortStr(args, o)
 		info.routingKey, o = amqpShortStr(args, o)
 		info.content = true
@@ -232,18 +236,32 @@ func parseAMQPArgs(classID, methodID uint16, args []byte) (amqpMethodInfo, bool)
 		info.routingKey, o = amqpShortStr(args, o)
 		info.content = true
 	case classID == amqpClassBasic && methodID == 71: // GetOk
-		info.deliveryTag, o = amqpLongLong(args, o)
-		o = amqpSkipBits(args, o) // redelivered
+		bits, ok := info.readDeliveryTagAndBits(args)
+		if !ok {
+			return amqpMethodInfo{}, false
+		}
+		info.detail.Redelivered = new(bits&1 != 0)
+		o = 9
 		info.exchange, o = amqpShortStr(args, o)
 		info.routingKey, o = amqpShortStr(args, o)
 		_, o = amqpLong(args, o) // message-count
 		info.content = true
 	case classID == amqpClassBasic && methodID == 72: // GetEmpty
 		// no args
-	case classID == amqpClassBasic && methodID == 80: // Ack
-		info.deliveryTag, o = amqpLongLong(args, o)
-	case classID == amqpClassBasic && methodID == 120: // Nack
-		info.deliveryTag, o = amqpLongLong(args, o)
+	case classID == amqpClassBasic && (methodID == 80 || methodID == 90 || methodID == 120):
+		bits, ok := info.readDeliveryTagAndBits(args)
+		if !ok {
+			return amqpMethodInfo{}, false
+		}
+		switch methodID {
+		case 80: // Ack
+			info.detail.Multiple = new(bits&1 != 0)
+		case 90: // Reject
+			info.detail.Requeue = new(bits&1 != 0)
+		case 120: // Nack
+			info.detail.Multiple = new(bits&1 != 0)
+			info.detail.Requeue = new(bits&2 != 0)
+		}
 	case classID == amqpClassBasic && methodID == 20: // Consume
 		_, o = amqpShort(args, o) // reserved-1
 		info.queue, o = amqpShortStr(args, o)
@@ -319,6 +337,8 @@ func amqpMethodName(classID, methodID uint16) (class, method string) {
 			return "Basic", "GetEmpty"
 		case 80:
 			return "Basic", "Ack"
+		case 90:
+			return "Basic", "Reject"
 		case 120:
 			return "Basic", "Nack"
 		}
@@ -344,6 +364,8 @@ func amqpSummary(info amqpMethodInfo, bodySize uint64) string {
 		return fmt.Sprintf("ACK tag=%d", info.deliveryTag)
 	case "Basic.Nack":
 		return fmt.Sprintf("NACK tag=%d", info.deliveryTag)
+	case "Basic.Reject":
+		return fmt.Sprintf("REJECT tag=%d", info.deliveryTag)
 	case "Basic.Consume":
 		return "CONSUME " + info.queue
 	case "Queue.Declare":
@@ -373,14 +395,14 @@ func amqpStatus(info amqpMethodInfo) string {
 		return "error"
 	case info.class == "Basic" && info.method == "Return" && info.replyCode >= 300:
 		return "error"
-	case info.class == "Basic" && info.method == "Nack":
+	case info.class == "Basic" && (info.method == "Nack" || info.method == "Reject"):
 		return "error"
 	default:
 		return "success"
 	}
 }
 
-func (p *pipeline) emitAMQPMethod(isClient bool, c connID, cr *capReader, info amqpMethodInfo) {
+func (p *pipeline) emitAMQPMethod(c connID, cr *capReader, info amqpMethodInfo) {
 	summary := amqpSummary(info, 0)
 	req := amqpPayload(info, summary, "", 0)
 	req.Raw = rawOf(cr)
@@ -388,10 +410,10 @@ func (p *pipeline) emitAMQPMethod(isClient bool, c connID, cr *capReader, info a
 	if info.replyText != "" {
 		resp.Summary = info.replyText
 	}
-	p.emitAMQP(isClient, c, req, resp, amqpStatus(info))
+	p.emitAMQP(c, req, resp, amqpStatus(info))
 }
 
-func (p *pipeline) emitAMQPContent(isClient bool, c connID, cr *capReader, pend *amqpPending) {
+func (p *pipeline) emitAMQPContent(c connID, cr *capReader, pend *amqpPending) {
 	summary := amqpSummary(pend.info, pend.bodySize)
 	req := amqpPayload(pend.info, summary, safeBody(string(pend.body)), int(pend.bodySize))
 	req.ContentType = pend.props.contentType
@@ -399,7 +421,7 @@ func (p *pipeline) emitAMQPContent(isClient bool, c connID, cr *capReader, pend 
 	req.ReplyTo = pend.props.replyTo
 	req.MessageID = pend.props.messageID
 	req.Raw = rawOf(cr)
-	p.emitAMQP(isClient, c, req, api.Payload{Summary: summary}, amqpStatus(pend.info))
+	p.emitAMQP(c, req, api.Payload{Summary: summary}, amqpStatus(pend.info))
 }
 
 // amqpPayload builds the request Payload for an AMQP entry.
@@ -411,6 +433,7 @@ func amqpPayload(info amqpMethodInfo, summary, body string, size int) api.Payloa
 		RoutingKey:  info.routingKey,
 		Queue:       info.queue,
 		DeliveryTag: info.deliveryTag,
+		AMQP:        &info.detail,
 		Summary:     summary,
 		Body:        body,
 		Size:        size,
@@ -418,12 +441,8 @@ func amqpPayload(info amqpMethodInfo, summary, body string, size int) api.Payloa
 }
 
 // emitAMQP emits a standalone entry oriented by the capture direction.
-func (p *pipeline) emitAMQP(isClient bool, c connID, req, resp api.Payload, status string) {
-	cli, brk := c.endpoints()
-	src, dst := cli, brk
-	if !isClient {
-		src, dst = brk, cli
-	}
+func (p *pipeline) emitAMQP(c connID, req, resp api.Payload, status string) {
+	src, dst := c.endpoints()
 	p.sink.emit(&api.Entry{
 		ID:          p.node + "-amqp-" + strconv.FormatUint(p.seq.Add(1), 36),
 		Protocol:    api.ProtocolAMQP,
@@ -456,11 +475,13 @@ func amqpLong(b []byte, off int) (uint32, int) {
 	return binary.BigEndian.Uint32(b[off:]), off + 4
 }
 
-func amqpLongLong(b []byte, off int) (uint64, int) {
-	if off < 0 || off+8 > len(b) {
-		return 0, len(b)
+func (info *amqpMethodInfo) readDeliveryTagAndBits(b []byte) (byte, bool) {
+	if len(b) < 9 {
+		return 0, false
 	}
-	return binary.BigEndian.Uint64(b[off:]), off + 8
+	info.deliveryTag = binary.BigEndian.Uint64(b)
+	info.detail.DeliveryTag = strconv.FormatUint(info.deliveryTag, 10)
+	return b[8], true
 }
 
 func amqpShortStr(b []byte, off int) (string, int) {

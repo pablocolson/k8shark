@@ -213,7 +213,7 @@ func newTLSStream(p *pipeline, rec ebpf.TLSRecord, budget *tlsByteBudget) *tlsSt
 	}
 	st := &tlsStream{write: newChanPipe(64, budget), read: newChanPipe(64, budget)}
 	go func() { defer st.write.discard(); p.consumeSniffedID(c, st.write, true) }()
-	go func() { defer st.read.discard(); p.consumeSniffedID(c, st.read, false) }()
+	go func() { defer st.read.discard(); p.consumeSniffed(c, st.read, false, true) }()
 	return st
 }
 
@@ -227,6 +227,10 @@ func newTLSStream(p *pipeline, rec ebpf.TLSRecord, budget *tlsByteBudget) *tlsSt
 // heuristic instead) — sniffTLS only falls back to it for the handful of
 // message types ambiguous from content alone.
 func (p *pipeline) consumeSniffedID(c connID, r io.Reader, isRequest bool) {
+	p.consumeSniffed(c, r, isRequest, false)
+}
+
+func (p *pipeline) consumeSniffed(c connID, r io.Reader, isRequest, incomingTLS bool) {
 	br := bufio.NewReader(r)
 	proto, req := sniffTLS(br, isRequest)
 	switch proto {
@@ -235,6 +239,11 @@ func (p *pipeline) consumeSniffedID(c connID, r io.Reader, isRequest bool) {
 	case api.ProtocolRedis:
 		p.consumeRedisID(c, br, req, api.ProtocolRedis)
 	case api.ProtocolAMQP:
+		// The TLS tuple is local -> peer, whereas AMQP entries represent the
+		// sender of this record, regardless of which process is the broker.
+		if incomingTLS {
+			c = connID{srcIP: c.dstIP, dstIP: c.srcIP, srcPort: c.dstPort, dstPort: c.srcPort}
+		}
 		p.consumeAMQPID(c, br, req)
 	default:
 		// HTTP self-detects request vs. response from its own first bytes
@@ -255,6 +264,25 @@ func sniffTLS(br *bufio.Reader, dirHint bool) (api.Protocol, bool) {
 		return api.ProtocolAMQP, true
 	}
 	b, _ := br.Peek(8)
+	if len(b) == 8 && b[0] == amqpFrameMethod {
+		if header, _ := br.Peek(11); len(header) == 11 {
+			size := binary.BigEndian.Uint32(header[3:7])
+			channel := binary.BigEndian.Uint16(header[1:3])
+			class := binary.BigEndian.Uint16(header[7:9])
+			method := binary.BigEndian.Uint16(header[9:11])
+			if size >= 4 && size <= amqpMaxFrame && (channel == 0) == (class == amqpClassConnection) {
+				if class == amqpClassConnection && method == 10 { // broker's Connection.Start
+					return api.ProtocolAMQP, false
+				}
+				if class == amqpClassConnection && (method == 11 || method == 21) { // client SASL
+					return api.ProtocolAMQP, true
+				}
+				if name, _ := amqpMethodName(class, method); name != "" {
+					return api.ProtocolAMQP, dirHint
+				}
+			}
+		}
+	}
 	if len(b) >= 8 {
 		// Postgres untyped StartupMessage/SSLRequest: [int32 len][int32 code],
 		// code 0x00030000 (protocol 3.0), 80877103 (SSLRequest) or 80877102

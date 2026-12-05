@@ -68,11 +68,12 @@ type Payload struct {
 
 	// AMQP (RabbitMQ 0-9-1). The AMQP method name (e.g. "Publish") reuses the
 	// shared Method field above; Class (e.g. "Basic") is AMQP-only.
-	Exchange    string `json:"exchange,omitempty"`
-	RoutingKey  string `json:"routingKey,omitempty"`
-	Queue       string `json:"queue,omitempty"`
-	DeliveryTag uint64 `json:"deliveryTag,omitempty"`
-	Class       string `json:"class,omitempty"`
+	Exchange    string      `json:"exchange,omitempty"`
+	RoutingKey  string      `json:"routingKey,omitempty"`
+	Queue       string      `json:"queue,omitempty"`
+	DeliveryTag uint64      `json:"deliveryTag,omitempty"`
+	Class       string      `json:"class,omitempty"`
+	AMQP        *AMQPDetail `json:"amqp,omitempty"`
 	// Basic content-header properties (DIS-9). The content-type property
 	// reuses the shared ContentType field below.
 	CorrelationID string `json:"correlationId,omitempty"`
@@ -104,6 +105,15 @@ type Payload struct {
 	MySQL       *MySQLDetail `json:"mysql,omitempty"`
 	Mongo       *MongoDetail `json:"mongo,omitempty"`
 	Kafka       *KafkaDetail `json:"kafka,omitempty"`
+}
+
+// AMQPDetail describes the scope of a standalone AMQP method.
+type AMQPDetail struct {
+	Channel     *uint16 `json:"channel,omitempty"`
+	DeliveryTag string  `json:"deliveryTag,omitempty"` // exact uint64, including zero, for JSON clients
+	Multiple    *bool   `json:"multiple,omitempty"`
+	Requeue     *bool   `json:"requeue,omitempty"`
+	Redelivered *bool   `json:"redelivered,omitempty"`
 }
 
 // L4Info is connection-level L2/L3/L4 metadata, captured from the packet
@@ -263,13 +273,25 @@ type MongoDetail struct {
 // and body; error_code from the response body where cheaply parseable. Requests
 // and responses are paired exactly by CorrelationID (not FIFO).
 type KafkaDetail struct {
-	APIKey        string `json:"apiKey,omitempty"`        // request api_key name ("Produce"|"Fetch"|"Metadata"|"ApiVersions"|...) — filter field kafka.apikey
-	APIVersion    int    `json:"apiVersion,omitempty"`    // request api_version
-	Topic         string `json:"topic,omitempty"`         // first topic name for Produce/Fetch/Metadata on non-flexible versions — filter field kafka.topic
-	ClientID      string `json:"clientId,omitempty"`      // request header client_id
-	ErrorCode     int    `json:"errorCode,omitempty"`     // response error_code where surfaced (0 = none)
-	CorrelationID int32  `json:"correlationId,omitempty"` // request/response correlation id used for pairing
+	APIKey         string           `json:"apiKey,omitempty"`        // request api_key name ("Produce"|"Fetch"|"Metadata"|"ApiVersions"|...) — filter field kafka.apikey
+	APIVersion     int              `json:"apiVersion,omitempty"`    // request api_version
+	Topic          string           `json:"topic,omitempty"`         // first topic name for Produce/Fetch/Metadata on non-flexible versions — filter field kafka.topic
+	ClientID       string           `json:"clientId,omitempty"`      // request header client_id
+	ErrorCode      int              `json:"errorCode,omitempty"`     // first observed nonzero response error_code
+	CorrelationID  int32            `json:"correlationId,omitempty"` // request/response correlation id used for pairing
+	GroupID        string           `json:"groupId,omitempty"`
+	DecodeState    KafkaDecodeState `json:"decodeState,omitempty"`
+	ErrorTopic     string           `json:"errorTopic,omitempty"` // name or topic ID
+	ErrorPartition *int32           `json:"errorPartition,omitempty"`
 }
+
+type KafkaDecodeState string
+
+const (
+	KafkaDecoded KafkaDecodeState = "decoded" // a definitive error or all applicable outcomes are known
+	KafkaPartial KafkaDecodeState = "partial" // scanned some outcomes, but cannot determine success
+	KafkaUnknown KafkaDecodeState = "unknown" // no outcome decoded
+)
 
 // Entry is a single captured L7 interaction. It is the atomic unit streamed
 // from worker -> hub -> front.
@@ -284,7 +306,8 @@ type Entry struct {
 	Destination Endpoint  `json:"dst"`
 	Request     Payload   `json:"request"`
 	Response    Payload   `json:"response"`
-	// Status is a normalised outcome: "success" | "warning" | "error".
+	// Status is a normalised outcome: "success" | "warning" | "error", or
+	// empty when no outcome is known (e.g. unknown or partial Kafka decoding).
 	Status string `json:"status"`
 	// StatusCode is a protocol-agnostic numeric code (HTTP status, etc.) used
 	// for quick colouring in the UI.

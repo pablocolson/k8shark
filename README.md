@@ -32,6 +32,8 @@ A single Go binary provides three roles, selected by sub-command:
 ## Features
 
 - **Real-time L7 traffic** — HTTP, DNS, Redis/Valkey (RESP2/RESP3, incl. pub/sub), Postgres, AMQP 0-9-1, and generic TCP/UDP/ICMP flows, paired request↔response with latency.
+  AMQP methods are standalone sender→receiver events: the detail shows the channel, delivery tag and applicable acknowledgment/requeue/redelivery flags, without inferring delivery-to-ack latency.
+  Kafka reports an outcome as `decoded` when it observes a definite error or verifies all applicable error codes. `partial` means it read some codes but hit the scan limit or an unreadable field before verifying success; `unknown` means no outcome was decoded. Both use an empty status, so they still count as traffic but not as successes, warnings or errors. Use `kafka.decodeState`, `kafka.errorCode` (zero only for decoded success) and `kafka.groupId` to filter these entries.
 - **Userspace capture** — `AF_PACKET` via gopacket, TCP reassembly, no kernel modules or libpcap dependency.
 - **Optional eBPF TLS capture** — uprobes on `SSL_read`/`SSL_write` (OpenSSL/boringssl) decrypt HTTPS/TLS traffic in-process, before/after encryption, without a private key. Runs alongside AF_PACKET; degrades gracefully (logs a warning, keeps plaintext capture) if the kernel lacks BTF or the process lacks privileges.
 - **k8s endpoint enrichment** — the hub resolves captured `ip:port` to a pod or Service name (and namespace) when running in-cluster; a no-op outside a cluster.
