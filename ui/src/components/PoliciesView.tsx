@@ -65,7 +65,7 @@ export function PoliciesView({ onApply }: { onApply: (clause: string) => void })
         </div>
         <span className="top-total" aria-live="polite">
           {rows.length} policies
-          {hubble?.enabled ? ` · ${hubble.flows} verdicts` : ""}
+          {hubble?.enabled ? ` · ${hubble.flows} live verdicts` : ""}
         </span>
         <span
           className={`hubble-state ${!hubble?.enabled ? "off" : hubble.connected ? "on" : "err"}`}

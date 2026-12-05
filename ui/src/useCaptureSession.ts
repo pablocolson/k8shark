@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 
 const POLL_MS = 2_000;
 
@@ -39,5 +39,7 @@ export function useCaptureSession() {
       void load();
     } catch { setError("Unable to reach the hub while changing capture session."); }
   }, [load]);
-  return { session, error, start: (duration: string) => mutate("/api/capture/session/start", duration), stop: () => mutate("/api/capture/session/stop") };
+  const start = useCallback((duration: string) => mutate("/api/capture/session/start", duration), [mutate]);
+  const stop = useCallback(() => mutate("/api/capture/session/stop"), [mutate]);
+  return useMemo(() => ({ session, error, start, stop }), [session, error, start, stop]);
 }

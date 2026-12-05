@@ -5,20 +5,9 @@ import { useFields } from "../useFields";
 import { MAX_ENTRIES } from "../useHub";
 import { downloadFile, entriesToCSV, entriesToJSON } from "../export";
 import { entriesToPcap } from "../pcap";
-import type { HistoricalRange } from "../useHub";
+import { chipClause, type FilterChip, type HistoricalRange } from "../query";
 import type { Entry } from "../types";
 import { FilterSuggest, pickInsertion, useSuggestItems } from "./FilterSuggest";
-
-// rangeLabel renders a historical selection compactly for the "back to
-// live" button; rangeTitle spells out the full dates in a hover tooltip
-// (the button text alone drops the date, which matters across midnight).
-function rangeLabel(r: HistoricalRange): string {
-  const fmt = (iso: string) => new Date(iso).toLocaleTimeString([], { hour12: false });
-  return `${fmt(r.since)}–${fmt(r.until)}`;
-}
-function rangeTitle(r: HistoricalRange): string {
-  return `viewing ${new Date(r.since).toLocaleString([], { hour12: false })} to ${new Date(r.until).toLocaleString([], { hour12: false })}`;
-}
 
 const EXAMPLES = [
   'http.method == "POST"',
@@ -60,6 +49,11 @@ function saveRecentFilter(filters: string[], f: string): string[] {
 
 interface Props {
   value: string;
+  effectiveFilter?: string;
+  chips?: FilterChip[];
+  onRemoveChip?: (index: number) => void;
+  onClearFilter?: () => void;
+  onRestoreQuery?: () => void;
   onApply: (f: string) => void;
   paused: boolean;
   pausedCount: number;
@@ -72,11 +66,16 @@ interface Props {
   filterError: string | null;
   entries: Entry[];
   historicalRange: HistoricalRange | null;
-  onReturnToLive: () => void;
+  ranked?: boolean;
 }
 
 export function FilterBar({
   value,
+  effectiveFilter = value,
+  chips = [],
+  onRemoveChip,
+  onClearFilter,
+  onRestoreQuery,
   onApply,
   paused,
   pausedCount,
@@ -89,7 +88,7 @@ export function FilterBar({
   filterError,
   entries,
   historicalRange,
-  onReturnToLive,
+  ranked = false,
 }: Props) {
   const [draft, setDraft] = useState(value);
   const [caret, setCaret] = useState(value.length);
@@ -285,8 +284,13 @@ export function FilterBar({
               onPick={handlePick}
             />
           ))}
-        {draft && (
-          <button type="button" className="icon-btn" title="clear filter" aria-label="clear filter" onClick={() => { setDraft(""); setOpen(false); onApply(""); }}>
+        {(draft || chips.length > 0) && (
+          <button type="button" className="icon-btn" title="clear filter" aria-label="clear filter" onClick={() => {
+            setDraft("");
+            setOpen(false);
+            if (onClearFilter) onClearFilter();
+            else onApply("");
+          }}>
             ✕
           </button>
         )}
@@ -294,6 +298,21 @@ export function FilterBar({
           Apply
         </button>
       </form>
+
+      {(chips.length > 0 || onRestoreQuery) && (
+        <div className="drilldown-chips" role="group" aria-label="Scope filters">
+          {chips.map((chip, index) => {
+            const clause = chipClause(chip);
+            return (
+              <button type="button" className="chip mono" key={`${chip.kind}:${chip.value}:${index}`}
+                onClick={() => onRemoveChip?.(index)} aria-label={`Remove filter ${clause}`}>
+                {clause} <span aria-hidden="true">×</span>
+              </button>
+            );
+          })}
+          {onRestoreQuery && <button type="button" className="toggle" onClick={onRestoreQuery}>Restore previous scope</button>}
+        </div>
+      )}
 
       {filterError && (
         <div className="filter-error" role="alert">
@@ -305,11 +324,7 @@ export function FilterBar({
         <span className="count" aria-live="polite">
           {count} shown{truncated ? ` · showing latest ${MAX_ENTRIES}` : ""}
         </span>
-        {historicalRange ? (
-          <button className="toggle active" onClick={onReturnToLive} title={rangeTitle(historicalRange)}>
-            ◀ back to live ({rangeLabel(historicalRange)})
-          </button>
-        ) : (
+        {!historicalRange && !ranked && (
           <button className={`toggle ${paused ? "active" : ""}`} onClick={onTogglePause}>
             {paused ? `▶ Resume${pausedCount > 0 ? ` (${pausedCount} new)` : ""}` : "⏸ Pause"}
           </button>
@@ -335,7 +350,7 @@ export function FilterBar({
             Policies
           </button>
         </div>
-        <ExportMenu entries={entries} filter={value} historicalRange={historicalRange} />
+        <ExportMenu entries={entries} filter={effectiveFilter} historicalRange={historicalRange} />
       </div>
 
       <div className="examples">

@@ -1,124 +1,143 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+import type { HistoricalRange } from "../query";
 import type { GroupSummary } from "../types";
-import { useSummary, type SummaryGroupBy } from "../useSummary";
+import { useSummary, type SummaryGroupBy, type SummaryOrder, type SummarySort } from "../useSummary";
 import { groupClause } from "../iflClause";
 
-// TopView (UI-7): the "top talkers" table. It polls GET /api/summary (the same
-// per-group counts, error totals and latency percentiles the MCP already
-// consumes) for the current filter and group-by key, and lets the user sort by
-// any column and click a row to pivot the List view onto that group.
+const GROUPS: { key: SummaryGroupBy; label: string }[] = [
+  { key: "workload", label: "Workload" },
+  { key: "namespace", label: "Namespace" },
+  { key: "dst.workload", label: "Incoming workload" },
+  { key: "src.workload", label: "Outgoing workload" },
+];
 
-type SortKey = "calls" | "errRate" | "p50" | "p95";
-
-interface Column {
-  key: SortKey;
-  label: string;
-  value: (g: GroupSummary) => number;
-}
-
-const COLUMNS: Column[] = [
-  { key: "calls", label: "calls", value: (g) => g.count },
-  { key: "errRate", label: "error %", value: (g) => (g.count ? g.errors / g.count : 0) },
+const COLUMNS: { key: SummarySort; label: string; value: (g: GroupSummary) => number }[] = [
+  { key: "count", label: "Calls", value: (g) => g.count },
+  { key: "errors", label: "Errors", value: (g) => g.errors },
+  { key: "errorRate", label: "Error %", value: (g) => (g.count ? g.errors / g.count : 0) },
   { key: "p50", label: "p50 ms", value: (g) => g.p50Ms },
   { key: "p95", label: "p95 ms", value: (g) => g.p95Ms },
 ];
 
+const EMPTY_GROUPS: GroupSummary[] = [];
+
 export function TopView({
   filter,
+  range = null,
   onApply,
+  onSlowestRequests,
 }: {
   filter: string;
+  range?: HistoricalRange | null;
   onApply: (clause: string) => void;
+  onSlowestRequests?: () => void;
 }) {
   const [groupBy, setGroupBy] = useState<SummaryGroupBy>("workload");
-  const [sortKey, setSortKey] = useState<SortKey>("calls");
-  const [desc, setDesc] = useState(true);
-  const { groups, total } = useSummary(filter, groupBy);
+  const [sort, setSort] = useState<SummarySort>("count");
+  const [order, setOrder] = useState<SummaryOrder>("desc");
+  const [sampleInput, setSampleInput] = useState("");
+  const defaultMin = sort === "count" || sort === "errors" ? 1 : 5;
+  const minCount = Math.max(1, Math.trunc(Number(sampleInput || defaultMin)));
+  const { result, retry } = useSummary(filter, groupBy, range, sort, order, minCount);
+  const summary = result?.data;
+  const updatedAt = result?.updatedAt;
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    if (updatedAt == null) return;
+    const id = setInterval(() => setNow(Date.now()), 1_000);
+    return () => clearInterval(id);
+  }, [updatedAt]);
+  const groups = summary?.groups ?? EMPTY_GROUPS;
+  const rankedByHub = summary?.totalGroups !== undefined;
 
-  const sorted = useMemo(() => {
-    const col = COLUMNS.find((c) => c.key === sortKey) ?? COLUMNS[0];
-    const rows = [...groups].sort((a, b) => col.value(a) - col.value(b));
-    return desc ? rows.reverse() : rows;
-  }, [groups, sortKey, desc]);
+  const rows = useMemo(() => {
+    if (rankedByHub) return groups;
+    const col = COLUMNS.find((c) => c.key === sort)!;
+    return groups.filter((group) => group.count >= minCount).sort((a, b) => {
+      const diff = (col.value(a) - col.value(b)) * (order === "asc" ? 1 : -1);
+      return diff || b.count - a.count || b.errors - a.errors || a.key.localeCompare(b.key);
+    });
+  }, [groups, rankedByHub, sort, order, minCount]);
 
-  const toggleSort = (key: SortKey) => {
-    if (key === sortKey) setDesc((d) => !d);
-    else {
-      setSortKey(key);
-      setDesc(true);
-    }
+  const toggleSort = (key: SummarySort) => {
+    setOrder(sort === key && order === "desc" ? "asc" : "desc");
+    setSort(key);
   };
 
   return (
     <div className="top-view">
       <div className="top-controls">
-        <div className="view-switch" role="group" aria-label="group by">
-          {(["workload", "namespace"] as SummaryGroupBy[]).map((g) => (
-            <button
-              key={g}
-              className={groupBy === g ? "active" : ""}
-              onClick={() => setGroupBy(g)}
-            >
-              {g}
-            </button>
-          ))}
-        </div>
+        <label>
+          Group by{" "}
+          <select value={groupBy} onChange={(event) => {
+            const group = GROUPS.find(({ key }) => key === event.target.value);
+            if (group) setGroupBy(group.key);
+          }}>
+            {GROUPS.map(({ key, label }) => <option key={key} value={key}>{label}</option>)}
+          </select>
+        </label>
+        <label>
+          Min samples{" "}
+          <input type="number" min={1} step={1} value={sampleInput} placeholder={String(defaultMin)}
+            onChange={(event) => setSampleInput(event.target.value)} />
+        </label>
+        {onSlowestRequests && <button type="button" className="toggle" onClick={onSlowestRequests}>Slowest requests</button>}
         <span className="top-total" aria-live="polite">
-          {sorted.length} {groupBy}s · {total} entries
+          {rows.length}{summary?.truncated ? ` of ${summary.totalGroups}` : ""} groups · {summary?.total ?? 0} entries
+          {summary && !rankedByHub && groups.length > 0 ? ` · ranked among the busiest ${groups.length}` : ""}
         </span>
+        {updatedAt != null && (
+          <span className="top-total">
+            Updated {Math.max(0, Math.floor((now - updatedAt) / 1_000))}s ago
+            <span className="top-stale" role="status">{result?.error ? " · stale" : ""}</span>
+          </span>
+        )}
       </div>
       <table className="top-table">
         <thead>
           <tr>
-            <th scope="col">{groupBy}</th>
+            <th scope="col">{GROUPS.find(({ key }) => key === groupBy)?.label}</th>
             {COLUMNS.map((c) => (
               <th
                 key={c.key}
                 scope="col"
                 className="num"
-                aria-sort={
-                  sortKey === c.key ? (desc ? "descending" : "ascending") : "none"
-                }
+                aria-sort={sort === c.key ? (order === "desc" ? "descending" : "ascending") : undefined}
               >
-                <button className="th-sort" onClick={() => toggleSort(c.key)}>
+                <button type="button" className="th-sort" onClick={() => toggleSort(c.key)}>
                   {c.label}
-                  {sortKey === c.key ? (desc ? " ▾" : " ▴") : ""}
+                  {sort === c.key ? (order === "desc" ? " ▾" : " ▴") : ""}
                 </button>
               </th>
             ))}
           </tr>
         </thead>
         <tbody>
-          {sorted.length === 0 ? (
+          {rows.length === 0 ? (
             <tr>
               <td colSpan={COLUMNS.length + 1} className="top-empty">
-                no traffic in the current window
+                {result?.error && !summary ? (
+                  <div className="traffic-empty">
+                    <span role="alert">Request failed.</span>
+                    <button type="button" className="toggle" onClick={retry}>Retry</button>
+                  </div>
+                ) : summary ? "No groups meet the current filter and sample minimum." : "Loading groups…"}
               </td>
             </tr>
           ) : (
-            sorted.map((g) => {
+            rows.map((g) => {
               const errPct = g.count ? (g.errors / g.count) * 100 : 0;
+              const samples = <small className="top-samples" title={`${g.count} samples`}>n={g.count}</small>;
               return (
-                <tr
-                  key={g.key}
-                  tabIndex={0}
-                  className="top-row"
-                  onClick={() => onApply(groupClause(groupBy, g.key))}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" || e.key === " ") {
-                      e.preventDefault();
-                      onApply(groupClause(groupBy, g.key));
-                    }
-                  }}
-                  title={`filter on ${g.key}`}
-                >
-                  <td className="top-key">{g.key}</td>
+                <tr key={g.key} className="top-row" onClick={() => onApply(groupClause(groupBy, g.key))}>
+                  <td className="top-key"><button type="button" className="top-pivot">{g.key}</button></td>
                   <td className="num">{g.count}</td>
+                  <td className="num">{g.errors}</td>
                   <td className={"num" + (errPct > 0 ? " has-err" : "")}>
-                    {errPct.toFixed(errPct > 0 && errPct < 1 ? 1 : 0)}%
+                    {errPct.toFixed(errPct > 0 && errPct < 1 ? 1 : 0)}% {samples}
                   </td>
-                  <td className="num">{g.p50Ms}</td>
-                  <td className="num">{g.p95Ms}</td>
+                  <td className="num">{g.p50Ms} {samples}</td>
+                  <td className="num">{g.p95Ms} {samples}</td>
                 </tr>
               );
             })

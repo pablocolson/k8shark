@@ -1,7 +1,7 @@
 import type { KeyboardEvent, PointerEvent as ReactPointerEvent, ReactNode } from "react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { curlCommand } from "../curl";
-import { conversationClause, endpointClause } from "../iflClause";
+import { conversationClause, endpointSideClause, iflString } from "../iflClause";
 import { rawBytes, renderHexDump } from "../rawView";
 import type { Entry, KafkaDetail, L4Info, Payload, PGColumn, PolicyRef, PolicyVerdict, RawView } from "../types";
 import { policyKey } from "../policy";
@@ -73,15 +73,20 @@ export function EntryDetail({
   entry,
   onClose,
   onApply,
+  onOpenTrace,
 }: {
   entry: Entry;
   onClose: () => void;
-  onApply?: (filter: string) => void;
+  onApply?: (clause: string) => void;
+  onOpenTrace?: (clause: string) => void;
 }) {
   const tabs = useMemo(() => visibleTabs(entry), [entry]);
   const [tab, setTab] = useState<TabId>("overview");
   const tabRefs = useRef<Partial<Record<TabId, HTMLButtonElement | null>>>({});
   const { width, onResizeStart, onReset } = usePanelWidth();
+  const closeRef = useRef<HTMLButtonElement>(null);
+  useEffect(() => closeRef.current?.focus(), []);
+
 
   // Reset to Overview when switching entries so we never land on a now-empty tab.
   useEffect(() => setTab("overview"), [entry.id]);
@@ -118,7 +123,7 @@ export function EntryDetail({
         <span className={`proto-badge big st-${entry.status}`}>{entry.protocol}</span>
         <span className="detail-title mono">{entry.request.summary}</span>
         {entry.protocol === "http" && <CurlButton entry={entry} />}
-        <button className="icon-btn" onClick={onClose} title="close" aria-label="close">
+        <button ref={closeRef} type="button" className="icon-btn" onClick={onClose} title="close" aria-label="close">
           ✕
         </button>
       </div>
@@ -130,20 +135,15 @@ export function EntryDetail({
         <Meta k="time" v={new Date(entry.timestamp).toLocaleString([], { hour12: false })} />
       </div>
 
-      {/* EXT-3: end-to-end trace/request id, with a pivot to every entry sharing
-          it — mirrors the endpoint/conversation onApply actions below. */}
       {entry.traceId && (
         <div className="detail-meta detail-trace">
           <Meta k="trace" v={entry.traceId} />
-          {onApply && (
-            <button
-              type="button"
-              className="toggle"
-              onClick={() => onApply(`trace.id == "${entry.traceId}"`)}
-              title="view whole trace — filter to every entry sharing this trace/request id"
-              aria-label="view whole trace — filter to every entry sharing this trace/request id"
+          {onOpenTrace && (
+            <button type="button" className="toggle"
+              onClick={() => onOpenTrace(`trace.id == ${iflString(entry.traceId!)}`)}
+              title="Search the whole retained history for this trace"
             >
-              view whole trace
+              Open whole trace
             </button>
           )}
         </div>
@@ -152,23 +152,17 @@ export function EntryDetail({
       {entry.policy && <PolicySection pv={entry.policy} onApply={onApply} />}
 
       <div className="detail-flow">
-        <EndpointCard title="source" ep={entry.src} onFilter={onApply && (() => onApply(endpointClause(entry.src)))} />
-        <button
-          type="button"
-          className="arrow"
-          disabled={!onApply}
-          onClick={() => onApply?.(conversationClause(entry.src, entry.dst))}
-          title="follow this conversation — filter to just this src/dst pair"
-          aria-label="follow this conversation — filter to just this src/dst pair"
-        >
-          →
-        </button>
-        <EndpointCard
-          title="destination"
-          ep={entry.dst}
-          onFilter={onApply && (() => onApply(endpointClause(entry.dst)))}
-        />
+        <EndpointCard title="source" ep={entry.src} />
+        <span className="arrow" aria-hidden="true">→</span>
+        <EndpointCard title="destination" ep={entry.dst} />
       </div>
+      {onApply && (
+        <div className="detail-pivots" role="group" aria-label="Filter this flow">
+          <button type="button" className="toggle" onClick={() => onApply(endpointSideClause("src", entry.src))}>Filter to source</button>
+          <button type="button" className="toggle" onClick={() => onApply(endpointSideClause("dst", entry.dst))}>Filter to destination</button>
+          <button type="button" className="toggle" onClick={() => onApply(conversationClause(entry.src, entry.dst))}>Follow this pair</button>
+        </div>
+      )}
 
       <div className="tabs" role="tablist" aria-label="entry detail sections" onKeyDown={onTabKeyDown}>
         {tabs.map((t) => (
@@ -746,31 +740,10 @@ function Section({ title, children }: { title: string; children: ReactNode }) {
   );
 }
 
-function EndpointCard({
-  title,
-  ep,
-  onFilter,
-}: {
-  title: string;
-  ep: Entry["src"];
-  onFilter?: () => void;
-}) {
+function EndpointCard({ title, ep }: { title: string; ep: Entry["src"] }) {
   return (
     <div className="ep-card">
-      <div className="ep-title-row">
-        <div className="ep-title">{title}</div>
-        {onFilter && (
-          <button
-            type="button"
-            className="icon-btn ep-filter-btn"
-            onClick={onFilter}
-            title={`filter on this ${title}`}
-            aria-label={`filter on this ${title} (${ep.name || ep.ip})`}
-          >
-            ⌕
-          </button>
-        )}
-      </div>
+      <div className="ep-title">{title}</div>
       <div className="ep-name mono">{ep.name || ep.ip}</div>
       <div className="ep-sub mono">
         {ep.namespace ? `${ep.namespace} · ` : ""}

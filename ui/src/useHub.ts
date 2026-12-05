@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { trafficParams, type HistoricalRange } from "./query";
 import type { Entry, Envelope, Stats, StatsPoint } from "./types";
 
 export const MAX_ENTRIES = 2000;
@@ -26,11 +27,6 @@ function wsURL(filter: string): string {
   return `${proto}//${location.host}/ws${q}`;
 }
 
-export interface HistoricalRange {
-  since: string;
-  until: string;
-}
-
 export interface HubState {
   entries: Entry[];
   stats: Stats | null;
@@ -39,17 +35,29 @@ export interface HubState {
   pausedCount: number;
   setPaused: (p: boolean) => void;
   clear: () => void;
-  applyFilter: (f: string) => void;
   filterError: string | null;
   truncated: boolean;
   loadOlder: () => void;
   loadingOlder: boolean;
   noMoreHistory: boolean;
   statsHistory: StatsPoint[];
-  historicalRange: HistoricalRange | null;
   loadingRange: boolean;
-  loadRange: (since: string, until: string) => void;
-  returnToLive: () => void;
+  refreshSnapshot: () => void;
+  requestError: string | null;
+  olderError: string | null;
+}
+
+async function fetchEntries(query: URLSearchParams, signal: AbortSignal): Promise<Entry[]> {
+  const response = await fetch(`/api/entries?${query}`, { signal });
+  if (!response.ok) {
+    const message = response.status === 400 ? (await response.text()).trim() : "";
+    throw new Error(message || `Hub returned HTTP ${response.status}.`);
+  }
+  return (await response.json()) ?? [];
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : "Unable to load entries.";
 }
 
 // flushUpdater builds the setEntries updater one flush uses: prepend this
@@ -68,9 +76,12 @@ export function flushUpdater(batch: Entry[], cap: number): (prev: Entry[]) => En
 }
 
 // useHub owns the live connection: it streams entries, keeps a bounded rolling
-// buffer, tracks stats, and pushes filter changes to the server so filtering
-// happens hub-side (matching Kubeshark's model).
-export function useHub(initialFilter: string): HubState {
+// buffer, tracks stats, and loads fixed-range and ranked snapshots from REST.
+export function useHub(filter: string, range: HistoricalRange | null = null, ranked = false): HubState {
+  const useSnapshot = !!range || ranked;
+  // Snapshot views still need live header stats. A match-none subscription
+  // keeps the WebSocket open without streaming entries into the REST results.
+  const liveFilter = useSnapshot ? "protocol == http and protocol != http" : filter;
   const [entries, setEntries] = useState<Entry[]>([]);
   const [stats, setStats] = useState<Stats | null>(null);
   const [connected, setConnected] = useState(false);
@@ -86,12 +97,11 @@ export function useHub(initialFilter: string): HubState {
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [noMoreHistory, setNoMoreHistory] = useState(false);
   const [statsHistory, setStatsHistory] = useState<StatsPoint[]>([]);
-  // Set while the table is showing a brushed-in-the-timeline snapshot
-  // (/api/entries?since&until) instead of the live tail. The live WS
-  // connection stays open throughout (paused, so its entries are dropped
-  // rather than mixed in) — returnToLive() just re-triggers a fresh replay.
-  const [historicalRange, setHistoricalRange] = useState<HistoricalRange | null>(null);
   const [loadingRange, setLoadingRange] = useState(false);
+  const [snapshotRequest, setSnapshotRequest] = useState(0);
+  const [requestError, setRequestError] = useState<string | null>(null);
+  const [olderError, setOlderError] = useState<string | null>(null);
+  const refreshSnapshot = useCallback(() => setSnapshotRequest((count) => count + 1), []);
   // The effective cap live flushes trim to. Starts at MAX_ENTRIES but is
   // raised by loadOlder() so a deliberate "load more history" click doesn't
   // get silently trimmed back away by the next live-traffic flush.
@@ -106,7 +116,7 @@ export function useHub(initialFilter: string): HubState {
   const wsRef = useRef<WebSocket | null>(null);
   const pausedRef = useRef(paused);
   pausedRef.current = paused;
-  const filterRef = useRef(initialFilter);
+  const restRef = useRef<AbortController | null>(null);
   const backoffRef = useRef(BACKOFF_BASE);
 
   // Coalesce arriving entries: buffer them and flush to state once per animation
@@ -170,6 +180,7 @@ export function useHub(initialFilter: string): HubState {
 
   const connect = useCallback((filter: string) => {
     wsRef.current?.close();
+    setConnected(false);
     const ws = new WebSocket(wsURL(filter));
     wsRef.current = ws;
     ws.onopen = () => {
@@ -180,15 +191,17 @@ export function useHub(initialFilter: string): HubState {
       console.error("hub websocket error", ev);
     };
     ws.onclose = () => {
+      if (wsRef.current !== ws) return;
       setConnected(false);
       // exponential backoff + jitter, capped, unless this socket was replaced
       const delay = backoffRef.current + Math.random() * BACKOFF_BASE;
       backoffRef.current = Math.min(backoffRef.current * BACKOFF_FACTOR, BACKOFF_MAX);
       setTimeout(() => {
-        if (wsRef.current === ws) connect(filterRef.current);
+        if (wsRef.current === ws) connect(filter);
       }, delay);
     };
     ws.onmessage = (ev) => {
+      if (wsRef.current !== ws) return;
       let msg: Envelope;
       try {
         msg = JSON.parse(ev.data);
@@ -241,15 +254,15 @@ export function useHub(initialFilter: string): HubState {
       .catch(() => {});
   }, []);
 
-  useEffect(() => {
-    connect(filterRef.current);
+  useLayoutEffect(() => {
+    connect(liveFilter);
     return () => {
       const ws = wsRef.current;
       wsRef.current = null;
       ws?.close();
       cancelScheduledFlush();
     };
-  }, [connect, cancelScheduledFlush]);
+  }, [connect, cancelScheduledFlush, liveFilter]);
 
   // Keep the scheduled flush mechanism matched to the current visibility
   // state, in both directions: a timeout fallback still pending after the tab
@@ -279,59 +292,49 @@ export function useHub(initialFilter: string): HubState {
     if (!p) setPausedCount(0);
   }, []);
 
-  const applyFilter = useCallback((f: string) => {
-    filterRef.current = f;
-    setFilterError(null);
-    setTruncated(false);
-    setNoMoreHistory(false);
-    capRef.current = MAX_ENTRIES;
-    // The hub does not replay history on a live filter swap, so clear what's shown.
+  // The range and filter identify one REST snapshot. Abort both its first
+  // page and any in-flight pagination when the query changes.
+  useLayoutEffect(() => {
+    const controller = new AbortController();
+    restRef.current = controller;
+    cancelScheduledFlush();
     bufRef.current = [];
     setEntries([]);
-    const ws = wsRef.current;
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      // Update the server-side filter in place over the existing socket.
-      ws.send(JSON.stringify({ type: "filter", filter: f }));
-    } else {
-      // Socket is closed/connecting — (re)connect with the filter in the URL.
-      connect(f);
+    setTruncated(false);
+    setFilterError(null);
+    setNoMoreHistory(false);
+    setLoadingOlder(false);
+    setRequestError(null);
+    setOlderError(null);
+    capRef.current = MAX_ENTRIES;
+    setLoadingRange(useSnapshot);
+
+    if (useSnapshot) {
+      const q = trafficParams(filter, range, ranked
+        ? { limit: "1000", sort: "elapsedMs", order: "desc" }
+        : { limit: "1000" });
+      fetchEntries(q, controller.signal)
+        .then((snapshot) => {
+          if (!controller.signal.aborted) setEntries(snapshot);
+        })
+        .catch((error: unknown) => {
+          if (!controller.signal.aborted) setRequestError(errorMessage(error));
+        })
+        .finally(() => {
+          if (!controller.signal.aborted) setLoadingRange(false);
+        });
     }
-  }, [connect]);
 
-  // Loads a brushed timeline selection: pauses the live stream (so its
-  // entries are dropped, not mixed into the snapshot) and replaces the shown
-  // entries with the [since, until) window from the REST history endpoint.
-  const loadRange = useCallback((since: string, until: string) => {
-    setPaused(true);
-    setLoadingRange(true);
-    const q = new URLSearchParams({ since, until, limit: "1000" });
-    if (filterRef.current) q.set("filter", filterRef.current);
-    fetch(`/api/entries?${q}`)
-      .then((r) => (r.ok ? r.json() : []))
-      .then((snapshot: Entry[]) => {
-        bufRef.current = [];
-        setEntries(snapshot);
-        setTruncated(false);
-        setNoMoreHistory(false);
-        setHistoricalRange({ since, until });
-      })
-      .catch(() => {
-        // Transient fetch failure — historicalRange stays unset, so the UI
-        // stays in whatever state it was (still paused; the user can retry).
-      })
-      .finally(() => setLoadingRange(false));
-  }, []);
-
-  // Leaves historical-snapshot mode: re-applying the current filter makes the
-  // hub replay its recent buffer fresh over the existing socket (the same
-  // mechanism a live filter change already uses), then un-pauses.
-  const returnToLive = useCallback(() => {
-    setHistoricalRange(null);
-    applyFilter(filterRef.current);
-    togglePause(false);
-  }, [applyFilter, togglePause]);
+    return () => restRef.current?.abort();
+  }, [filter, range, ranked, snapshotRequest, useSnapshot, cancelScheduledFlush]);
 
   const clear = useCallback(() => {
+    restRef.current?.abort();
+    restRef.current = new AbortController();
+    setLoadingOlder(false);
+    setLoadingRange(false);
+    setRequestError(null);
+    setOlderError(null);
     bufRef.current = [];
     setEntries([]);
     setTruncated(false);
@@ -355,27 +358,30 @@ export function useHub(initialFilter: string): HubState {
   // back to id for an entry from a hub that predates Seq (seq === 0/absent).
   const loadOlder = useCallback(() => {
     const oldest = entries[entries.length - 1];
-    if (!oldest || loadingOlder) return;
+    const controller = restRef.current;
+    if (ranked || !oldest || loadingOlder || !controller) return;
     setLoadingOlder(true);
-    const q = new URLSearchParams(
+    setOlderError(null);
+    const q = trafficParams(filter, range,
       oldest.seq ? { before_seq: String(oldest.seq), limit: "200" } : { before: oldest.id, limit: "200" }
     );
-    if (filterRef.current) q.set("filter", filterRef.current);
-    fetch(`/api/entries?${q}`)
-      .then((r) => (r.ok ? r.json() : []))
-      .then((older: Entry[]) => {
-        if (older.length === 0) {
+    fetchEntries(q, controller.signal)
+      .then((older) => {
+        if (controller.signal.aborted) return;
+        if (!older.length) {
           setNoMoreHistory(true);
           return;
         }
         capRef.current += older.length;
         setEntries((cur) => cur.concat(older));
       })
-      .catch(() => {
-        // Transient fetch failure — the button just stays clickable to retry.
+      .catch((error: unknown) => {
+        if (!controller.signal.aborted) setOlderError(errorMessage(error));
       })
-      .finally(() => setLoadingOlder(false));
-  }, [entries, loadingOlder]);
+      .finally(() => {
+        if (!controller.signal.aborted) setLoadingOlder(false);
+      });
+  }, [entries, filter, loadingOlder, range, ranked]);
 
   const displayStats = useMemo(() => applyBaseline(stats, baseline), [stats, baseline]);
 
@@ -387,17 +393,16 @@ export function useHub(initialFilter: string): HubState {
     pausedCount,
     setPaused: togglePause,
     clear,
-    applyFilter,
     filterError,
     truncated,
     loadOlder,
     loadingOlder,
     noMoreHistory,
     statsHistory,
-    historicalRange,
     loadingRange,
-    loadRange,
-    returnToLive,
+    refreshSnapshot,
+    requestError,
+    olderError,
   };
 }
 

@@ -4,7 +4,7 @@ import { PROTO_COLORS } from "../constants";
 import { Sparkline } from "./Sparkline";
 import { useTheme } from "../useTheme";
 import { useWorkers } from "../useWorkers";
-import { useCaptureSession } from "../useCaptureSession";
+import type { useCaptureSession } from "../useCaptureSession";
 
 const STATUS_ORDER = ["success", "warning", "error"] as const;
 
@@ -17,6 +17,7 @@ export const StatsHeader = memo(function StatsHeader({
   stats,
   statsHistory,
   connected,
+  capture,
   onProtoClick,
   activeProto,
   onStatusClick,
@@ -25,6 +26,7 @@ export const StatsHeader = memo(function StatsHeader({
   stats: Stats | null;
   statsHistory: StatsPoint[];
   connected: boolean;
+  capture: ReturnType<typeof useCaptureSession>;
   onProtoClick?: (proto: string) => void;
   activeProto?: string | null;
   onStatusClick?: (status: string) => void;
@@ -32,7 +34,7 @@ export const StatsHeader = memo(function StatsHeader({
 }) {
   const { theme, toggleTheme } = useTheme();
   const { workers, setCapturePaused } = useWorkers();
-  const { session, error: captureError, start, stop } = useCaptureSession();
+  const { session, error: captureError, start, stop } = capture;
   const [duration, setDuration] = useState("15m");
   useEffect(() => { if (session?.defaultDuration) setDuration(session.defaultDuration); }, [session?.defaultDuration]);
   const connectedWorkers = workers.filter((w) => w.connected);
@@ -93,7 +95,7 @@ export const StatsHeader = memo(function StatsHeader({
       {!!stats?.broadcastDropped && (
         <span
           className="health-warn"
-          title={`${stats.broadcastDropped} entries dropped because this client couldn't keep up with the live stream (send buffer full) since the hub started. Traffic capture itself is unaffected — only this dashboard's view of it fell behind.`}
+          title={`${stats.broadcastDropped} entries dropped from live WebSocket delivery across dashboard clients since the hub started.`}
         >
           ⚠ {fmt(stats.broadcastDropped)} dropped
         </span>
