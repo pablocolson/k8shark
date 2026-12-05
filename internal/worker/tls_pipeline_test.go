@@ -124,8 +124,9 @@ func TestConsumeTLSDispatchesDecryptedPostgres(t *testing.T) {
 	// Request side (SSL_write): StartupMessage (skipped) + Simple Query.
 	req := append([]byte{}, startupMessage()...)
 	req = append(req, pgMsg('Q', []byte("SELECT id FROM t\x00"))...)
-	// Response side (SSL_read): CommandComplete pairs with the query.
-	resp := pgMsg('C', []byte("SELECT 1\x00"))
+	// Response side (SSL_read): CommandComplete + ReadyForQuery end the
+	// simple-query cycle and pair with the query.
+	resp := append(pgMsg('C', []byte("SELECT 1\x00")), pgMsg('Z', []byte("I"))...)
 
 	src.ch <- ebpf.TLSRecord{PID: 5, TID: 9, ConnID: 77, Direction: ebpf.TLSDirWrite, Data: req}
 	src.ch <- ebpf.TLSRecord{PID: 5, TID: 9, ConnID: 77, Direction: ebpf.TLSDirRead, Data: resp}
