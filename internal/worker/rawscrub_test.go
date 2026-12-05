@@ -52,6 +52,18 @@ func TestScrubHTTPRaw(t *testing.T) {
 	}
 }
 
+func TestScrubHTTPRawEscapedParameterNames(t *testing.T) {
+	in := []byte("POST /?%74oken=sample&q+name=keep HTTP/1.1\r\n" +
+		"Content-Type: application/x-www-form-urlencoded\r\n\r\n" +
+		"pass%77ord=form&odd%Z!=unknown&ordinary=visible")
+	want := "POST /?%74oken=******&q+name=keep HTTP/1.1\r\n" +
+		"Content-Type: application/x-www-form-urlencoded\r\n\r\n" +
+		"pass%77ord=****&odd%Z!=*******&ordinary=visible"
+	if got := string(scrubbed(t, scrubHTTPRaw, in)); got != want {
+		t.Errorf("scrubbed sample = %q, want %q", got, want)
+	}
+}
+
 func TestScrubRESPRaw(t *testing.T) {
 	in := []byte("*2\r\n$4\r\nAUTH\r\n$7\r\nhunter2\r\n" +
 		"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$5\r\nvalue\r\n" +
@@ -195,6 +207,7 @@ func TestRedisRawViewRedacted(t *testing.T) {
 func FuzzRawScrubbers(f *testing.F) {
 	f.Add([]byte("*2\r\n$4\r\nAUTH\r\n$7\r\nhunter2\r\n"))
 	f.Add([]byte("GET /?token=x HTTP/1.1\r\nAuthorization: y\r\n"))
+	f.Add([]byte("GET /?%74oken=x&field%=y&field+name=z HTTP/1.1\r\n"))
 	f.Add([]byte{0, 0, 0, 8, 0, 3, 0, 0, 'p', 0, 0, 0, 9, 'x'})
 	f.Add([]byte("AMQP\x00\x00\x09\x01\x01\x00\x00\x00\x00\x00\x04\x00\x0a\x00\x0b"))
 	scrubbers := []rawScrubber{scrubHTTPRaw, scrubRESPRaw, scrubAMQPRaw, scrubMySQLRaw, scrubMongoRaw, scrubKafkaRaw,

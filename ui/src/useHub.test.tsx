@@ -17,7 +17,7 @@
 import { act } from "react-dom/test-utils";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { flushUpdater, useHub, type HubState } from "./useHub";
+import { flushUpdater, mergeEntries, retractEntries, useHub, type HubState } from "./useHub";
 import type { Entry, Envelope } from "./types";
 
 class FakeWebSocket {
@@ -175,6 +175,48 @@ describe("useHub background-tab flush", () => {
     expect(latest?.entries.map((e) => e.id)).toEqual(["b3", "b2", "b1"]);
   });
 
+  it("upserts a correction in place, retracts rows, and keeps cleared rows cleared", () => {
+    const ws = FakeWebSocket.instances[0];
+    const at = (id: string, seq: number, rev?: number): Entry => ({ ...fakeEntry(id), seq, rev });
+    const flush = () => act(() => rafCallbacks[rafCallbacks.length - 1](0));
+    const rows = () => latest?.entries.map((e) => `${e.id}/${e.rev ?? 0}`);
+
+    act(() => ws.emit({ type: "entryBatch", entries: [at("a", 1), at("b", 2), at("c", 3)] }));
+    flush();
+    act(() => ws.emit({ type: "entryBatch", entries: [at("b", 2, 1)] }));
+    flush();
+    expect(rows()).toEqual(["c/0", "b/1", "a/0"]);
+
+    act(() => ws.emit({ type: "entryBatch", retracted: [{ id: "b", seq: 2, rev: 2 }], removedIds: ["b"] }));
+    expect(rows()).toEqual(["c/0", "a/0"]);
+
+    // Retraction also reaches an entry still waiting for its flush.
+    act(() => ws.emit({
+      type: "entryBatch",
+      entries: [at("d", 4), at("c", 3, 2)],
+      retracted: [{ id: "d", seq: 4, rev: 1 }, { id: "c", seq: 3, rev: 1 }],
+      removedIds: ["d", "c"],
+    }));
+    flush();
+    expect(rows()).toEqual(["c/2", "a/0"]);
+
+    act(() => ws.emit({ type: "entryBatch", removedIds: ["c"] }));
+    flush();
+    expect(rows()).toEqual(["a/0"]);
+
+    act(() => latest?.clear());
+    act(() => ws.emit({ type: "entryBatch", entries: [at("a", 1, 1), at("e", 5)] }));
+    flush();
+    expect(rows()).toEqual(["e/0"]);
+  });
+
+  it("does not count corrections as entries that arrived while paused", () => {
+    const ws = FakeWebSocket.instances[0];
+    act(() => latest?.setPaused(true));
+    act(() => ws.emit({ type: "entryBatch", entries: [fakeEntry("a"), { ...fakeEntry("b"), rev: 1 }] }));
+    expect(latest?.pausedCount).toBe(1);
+  });
+
   it("migrates a rAF flush already pending when the tab goes hidden to the timeout fallback, instead of leaving it stuck", () => {
     const ws = FakeWebSocket.instances[0];
 
@@ -283,5 +325,49 @@ describe("useHub flush updater", () => {
     expect(flushUpdater([final, open], 5)([another, open])).toEqual([another, final]);
     expect(flushUpdater([open], 5)([another, final])).toEqual([another, final]);
     expect(flushUpdater([open], 5, new Set([open.id]))([another, open])).toEqual([another]);
+  });
+});
+
+describe("useHub correction merge", () => {
+  const at = (seq: number, rev?: number, name?: string): Entry => ({
+    ...fakeEntry(`e${seq}`),
+    seq,
+    rev,
+    src: { ip: "10.0.0.1", port: 1, name },
+  });
+  const ids = (rows: Entry[]) => rows.map((e) => `${e.seq}/${e.rev ?? 0}`);
+
+  it("applies any corrected field, and never regresses to an older revision", () => {
+    const corrected = at(2, 1, "cart");
+    const rows = mergeEntries([at(3), at(2), at(1)], [corrected]);
+    expect(ids(rows)).toEqual(["3/0", "2/1", "1/0"]);
+    expect(rows[1].src.name).toBe("cart");
+    expect(mergeEntries(rows, [at(2)])[1]).toBe(corrected);
+    // Both in one batch, either order.
+    expect(ids(mergeEntries([], [corrected, at(2)]))).toEqual(["2/1"]);
+    expect(ids(mergeEntries([], [at(2), corrected]))).toEqual(["2/1"]);
+  });
+
+  it("inserts a newly matching correction by seq", () => {
+    expect(ids(mergeEntries([at(5), at(3)], [at(4, 1)]))).toEqual(["5/0", "4/1", "3/0"]);
+    expect(ids(mergeEntries([at(5), at(3)], [at(6), at(2, 1)]))).toEqual(["6/0", "5/0", "3/0", "2/1"]);
+  });
+
+  it("leaves a correction older than a long list to history paging", () => {
+    const long = Array.from({ length: 500 }, (_, i) => at(1000 - i));
+    expect(mergeEntries(long, [at(2, 1)])).toHaveLength(500);
+  });
+
+  it("keeps an entry of the same id and another seq apart", () => {
+    const newer: Entry = { ...at(9), id: "e2" };
+    expect(ids(mergeEntries([newer, at(2)], [at(2, 1)]))).toEqual(["9/0", "2/1"]);
+  });
+
+  it("retracts only revisions up to the one named", () => {
+    const rows = [at(3, 2), at(2, 1), at(1)];
+    expect(ids(retractEntries(rows, [{ id: "e3", seq: 3, rev: 1 }, { id: "e2", seq: 2, rev: 2 }]))).toEqual([
+      "3/2",
+      "1/0",
+    ]);
   });
 });

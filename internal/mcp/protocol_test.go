@@ -5,7 +5,7 @@ package mcp
 // a regression here surfaces to an agent only as an opaque error. These tests
 // pin the protocol behavior: method routing, the tool-error taxonomy, hub
 // token propagation, argument coercion, and the stdout-is-JSON-RPC-only
-// invariant that CLAUDE.md requires (logs must go to stderr).
+// invariant that AGENTS.md requires (logs must go to stderr).
 
 import (
 	"bytes"

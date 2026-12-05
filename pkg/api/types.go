@@ -397,6 +397,10 @@ type Entry struct {
 	// aging out of the ring buffer (unlike an ID-based anchor). Zero on
 	// entries from a hub that predates this field.
 	Seq int64 `json:"seq,omitempty"`
+	// Rev counts the late corrections (k8s identity, AppSec verdict) the hub
+	// has applied to this entry since ingest. Of two copies with the same
+	// (ID, Seq), the higher Rev is the newer one.
+	Rev int `json:"rev,omitempty"`
 	// TraceID is an end-to-end correlation id extracted from an HTTP request's
 	// headers (EXT-3): the W3C traceparent trace-id, else x-request-id, else
 	// x-correlation-id. It lets a single request be followed across the
@@ -516,6 +520,14 @@ type Envelope struct {
 	Error         string         `json:"error,omitempty"`
 	WorkerStats   *WorkerStats   `json:"workerStats,omitempty"`
 	WorkerCommand *WorkerCommand `json:"workerCommand,omitempty"`
+	Retracted     []EntryRef     `json:"retracted,omitempty"` // revision-aware counterpart of removedIds
+}
+
+// EntryRef names one revision of a buffered entry.
+type EntryRef struct {
+	ID  string `json:"id"`
+	Seq int64  `json:"seq"`
+	Rev int    `json:"rev"`
 }
 
 // WorkerCommand is a hub -> worker control message. Currently just the

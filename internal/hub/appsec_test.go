@@ -3,11 +3,13 @@ package hub
 import (
 	"context"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -25,6 +27,91 @@ func appSecTestEntry(id string) *api.Entry {
 		ID: id, Protocol: api.ProtocolHTTP, Timestamp: time.Now().UTC(),
 		Source:  api.Endpoint{IP: "10.244.1.2", Namespace: "shop"},
 		Request: api.Payload{Method: http.MethodPost, Path: "/checkout?item=a%2Fb", Host: "cart.shop:8080"},
+	}
+}
+
+func TestAppSecVerifiesHTTPSWithOptionalCA(t *testing.T) {
+	t.Setenv(appSecKeyEnv, "fake-key")
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"action":"allow"}`)
+	}))
+	defer ts.Close()
+	e := appSecTestEntry("tls")
+	m, err := newAppSecMirror(discardLogger(), AppSecOptions{URL: ts.URL}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if action, status, kind := m.check(t.Context(), e); action != "" || status != 0 || kind != "transport" {
+		t.Errorf("untrusted HTTPS endpoint produced action %q, status %d, kind %q", action, status, kind)
+	}
+	path := filepath.Join(t.TempDir(), "ca.crt")
+	if err := os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ts.Certificate().Raw}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m, err = newAppSecMirror(discardLogger(), AppSecOptions{URL: ts.URL, CAFile: path}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if action, _, _ := m.check(t.Context(), e); action != "allow" {
+		t.Errorf("trusted HTTPS endpoint produced action %q", action)
+	}
+}
+
+func TestAppSecSkipsRewrittenTrafficToDialedEndpoint(t *testing.T) {
+	t.Setenv(appSecKeyEnv, "fake-key")
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"action":"allow"}`)
+	}))
+	defer ts.Close()
+	entry := appSecTestEntry("normal")
+	m, err := newAppSecMirror(discardLogger(), AppSecOptions{
+		URL: strings.Replace(ts.URL, "127.0.0.1", "localhost", 1), AllowInsecureHTTP: true,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _, _ := m.check(t.Context(), entry); got != "allow" {
+		t.Fatalf("localhost check returned %q", got)
+	}
+	ap := netip.MustParseAddrPort(strings.TrimPrefix(ts.URL, "http://"))
+	rewritten := appSecTestEntry("rewritten")
+	rewritten.Destination = api.Endpoint{IP: ap.Addr().String(), Port: int(ap.Port())}
+	m.enqueue(rewritten)
+	if m.loops.Load() != 1 || len(m.queue) != 0 {
+		t.Fatal("traffic to the mirror's resolved peer must be excluded before queuing")
+	}
+}
+
+func TestAppSecRequiresHTTPSByDefault(t *testing.T) {
+	t.Setenv(appSecKeyEnv, "fake-key")
+	opts := AppSecOptions{URL: "http://127.0.0.1:7422"}
+	if _, err := newAppSecMirror(discardLogger(), opts, nil); err == nil || !strings.Contains(err.Error(), "HTTPS") {
+		t.Fatalf("want explicit HTTPS requirement, got %v", err)
+	}
+}
+
+func TestAppSecScopeDoesNotConsumeQueueCapacity(t *testing.T) {
+	t.Setenv(appSecKeyEnv, "fake-key")
+	m, err := newAppSecMirror(discardLogger(), AppSecOptions{URL: "https://127.0.0.1:7422", Filter: `src.namespace == shop`}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	noise := appSecTestEntry("outside")
+	noise.Source.Namespace = "other"
+	for range appSecQueueSize {
+		m.enqueue(noise)
+	}
+	m.enqueue(appSecTestEntry("inside"))
+	select {
+	case e := <-m.queue:
+		if e.ID != "inside" {
+			t.Errorf("queued %s before the in-scope entry", e.ID)
+		}
+	default:
+		t.Fatal("wanted one in-scope entry")
+	}
+	if m.outside.Load() != appSecQueueSize || m.dropped.Load() != 0 {
+		t.Fatal("filter exclusions must not count as queue drops")
 	}
 }
 
@@ -63,8 +150,8 @@ func TestAppSecRequestProtocol(t *testing.T) {
 					"X-Crowdsec-Appsec-Host": "cart.shop:8080", "X-Crowdsec-Appsec-Verb": "POST",
 					"X-Crowdsec-Appsec-User-Agent": "captured-client", "X-Crowdsec-Appsec-Http-Version": "10",
 					"X-Crowdsec-Appsec-Api-Key": "fake-key",
-					"User-Agent":                "captured-client", "Content-Type": "application/json", "Authorization": "[REDACTED]",
-					"Cookie": "[REDACTED]", "X-Forwarded-For": "192.0.2.10",
+					"User-Agent":                "captured-client", "Content-Type": "application/json", "Authorization": "",
+					"Cookie": "", "X-Forwarded-For": "",
 					"Connection": "", "X-Local": "", "Content-Encoding": "", "X-Crowdsec-Appsec-Transaction-Id": "",
 				} {
 					if got := r.Header.Get(name); got != want {
@@ -74,7 +161,7 @@ func TestAppSecRequestProtocol(t *testing.T) {
 				_, _ = io.WriteString(w, `{"action":"allow"}`)
 			}))
 			defer ts.Close()
-			m, err := newAppSecMirror(slog.Default(), AppSecOptions{URL: ts.URL + "/check", MaxBodyBytes: 5}, nil)
+			m, err := newAppSecMirror(slog.Default(), AppSecOptions{URL: ts.URL + "/check", AllowInsecureHTTP: true, MaxBodyBytes: 5}, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -126,7 +213,7 @@ func TestAppSecVerdicts(t *testing.T) {
 			}))
 			defer ts.Close()
 			var verdict *api.AppSecVerdict
-			opts := AppSecOptions{URL: ts.URL}
+			opts := AppSecOptions{URL: ts.URL, AllowInsecureHTTP: true}
 			if tt.status == 0 {
 				opts.Timeout = 50 * time.Millisecond
 			}
@@ -154,7 +241,7 @@ func TestAppSecConfiguration(t *testing.T) {
 	if m, err := newAppSecMirror(log, AppSecOptions{}, nil); m != nil || err != nil {
 		t.Fatalf("empty configuration should disable mirror, got %v, %v", m != nil, err)
 	}
-	if err := New(log, Options{AppSec: AppSecOptions{URL: "http://localhost:7422"}}).Run(t.Context(), "invalid"); err == nil ||
+	if err := New(log, Options{AppSec: AppSecOptions{URL: "https://localhost:7422"}}).Run(t.Context(), "invalid"); err == nil ||
 		!strings.Contains(err.Error(), appSecKeyEnv) {
 		t.Fatalf("enabled mirror should fail startup without a key, got %v", err)
 	}
@@ -188,7 +275,7 @@ func TestAppSecQueueAndConcurrency(t *testing.T) {
 	t.Cleanup(ts.Close)
 	t.Cleanup(func() { close(release) })
 	s := New(slog.Default(), Options{AppSec: AppSecOptions{
-		URL: ts.URL, RatePerSecond: 10000, MaxConcurrency: 2, Timeout: 30 * time.Second,
+		URL: ts.URL, AllowInsecureHTTP: true, RatePerSecond: 10000, MaxConcurrency: 2, Timeout: 30 * time.Second,
 	}})
 	startAppSecTestMirror(t, s.appSec)
 	s.ingest(appSecTestEntry("one"))
@@ -233,7 +320,7 @@ func TestAppSecFilterAndRate(t *testing.T) {
 	}))
 	defer ts.Close()
 	s := New(slog.Default(), Options{AppSec: AppSecOptions{
-		URL: ts.URL + "/match/check", Filter: `src.namespace == shop and request.path startswith "/match"`,
+		URL: ts.URL + "/match/check", AllowInsecureHTTP: true, Filter: `src.namespace == shop and request.path startswith "/match"`,
 		RatePerSecond: 5, MaxConcurrency: 2,
 	}})
 	startAppSecTestMirror(t, s.appSec)
@@ -287,7 +374,7 @@ func TestAppSecLateVerdict(t *testing.T) {
 		_, _ = io.WriteString(w, `{"action":"ban","http_status":403}`)
 	}))
 	defer appsec.Close()
-	s := New(slog.Default(), Options{AppSec: AppSecOptions{URL: appsec.URL, Timeout: 10 * time.Second}})
+	s := New(slog.Default(), Options{AppSec: AppSecOptions{URL: appsec.URL, AllowInsecureHTTP: true, Timeout: 10 * time.Second}})
 	startAppSecTestMirror(t, s.appSec)
 	ts := httptest.NewServer(s.handler())
 	defer ts.Close()
@@ -328,8 +415,18 @@ func TestAppSecLateVerdict(t *testing.T) {
 			t.Errorf("missing metric %q", want)
 		}
 	}
-	if status := appSecAPI(t, s, "/api/appsec"); !strings.Contains(status, `"enabled":true`) || !strings.Contains(status, appsec.URL) {
+	status := appSecAPI(t, s, "/api/appsec")
+	if !strings.Contains(status, `"enabled":true`) || !strings.Contains(status, appsec.URL) {
 		t.Fatalf("unexpected AppSec status: %s", status)
+	}
+	for _, want := range []string{`"mirrored":1`, `"ban":1`, `"filter":"protocol == http"`} {
+		if !strings.Contains(status, want) {
+			t.Errorf("AppSec status %s lacks %s", status, want)
+		}
+	}
+	disabled := New(slog.Default(), Options{})
+	if got := appSecAPI(t, disabled, "/api/appsec"); strings.TrimSpace(got) != `{"enabled":false,"mirrored":0,"dropped":0}` {
+		t.Errorf("disabled AppSec status = %s", got)
 	}
 }
 

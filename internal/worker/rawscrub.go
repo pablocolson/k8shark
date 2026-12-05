@@ -3,7 +3,9 @@ package worker
 import (
 	"bytes"
 	"encoding/binary"
+	"net/url"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/pablocolson/k8shark/pkg/api"
 )
@@ -117,27 +119,22 @@ func isHeaderToken(name []byte) bool {
 	return true
 }
 
-func isParamNameByte(c byte) bool {
-	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' ||
-		c == '_' || c == '-' || c == '.' || c == '%'
-}
-
-// scrubParams masks the value of every `name=value` whose name is a
-// sensitiveQueryParams entry and that starts a parameter list position: at
-// the start of the sample or a line, or after one of `?&; \t`.
+// scrubParams matches decoded names but masks the original value span.
+// Malformed names are treated as sensitive.
 func scrubParams(b []byte) {
 	for i := 0; i < len(b); i++ {
 		if b[i] != '=' {
 			continue
 		}
 		j := i
-		for j > 0 && isParamNameByte(b[j-1]) {
+		for j > 0 && strings.IndexByte("?&; \t\r\n#\"=", b[j-1]) < 0 {
 			j--
 		}
 		if j == i || j > 0 && strings.IndexByte("?&; \t\n\r", b[j-1]) < 0 {
 			continue
 		}
-		if !sensitiveQueryParams[strings.ToLower(string(b[j:i]))] {
+		name, err := url.QueryUnescape(string(b[j:i]))
+		if err == nil && utf8.ValidString(name) && !sensitiveQueryParams[strings.ToLower(name)] {
 			continue
 		}
 		k := i + 1

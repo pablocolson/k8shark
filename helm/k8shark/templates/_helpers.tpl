@@ -101,3 +101,9 @@ limit".
 {{- end -}}
 {{- end -}}
 {{- end -}}
+{{- define "k8shark.tokenAnnotations" -}}
+{{- $hub := .Values.hub -}}
+{{- if or $hub.apiToken $hub.workerToken $hub.adminToken -}}
+k8shark.io/token-checksum: {{ list $hub.apiToken $hub.workerToken $hub.adminToken | toJson | sha256sum | quote }}
+{{- end -}}
+{{- end -}}

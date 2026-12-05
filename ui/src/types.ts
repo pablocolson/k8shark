@@ -282,6 +282,16 @@ export interface Entry {
   // Cilium policy verdict, on protocol "cilium" entries streamed from Hubble.
   policy?: PolicyVerdict;
   appsec?: AppSecVerdict;
+  // How many late corrections (k8s identity, AppSec verdict) the hub applied;
+  // of two copies with the same id and seq, the higher rev is the newer one.
+  rev?: number;
+}
+
+// One revision of an entry referenced by a live batch retraction.
+export interface EntryRef {
+  id: string;
+  seq?: number;
+  rev?: number;
 }
 
 export interface AppSecVerdict {
@@ -364,6 +374,8 @@ export interface WorkerInfo {
 
 export interface Envelope {
   type: "entry" | "entryBatch" | "stats" | "hello" | "filter" | "filterError";
+  // entryBatch: a correction made these stop matching this socket's filter.
+  retracted?: EntryRef[];
   entry?: Entry;
   // entryBatch: several entries in one frame, oldest first — semantically the
   // same as that many "entry" frames in order (the hub coalesces the live

@@ -61,11 +61,11 @@ hub:
   # apiToken: when set, /api and the WebSocket endpoints require
   # `Authorization: Bearer <token>` (browser WebSockets can use a
   # `Sec-WebSocket-Protocol: bearer.<token>` subprotocol instead; ?token= also
-  # works but is deprecated — it leaks into logs/history). Workers and the front
-  # proxy receive it automatically via a Secret; port-forward users pass it by hand.
+  # works but is deprecated — it leaks into logs/history). The front proxy
+  # receives it via a Secret; direct hub clients supply it themselves.
   # Empty (default) keeps the API open — anyone who can reach the hub Service
-  # can read all captured traffic. `k8shark tap` auto-generates a token unless
-  # given --no-auth or an explicit `--set hub.apiToken=...`; installing
+  # can read all captured traffic. `k8shark tap` generates separate tokens
+  # unless given --no-auth or explicit overrides; installing
   # straight from this chart (helm install, not tap) still defaults to open,
   # and the hub logs a WARN at startup plus the install NOTES say so.
   # /metrics is never authenticated by any token — restrict it with
@@ -75,15 +75,16 @@ hub:
   # distinct token instead of apiToken — a leaked read token can then no
   # longer inject forged entries, and a compromised worker credential cannot
   # read captured traffic. The worker DaemonSet picks it up automatically.
-  # Empty falls back to apiToken (single-token behavior).
   workerToken: ""
   # adminToken: when set, mutating API calls (POST /api/workers/capture —
   # pausing capture cluster-wide) require this distinct token; it also grants
-  # reads. The front's nginx proxy only injects apiToken, so dashboard users
-  # lose the pause/resume controls once this is set — pass the admin token by
-  # hand (port-forward + Authorization header) when you need them.
-  # Empty falls back to apiToken (single-token behavior).
+  # reads. The front gets a separate, derived capture-only credential for
+  # the dashboard controls, never this admin token. Use high-entropy tokens.
   adminToken: ""
+  # Temporary migration escape hatch: allows missing worker/admin tokens to
+  # fall back to apiToken (or reused tokens). Set all three explicitly with
+  # GitOps: the chart never generates random credentials or uses lookup.
+  allowSharedToken: false
   # tls: serve the hub API/WebSockets over HTTPS/wss, so captured traffic
   # (including eBPF-decrypted TLS bodies) and bearer tokens stop crossing the
   # cluster network in clear text. Workers switch to wss:// automatically and
@@ -197,26 +198,33 @@ cilium:
     alwaysOn: false
     relayAddress: hubble-relay.kube-system.svc.cluster.local:80
     tls:
-      # enabled: relay serves TLS (Cilium hubble.relay.tls.server.enabled).
+      # Enable authenticated TLS to the relay (Cilium hubble.relay.tls.server.enabled).
+      # Plaintext h2c offers no relay authentication; use it only on a trusted network.
       enabled: false
       # secretName: a Secret in this namespace with ca.crt, tls.crt, tls.key
       # (a client certificate trusted by hubble-relay, for mTLS).
       secretName: ""
-      serverName: ""
+      serverName: "" # optional certified relay hostname override
 
 # Mirror reconstructed HTTP to CrowdSec for detection, never inline blocking.
 # Read docs/crowdsec-appsec.md and configure notification-only profiles first.
 crowdsec:
   appsec:
     enabled: false
-    url: http://crowdsec-appsec-service.crowdsec:7422
+    url: https://crowdsec-appsec-service.crowdsec:7422
+    # Plaintext exposes the bouncer key and captured data; opt in only if needed.
+    allowInsecureHTTP: false
+    # Optional release-namespace Secret containing a private CA's ca.crt.
+    caSecretName: ""
     apiKeySecret:
       name: ""
       key: api-key
     filter: protocol == http
     ratePerSecond: 10
     maxConcurrency: 4
-    maxBodyBytes: 4096
+    # Explicitly approve any additional captured headers; [] sends no originals.
+    headerAllowlist: [Accept, Content-Type, User-Agent]
+    maxBodyBytes: 0 # opt in to forwarding body previews
     timeout: 2s
 
 isolation:
@@ -398,23 +406,19 @@ worker:
   extraLabels: {}
 
 # networkPolicy: restrict which pods can reach the hub and front Services.
-# Off by default (matches the chart's existing opt-in posture — see the note
-# on hub.apiToken above: without this the hub Service is reachable, and its
-# captured traffic readable, from any pod in the cluster). The default rules
-# below only allow k8shark's own worker/front pods, plus anything else in
-# this namespace for the front Service; add the extra peers your cluster
-# needs (a cross-namespace ingress controller, a Prometheus scraping
-# /metrics) via the two lists below rather than turning this off.
+# On by default with a NetworkPolicy-capable CNI. kubectl port-forward is
+# unaffected. Check how your CNI handles hostNetwork workers; if needed,
+# add narrowly scoped node peers in hubExtraFrom and keep worker auth on.
 networkPolicy:
-  enabled: false
+  enabled: true
   # Extra NetworkPolicyPeer entries (podSelector/namespaceSelector/ipBlock)
   # allowed to reach the hub on hub.port, in addition to k8shark's own
   # worker/front pods — e.g. a Prometheus in another namespace scraping
-  # /metrics.
+  # /metrics. Match the Prometheus namespace (kubernetes.io/metadata.name)
+  # and scraper pod labels in the same peer. Policies cannot match URL paths.
   hubExtraFrom: []
-  # Extra NetworkPolicyPeer entries allowed to reach the front Service, in
-  # addition to any pod already in this namespace — e.g. your ingress
-  # controller's namespace or pods, if it doesn't run in this namespace.
+  # Only these peers may reach the front Service. For ingress, match both the
+  # controller's namespace and pods in one peer, and require auth at ingress.
   frontExtraFrom: []
 
 # metrics: the hub's /metrics endpoint (Prometheus text format) is always on;

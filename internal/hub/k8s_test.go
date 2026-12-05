@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/pablocolson/k8shark/pkg/api"
 )
@@ -19,12 +20,19 @@ import (
 // assigned in the literal.
 func newTestResolver(byIP map[string]ref) *resolver {
 	r := &resolver{
-		log:     slog.Default(),
-		client:  &http.Client{}, // non-nil => enabled()
-		pending: map[string]*pendingResolve{},
+		log:    slog.Default(),
+		client: &http.Client{}, // non-nil => enabled()
 	}
 	r.setByIP(byIP)
 	return r
+}
+
+// enrich is ingest's two resolver steps, without a store.
+func (r *resolver) enrich(e *api.Entry) {
+	r.enrichEndpoints(e)
+	if r.enabled() {
+		r.trackPending(e)
+	}
 }
 
 // learn publishes a new snapshot with one extra IP -> identity mapping, the way
@@ -143,156 +151,145 @@ func TestResolverEnrichTracksOnlyUnresolved(t *testing.T) {
 
 	// Bare source IP the resolver doesn't know yet -> tracked for catch-up.
 	r.enrich(&api.Entry{ID: "b", Source: api.Endpoint{IP: "10.9.9.9"}})
-	if _, ok := r.pending["b"]; !ok {
+	if r.pending[0].id != "b" {
 		t.Fatal("unresolved entry not tracked for catch-up")
 	}
 }
 
 // TestResolverCatchUp is the core HUB-6 path: an entry ingested before its pod
-// was known keeps a bare IP, then the next refresh's catch-up re-resolves it
-// once the resolver learns the mapping — delivering a corrected *copy* through
-// onResolved and leaving the store-shared original untouched.
+// was known keeps a bare IP, then the next refresh's catch-up reports it once
+// the resolver learns the mapping, without touching the shared entry.
 func TestResolverCatchUp(t *testing.T) {
 	r := newTestResolver(map[string]ref{
 		"10.0.0.2": {name: "pg-0", namespace: "db", workload: "pg"},
 	})
-	var corrected []*api.Entry
-	r.onResolved = func(e *api.Entry) { corrected = append(corrected, e) }
+	var reported []string
+	r.onResolved = func(id string, seq int64) { reported = append(reported, fmt.Sprintf("%s/%d", id, seq)) }
 
 	// Ingested before the source pod (10.0.0.5) exists: dst resolves, src bare.
 	e := &api.Entry{
 		ID:          "e1",
+		Seq:         7,
 		Source:      api.Endpoint{IP: "10.0.0.5", Port: 5000},
 		Destination: api.Endpoint{IP: "10.0.0.2", Port: 5432},
 	}
 	r.enrich(e)
-	if e.Source.Name != "" {
-		t.Fatalf("source resolved too early: %q", e.Source.Name)
+	if e.Source.Name != "" || e.Destination.Name != "pg-0" {
+		t.Fatalf("at ingest: src=%q dst=%q, want bare source and pg-0", e.Source.Name, e.Destination.Name)
 	}
-	if e.Destination.Name != "pg-0" {
-		t.Fatalf("dest = %q, want pg-0", e.Destination.Name)
-	}
-	if got := len(r.pending); got != 1 {
-		t.Fatalf("pending = %d, want 1 (source still bare)", got)
+	if got := len(r.pending); got != 1 || r.pending[0].ips != [2]string{"10.0.0.5", ""} {
+		t.Fatalf("pending = %+v, want one record awaiting the source IP", r.pending)
 	}
 
-	// The source pod appears; the next refresh's catch-up must resolve it.
+	// The source pod appears; the next refresh's catch-up must report it.
 	r.learn("10.0.0.5", ref{name: "cart-xyz", namespace: "shop", workload: "cart"})
 	if n := r.retryPending(); n != 1 {
 		t.Fatalf("retryPending resolved %d, want 1", n)
 	}
-	if r.lateResolved() != 1 {
-		t.Fatalf("lateResolved() = %d, want 1", r.lateResolved())
-	}
-	if len(r.pending) != 0 {
-		t.Fatalf("pending = %d after catch-up, want 0 (fully resolved)", len(r.pending))
-	}
-
-	// Shared-pointer safety: the stored/original entry must NOT be mutated —
-	// the correction is applied to a copy the store's readers never touch.
-	if e.Source.Name != "" {
-		t.Errorf("catch-up mutated the shared entry in place (source=%q); must correct a copy", e.Source.Name)
-	}
-	if len(corrected) != 1 {
-		t.Fatalf("onResolved fired %d times, want 1", len(corrected))
-	}
-	c := corrected[0]
-	if c == e {
-		t.Error("onResolved received the shared entry pointer, want a copy")
-	}
-	if c.Source.Name != "cart-xyz" || c.Source.Namespace != "shop" || c.Source.Workload != "cart" {
-		t.Errorf("corrected source = %q/%q/%q, want cart-xyz/shop/cart",
-			c.Source.Name, c.Source.Namespace, c.Source.Workload)
-	}
-	if c.Destination.Name != "pg-0" {
-		t.Errorf("corrected dest = %q, want pg-0 (carried from ingest)", c.Destination.Name)
-	}
-}
-
-// TestResolverCatchUpNilSeam: with no onResolved seam wired (the default),
-// catch-up still performs its bookkeeping — detecting the resolution, counting
-// it, and clearing the entry from the registry — without mutating the shared
-// entry.
-func TestResolverCatchUpNilSeam(t *testing.T) {
-	r := newTestResolver(map[string]ref{})
-	e := &api.Entry{ID: "e1", Source: api.Endpoint{IP: "10.0.0.7"}}
-	r.enrich(e)
-	if len(r.pending) != 1 {
-		t.Fatalf("pending = %d, want 1", len(r.pending))
-	}
-	r.learn("10.0.0.7", ref{name: "api-1", namespace: "shop", workload: "api"})
-	if n := r.retryPending(); n != 1 {
-		t.Fatalf("retryPending resolved %d, want 1", n)
-	}
-	if len(r.pending) != 0 || r.lateResolved() != 1 {
+	if r.lateResolved() != 1 || len(r.pending) != 0 {
 		t.Fatalf("bookkeeping off: pending=%d lateResolved=%d", len(r.pending), r.lateResolved())
 	}
+	if len(reported) != 1 || reported[0] != "e1/7" {
+		t.Fatalf("onResolved calls = %v, want [e1/7]", reported)
+	}
 	if e.Source.Name != "" {
-		t.Errorf("shared entry mutated with nil seam: source=%q", e.Source.Name)
+		t.Errorf("catch-up mutated the shared entry in place (source=%q)", e.Source.Name)
 	}
 }
 
-// TestResolverCatchUpAgesOut: an entry whose IP never becomes known (an external
-// address) is dropped from the registry after maxResolveAttempts cycles and
-// never reported as resolved.
+// An entry with two bare endpoints stays tracked until both are known.
+func TestResolverCatchUpOneSideAtATime(t *testing.T) {
+	r := newTestResolver(map[string]ref{})
+	fired := 0
+	r.onResolved = func(string, int64) { fired++ }
+	r.enrich(&api.Entry{ID: "e1", Source: api.Endpoint{IP: "10.0.0.7"}, Destination: api.Endpoint{IP: "10.0.0.8"}})
+
+	r.learn("10.0.0.7", ref{name: "a"})
+	r.retryPending()
+	if fired != 1 || len(r.pending) != 1 || r.pending[0].ips != [2]string{"", "10.0.0.8"} {
+		t.Fatalf("after first side: fired=%d pending=%+v", fired, r.pending)
+	}
+	r.learn("10.0.0.8", ref{name: "b"})
+	r.retryPending()
+	if fired != 2 || len(r.pending) != 0 {
+		t.Fatalf("after second side: fired=%d pending=%+v", fired, r.pending)
+	}
+}
+
+// An entry whose IP never becomes known (an external address) is dropped after
+// maxPendingAge and never reported as resolved.
 func TestResolverCatchUpAgesOut(t *testing.T) {
 	r := newTestResolver(map[string]ref{}) // nothing ever resolves
+	now := time.Unix(1000, 0)
+	r.now = func() time.Time { return now }
 	fired := 0
-	r.onResolved = func(*api.Entry) { fired++ }
+	r.onResolved = func(string, int64) { fired++ }
 
 	r.enrich(&api.Entry{ID: "ext", Source: api.Endpoint{IP: "8.8.8.8"}})
+	now = now.Add(maxPendingAge - time.Second)
+	r.retryPending()
 	if len(r.pending) != 1 {
-		t.Fatalf("pending = %d, want 1", len(r.pending))
+		t.Fatal("dropped before maxPendingAge")
 	}
-	for i := 0; i < maxResolveAttempts-1; i++ {
-		r.retryPending()
-		if len(r.pending) != 1 {
-			t.Fatalf("dropped too early after %d attempts", i+1)
-		}
-	}
-	r.retryPending() // maxResolveAttempts-th cycle without progress: aged out
+	now = now.Add(time.Second)
+	r.retryPending()
 	if len(r.pending) != 0 {
-		t.Fatalf("pending = %d, want 0 after %d attempts", len(r.pending), maxResolveAttempts)
+		t.Fatalf("pending = %d, want 0 after maxPendingAge", len(r.pending))
 	}
 	if fired != 0 || r.lateResolved() != 0 {
 		t.Errorf("unresolvable IP reported resolved (fired=%d, lateResolved=%d)", fired, r.lateResolved())
 	}
 }
 
-// TestResolverPendingCap: the catch-up registry is bounded — entries past
-// maxPendingResolve are dropped rather than growing it without limit.
+// Records of entries that left the ring are dropped, resolvable or not.
+func TestResolverCatchUpDropsEvicted(t *testing.T) {
+	r := newTestResolver(map[string]ref{})
+	r.retained = func(id string, _ int64) bool { return id == "live" }
+	var reported []string
+	r.onResolved = func(id string, _ int64) { reported = append(reported, id) }
+	r.enrich(&api.Entry{ID: "gone", Source: api.Endpoint{IP: "10.0.0.7"}})
+	r.enrich(&api.Entry{ID: "live", Source: api.Endpoint{IP: "10.0.0.8"}})
+	r.retryPending()
+	if len(r.pending) != 1 || r.pending[0].id != "live" {
+		t.Fatalf("pending = %+v, want only the retained entry", r.pending)
+	}
+	r.learn("10.0.0.7", ref{name: "a"})
+	r.retryPending()
+	if len(reported) != 0 {
+		t.Fatalf("reported evicted entries: %v", reported)
+	}
+}
+
+// The registry is bounded: past maxPendingResolve the oldest record makes way,
+// since its entry is the first one the ring will evict.
 func TestResolverPendingCap(t *testing.T) {
-	r := &resolver{pending: map[string]*pendingResolve{}}
-	for i := 0; i < maxPendingResolve; i++ {
+	r := &resolver{}
+	for i := 0; i <= maxPendingResolve; i++ {
 		r.trackPending(&api.Entry{ID: fmt.Sprintf("e%d", i), Source: api.Endpoint{IP: "10.1.2.3"}})
 	}
 	if len(r.pending) != maxPendingResolve {
 		t.Fatalf("pending = %d, want %d", len(r.pending), maxPendingResolve)
 	}
-	r.trackPending(&api.Entry{ID: "overflow", Source: api.Endpoint{IP: "10.1.2.3"}})
-	if len(r.pending) != maxPendingResolve {
-		t.Fatalf("cap breached: pending = %d, want %d", len(r.pending), maxPendingResolve)
-	}
-	if _, ok := r.pending["overflow"]; ok {
-		t.Error("entry added past the registry cap")
+	if first, last := r.pending[0].id, r.pending[len(r.pending)-1].id; first != "e1" || last != fmt.Sprintf("e%d", maxPendingResolve) {
+		t.Errorf("kept %s..%s, want the newest records", first, last)
 	}
 }
 
 // trackPending must not touch the catch-up registry at all for an entry that
 // resolved at ingest — that is the common case, and taking the registry's
 // exclusive lock for it serialised every worker-connection goroutine against
-// every other. A zero-value resolver (nil pending map) makes the shortcut
-// observable: reaching the locked section would allocate the map.
+// every other.
 func TestTrackPendingSkipsRegistryForResolvedEntries(t *testing.T) {
-	r := &resolver{} // pending == nil
+	r := &resolver{}
+	r.pmu.Lock() // a resolved entry must return without needing the lock
 	r.trackPending(&api.Entry{ID: "resolved", Source: api.Endpoint{IP: "10.0.0.1", Name: "web"}})
 	r.trackPending(&api.Entry{ID: "no-ips"})
-	if r.pending != nil {
+	r.pmu.Unlock()
+	if len(r.pending) != 0 {
 		t.Errorf("a fully-resolved entry entered the catch-up registry (%d entries)", len(r.pending))
 	}
-	// An unresolved one still gets tracked (and lazily creates the registry).
 	r.trackPending(&api.Entry{ID: "bare", Source: api.Endpoint{IP: "10.9.9.9"}})
-	if _, ok := r.pending["bare"]; !ok {
+	if len(r.pending) != 1 {
 		t.Error("unresolved entry not tracked for catch-up")
 	}
 }

@@ -24,6 +24,51 @@ defaults = chart
 memcached = chart("--set", "worker.memcachedPorts={11212,11213}")
 worker_args = pod(memcached, "k8shark-worker").fetch("containers").first.fetch("args")
 check(worker_args.include?("--memcached-ports=11212,11213"), "missing custom Memcached ports")
+def ingress(documents, name)
+  documents.find { |doc| doc["kind"] == "NetworkPolicy" && doc.dig("metadata", "name") == name }
+           &.dig("spec", "ingress")
+end
+
+check(ingress(defaults, "k8shark-front") == [], "front policy must deny pod ingress by default")
+worker_peer = { "podSelector" => { "matchLabels" => { "app.kubernetes.io/name" => "k8shark-worker" } } }
+front_peer = { "podSelector" => { "matchLabels" => { "app.kubernetes.io/name" => "k8shark-front" } } }
+check(ingress(defaults, "k8shark-hub").dig(0, "from") == [worker_peer, front_peer], "hub must only allow its worker and front")
+prom_peer = { "namespaceSelector" => { "matchLabels" => { "kubernetes.io/metadata.name" => "monitoring" } } }
+ingress_peer = { "podSelector" => { "matchLabels" => { "app" => "ingress" } } }
+peers = chart("--set", "networkPolicy.hubExtraFrom[0].namespaceSelector.matchLabels.kubernetes\\.io/metadata\\.name=monitoring",
+              "--set", "networkPolicy.frontExtraFrom[0].podSelector.matchLabels.app=ingress")
+check(ingress(peers, "k8shark-hub").dig(0, "from") == [worker_peer, front_peer, prom_peer], "hub must append extra peers")
+check(ingress(peers, "k8shark-front").dig(0, "from") == [ingress_peer], "front must allow only configured peers")
+
+["hub.apiToken=read", "hub.apiToken=read,hub.workerToken=read,hub.adminToken=admin",
+ "hub.apiToken=read,hub.workerToken=worker,hub.adminToken=worker"].each do |values|
+  _, errors, status = render("--set-string", values)
+  check(!status.success? && errors.include?("distinct hub.apiToken, hub.workerToken and hub.adminToken"), "chart must reject missing or reused roles")
+end
+chart("--set-string", "hub.apiToken=read", "--set", "hub.allowSharedToken=true")
+auth = chart("--set-string", "hub.apiToken=read,hub.workerToken=worker,hub.adminToken=admin")
+front_env = pod(auth, "k8shark-front").dig("containers", 0, "env")
+check(front_env.find { |var| var["name"] == "HUB_CAPTURE_TOKEN" }&.dig("valueFrom", "secretKeyRef", "key") == "capture-token",
+      "front must receive only the scoped capture credential")
+check(front_env.none? { |var| %w[admin-token worker-token].include?(var.dig("valueFrom", "secretKeyRef", "key")) },
+      "front must not receive the admin or worker token")
+rotated = chart("--set-string", "hub.apiToken=read,hub.workerToken=worker,hub.adminToken=rotated")
+%w[k8shark-hub k8shark-front k8shark-worker].each do |name|
+  checksums = [auth, rotated].map do |docs|
+    docs.find { |doc| doc.dig("metadata", "name") == name && doc.dig("spec", "template") }
+        .dig("spec", "template", "metadata", "annotations", "k8shark.io/token-checksum")
+  end
+  check(checksums.none?(&:nil?) && checksums.uniq.size == 2, "token rotation must restart #{name}")
+end
+
+nginx = File.read("build/nginx.conf.template")
+            .gsub("${HUB_TOKEN}", "fixture-read").gsub("${HUB_CAPTURE_TOKEN}", "fixture-capture")
+check(nginx.match?(/location = \/ws \{/) && !nginx.match?(/location\s+\/ws\s/), "nginx must proxy only the dashboard WebSocket")
+check(!nginx.match?(/location\s+\/api\/\s*\{[^}]*proxy_pass/m), "nginx must not proxy arbitrary API paths")
+capture_proxy = nginx.split(/^    location /).find { |part| part.start_with?("~ ^/api/(capture/session/(start|stop)|workers/capture)$") }
+check(capture_proxy&.include?('Authorization "Bearer fixture-capture"') &&
+      capture_proxy.include?('$request_method != POST') && nginx.scan("fixture-capture").size == 1,
+      "nginx must use the scoped credential only for the dashboard's capture POSTs")
 
 hub = pod(defaults, "k8shark-hub")
 container = hub.fetch("containers").first
@@ -33,17 +78,25 @@ check(hub.fetch("volumes", []).none? { |volume| volume["name"] == "export" }, "d
 check(container.fetch("args").none? { |arg| arg.start_with?("--appsec-") }, "AppSec must be off by default")
 check(container.fetch("env", []).none? { |var| var["name"] == "K8SHARK_APPSEC_API_KEY" }, "disabled AppSec must not read a Secret")
 appsec = chart("--set", "crowdsec.appsec.enabled=true,crowdsec.appsec.apiKeySecret.name=mirror-key,crowdsec.appsec.apiKeySecret.key=value",
-               "--set", "crowdsec.appsec.ratePerSecond=7,crowdsec.appsec.maxConcurrency=3,crowdsec.appsec.maxBodyBytes=0,crowdsec.appsec.timeout=750ms",
-               "--set-string", 'crowdsec.appsec.url=http://appsec.crowdsec:7422/check,crowdsec.appsec.filter=dst.namespace == shop')
+               "--set", "crowdsec.appsec.ratePerSecond=7,crowdsec.appsec.maxConcurrency=3,crowdsec.appsec.timeout=750ms,crowdsec.appsec.caSecretName=mirror-ca",
+               "--set-string", 'crowdsec.appsec.url=https://appsec.crowdsec:7422/check,crowdsec.appsec.filter=dst.namespace == shop')
 container = pod(appsec, "k8shark-hub").fetch("containers").first
-args = ["--appsec-url=http://appsec.crowdsec:7422/check", "--appsec-filter=dst.namespace == shop",
+args = ["--appsec-url=https://appsec.crowdsec:7422/check", "--appsec-ca-file=/etc/k8shark/appsec-ca/ca.crt",
+        "--appsec-filter=dst.namespace == shop", "--appsec-header-allowlist=Accept,Content-Type,User-Agent",
         "--appsec-rate-per-second=7", "--appsec-max-concurrency=3", "--appsec-max-body-bytes=0", "--appsec-timeout=750ms"]
 check(container.fetch("args").grep(/\A--appsec-/) == args, "AppSec arguments must preserve overrides without a key literal")
+check(pod(appsec, "k8shark-hub").fetch("volumes").any? { |vol| vol.dig("secret", "secretName") == "mirror-ca" },
+      "AppSec must mount the configured CA")
 env = container.fetch("env").find { |var| var["name"] == "K8SHARK_APPSEC_API_KEY" }
 check(env == { "name" => "K8SHARK_APPSEC_API_KEY", "valueFrom" => { "secretKeyRef" => { "name" => "mirror-key", "key" => "value" } } },
       "AppSec must use the existing Secret through a hub environment variable")
 _, errors, status = render("--set", "crowdsec.appsec.enabled=true")
 check(!status.success? && errors.include?("crowdsec.appsec.apiKeySecret.name is required"), "enabled AppSec without a key Secret should fail rendering")
+insecure_appsec = "crowdsec.appsec.enabled=true,crowdsec.appsec.apiKeySecret.name=mirror-key,crowdsec.appsec.url=http://appsec:7422"
+_, errors, status = render("--set", insecure_appsec)
+check(!status.success? && errors.include?("requires HTTPS"), "AppSec must reject plaintext by default")
+insecure_args = pod(chart("--set", "#{insecure_appsec},crowdsec.appsec.allowInsecureHTTP=true"), "k8shark-hub").dig("containers", 0, "args")
+check(insecure_args.include?("--appsec-allow-insecure-http"), "explicit insecure AppSec opt-in must reach the hub")
 
 path = "/var/lib/k8shark/export/entries.jsonl"
 hub = pod(chart("--set-string", "hub.export.file=#{path}",

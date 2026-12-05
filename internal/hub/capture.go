@@ -22,6 +22,12 @@ const (
 	captureDisabled   = "k8shark.io/capture-disabled"
 	captureStateAnno  = "k8shark.io/capture-state"
 	captureExpiryAnno = "k8shark.io/capture-expiry"
+
+	// captureReconcileInterval is how often captureLoop reads the DaemonSet.
+	captureReconcileInterval = 5 * time.Second
+	// captureMaxStale bounds the age of the snapshot served to viewers; past it
+	// (reconcile failing or stalled) a viewer triggers a live read.
+	captureMaxStale = 2 * captureReconcileInterval
 )
 
 // CaptureSession is the observed state of the worker lifecycle. It is kept in
@@ -38,6 +44,9 @@ type CaptureSession struct {
 	// IdleTimeout is how long a session survives with nobody watching
 	// before the hub stops it ("" = only at expiry).
 	IdleTimeout string `json:"idleTimeout,omitempty"`
+	// ObservedAt is when the DaemonSet was read: viewers are served the last
+	// observation, not a read of their own.
+	ObservedAt time.Time `json:"observedAt,omitzero"`
 }
 
 type captureManager struct {
@@ -51,6 +60,21 @@ type captureManager struct {
 	maxDuration     time.Duration
 	idleTimeout     time.Duration
 	logf            func(string, ...any)
+	now             func() time.Time // nil means time.Now
+
+	// snapMu guards the last observation, apart from mu so serving it never
+	// waits behind a Kubernetes call. Written only while mu is held.
+	snapMu   sync.Mutex
+	snap     CaptureSession // zero ObservedAt = none
+	readErr  error          // last read, when it failed
+	failedAt time.Time
+}
+
+func (m *captureManager) clock() time.Time {
+	if m.now != nil {
+		return m.now()
+	}
+	return time.Now()
 }
 
 type daemonSet struct {
@@ -103,17 +127,67 @@ func newCaptureManager(namespace, name string, defaultDuration, maxDuration time
 
 func (m *captureManager) available() bool { return m != nil && m.client != nil }
 
+// session is what viewers poll: the last observation while it is fresh, so the
+// number of open dashboards doesn't change the load on the Kubernetes API.
+// Decisions (start, stop, expiry) never use it.
 func (m *captureManager) session(ctx context.Context) (CaptureSession, error) {
 	if !m.available() {
 		return CaptureSession{}, fmt.Errorf("kubernetes access is unavailable; on-demand capture requires the hub ServiceAccount")
 	}
+	if s, ok, err := m.cached(); ok {
+		return s, err
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	ds, err := m.get(ctx)
-	if err != nil {
-		return CaptureSession{}, err
+	// Viewers that queued here share the read made by the first one.
+	if s, ok, err := m.cached(); ok {
+		return s, err
 	}
-	return m.describe(ds, time.Now()), nil
+	// The result is shared, so one viewer going away must not fail it.
+	_, s, err := m.read(context.WithoutCancel(ctx))
+	return s, err
+}
+
+// cached returns the answer to give without a live read, if there is one: a
+// fresh observation of a session that hasn't expired since, else the error of a
+// read that failed within the last reconcile interval.
+func (m *captureManager) cached() (CaptureSession, bool, error) {
+	m.snapMu.Lock()
+	defer m.snapMu.Unlock()
+	now := m.clock()
+	s := m.snap
+	expired := (s.State == "starting" || s.State == "running") && !s.ExpiresAt.IsZero() && !s.ExpiresAt.After(now)
+	if !s.ObservedAt.IsZero() && now.Sub(s.ObservedAt) < captureMaxStale && !expired {
+		return s, true, nil
+	}
+	if m.readErr != nil && now.Sub(m.failedAt) < captureReconcileInterval {
+		return CaptureSession{}, true, m.readErr
+	}
+	return CaptureSession{}, false, nil
+}
+
+// read observes the DaemonSet and records the snapshot. Caller holds mu.
+func (m *captureManager) read(ctx context.Context) (daemonSet, CaptureSession, error) {
+	now := m.clock()
+	ds, err := m.get(ctx)
+	m.snapMu.Lock()
+	defer m.snapMu.Unlock()
+	if err != nil {
+		m.readErr, m.failedAt = err, now
+		return ds, CaptureSession{}, err
+	}
+	s := m.describe(ds, now)
+	s.ObservedAt = now // keeps the monotonic reading the age check relies on
+	m.snap, m.readErr = s, nil
+	return ds, s, nil
+}
+
+// invalidate forgets the snapshot ahead of a mutation: viewers arriving from
+// now on wait for the read that follows it. Caller holds mu.
+func (m *captureManager) invalidate() {
+	m.snapMu.Lock()
+	defer m.snapMu.Unlock()
+	m.snap, m.readErr = CaptureSession{}, nil
 }
 
 func (m *captureManager) start(ctx context.Context, duration time.Duration) (CaptureSession, error) {
@@ -128,24 +202,21 @@ func (m *captureManager) start(ctx context.Context, duration time.Duration) (Cap
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	ds, err := m.get(ctx)
+	ds, current, err := m.read(ctx)
 	if err != nil {
 		return CaptureSession{}, err
 	}
-	current := m.describe(ds, time.Now())
 	// Start is idempotent: a retry does not silently extend an active session.
 	if current.State == "starting" || current.State == "running" {
 		return current, nil
 	}
 	expires := time.Now().Add(duration).UTC()
+	m.invalidate()
 	if err := m.patch(ctx, ds, "running", &expires, false); err != nil {
 		return CaptureSession{}, err
 	}
-	ds, err = m.get(ctx)
-	if err != nil {
-		return CaptureSession{}, err
-	}
-	return m.describe(ds, time.Now()), nil
+	_, s, err := m.read(ctx)
+	return s, err
 }
 
 func (m *captureManager) stop(ctx context.Context) (CaptureSession, error) {
@@ -154,22 +225,19 @@ func (m *captureManager) stop(ctx context.Context) (CaptureSession, error) {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	ds, err := m.get(ctx)
+	ds, current, err := m.read(ctx)
 	if err != nil {
 		return CaptureSession{}, err
 	}
-	current := m.describe(ds, time.Now())
 	if current.State == "stopped" {
 		return current, nil
 	}
+	m.invalidate()
 	if err := m.patch(ctx, ds, "stopped", nil, true); err != nil {
 		return CaptureSession{}, err
 	}
-	ds, err = m.get(ctx)
-	if err != nil {
-		return CaptureSession{}, err
-	}
-	return m.describe(ds, time.Now()), nil
+	_, s, err := m.read(ctx)
+	return s, err
 }
 
 // reconcile enforces expiry after hub restart or a period of unavailability,
@@ -180,12 +248,11 @@ func (m *captureManager) reconcile(ctx context.Context) (CaptureSession, bool) {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	ds, err := m.get(ctx)
+	ds, s, err := m.read(ctx)
 	if err != nil {
 		return CaptureSession{}, false
 	}
-	now := time.Now()
-	s := m.describe(ds, now)
+	now := m.clock()
 	stopped := ds.Metadata.Annotations[captureStateAnno] != "running" || (!s.ExpiresAt.IsZero() && !s.ExpiresAt.After(now))
 	_, disabled := ds.Spec.Template.Spec.NodeSelector[captureDisabled]
 	legacy := false
@@ -202,9 +269,11 @@ func (m *captureManager) reconcile(ctx context.Context) (CaptureSession, bool) {
 				expiry = &s.ExpiresAt
 			}
 		}
+		m.invalidate()
 		if err := m.patch(ctx, ds, state, expiry, stopped); err != nil && m.logf != nil {
 			m.logf("capture session reconciliation failed: %v", err)
 		}
+		_, _, _ = m.read(ctx) // viewers see the repaired state at once
 	}
 	return s, true
 }

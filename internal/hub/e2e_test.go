@@ -97,6 +97,7 @@ func TestE2EHTTPStreamCompletionReplacesRowAndUpdatesLiveFilters(t *testing.T) {
 			}
 		}
 	}
+	writeEnvelope(t, worker, api.Envelope{Type: api.MsgHello, Hello: &api.Hello{Node: "node-a"}})
 	open := httpEntry("stream")
 	open.Node, open.StatusCode = "node-a", 200
 	open.Response.HTTP = &api.HTTPDetail{BodyState: api.HTTPBodyOpen, ObservedBytes: new(int64(0))}
@@ -113,10 +114,12 @@ func TestE2EHTTPStreamCompletionReplacesRowAndUpdatesLiveFilters(t *testing.T) {
 	writeEnvelope(t, worker, api.Envelope{Type: api.MsgEntryBatch, HTTPUpdates: []*api.Entry{&final, &final}})
 	updated := readBatch(all).Entries
 	if len(updated) != 1 || updated[0].ID != open.ID || updated[0].Seq != original[0].Seq ||
-		updated[0].HTTPResponseOpen() || !updated[0].HTTPStreamRevision || updated[0].ElapsedMs != 1234 {
+		updated[0].Rev != 1 || updated[0].HTTPResponseOpen() || !updated[0].HTTPStreamRevision || updated[0].ElapsedMs != 1234 {
 		t.Fatalf("want one same-sequence correction, got %+v", updated)
 	}
-	if batch := readBatch(openOnly); len(batch.Entries) != 0 || len(batch.RemovedIDs) != 1 || batch.RemovedIDs[0] != open.ID {
+	ref := api.EntryRef{ID: open.ID, Seq: original[0].Seq, Rev: 1}
+	if batch := readBatch(openOnly); len(batch.Entries) != 0 || len(batch.RemovedIDs) != 1 ||
+		batch.RemovedIDs[0] != open.ID || len(batch.Retracted) != 1 || batch.Retracted[0] != ref {
 		t.Fatalf("open-only subscriber should remove the completed entry, got %+v", batch)
 	}
 	readAPI := func(path string, value any) {
@@ -144,6 +147,40 @@ func TestE2EHTTPStreamCompletionReplacesRowAndUpdatesLiveFilters(t *testing.T) {
 	readAPI("/api/entries?filter="+url.QueryEscape(`http.response.bodyState == complete`), &entries)
 	if len(entries) != 1 || entries[0].Response.Body != final.Response.Body {
 		t.Errorf("REST needs the final body only: %+v", entries)
+	}
+}
+
+func TestWorkerHandshakeRejectsInvalidSequence(t *testing.T) {
+	tests := map[string][]api.Envelope{
+		"missing node":       {{Type: api.MsgHello, Hello: &api.Hello{}}},
+		"entry before hello": {{Type: api.MsgEntry, Entry: httpEntry("fixture")}},
+		"stats before hello": {{Type: api.MsgWorkerStats, WorkerStats: &api.WorkerStats{Node: "node-a"}}},
+		"repeated hello": {
+			{Type: api.MsgHello, Hello: &api.Hello{Node: "node-a"}},
+			{Type: api.MsgHello, Hello: &api.Hello{Node: "node-a"}},
+		},
+	}
+	for name, frames := range tests {
+		t.Run(name, func(t *testing.T) {
+			s := New(discardLogger(), Options{})
+			ts := httptest.NewServer(s.handler())
+			defer ts.Close()
+			c := dialWS(t, wsURL(ts.URL, "/ws/worker"), nil)
+			defer c.Close()
+			for _, frame := range frames {
+				writeEnvelope(t, c, frame)
+			}
+			_ = c.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+			if _, _, err := c.ReadMessage(); !websocket.IsCloseError(err, websocket.ClosePolicyViolation) {
+				t.Fatalf("read = %v, want WebSocket policy violation", err)
+			}
+			waitFor(t, func() bool { return atomic.LoadInt32(&s.workerCount) == 0 }, "worker handler to unregister")
+			for _, row := range s.workerSnapshot() {
+				if row.Connected {
+					t.Errorf("worker %q still connected after rejection", row.Node)
+				}
+			}
+		})
 	}
 }
 

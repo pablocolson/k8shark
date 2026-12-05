@@ -1,6 +1,7 @@
 # AGENTS.md
 
-Guidance for AI agents working in this repository.
+Guidance for AI coding agents (Codex, Claude Code, Copilot…) working in this repository. This is the
+only agent instruction file — do not add a CLAUDE.md; keep everything here.
 
 ## What this is
 
@@ -112,32 +113,44 @@ user-visible capability.
 
 ### Hub
 - **Ring buffer** bounded by entry count and serialized-byte budget; immutable entries, late corrections by
-  copy-and-swap.
+  copy-and-swap: each applies its own fields to the latest copy of `(id, seq)` and bumps `rev`, so independent
+  corrections compose in any order; evicted entries are never brought back. Exports carry the entry as
+  captured, without later corrections.
 - **IFL filter language** (`internal/hub/filter.go`, reference in `docs/ifl.md`): `== != contains matches
   startswith in > < >= <=`, `and/or/not`, parentheses, CIDR containment on IP fields, typed numeric
   comparisons, unknown field = compile error. ~90 fields (catalog in `internal/hub/facets.go`, values for
   autocomplete via `/api/fields`).
 - **k8s enrichment**: IP → pod/Service name, namespace, workload (ReplicaSet → Deployment), late re-enrichment
-  of entries seen before their pod; paused while on-demand capture is stopped.
+  of entries seen before their pod (published to the ring, REST and live views, namespace crossings re-derived
+  and counted once; waits up to 2 min for at most 8,192 entries, newest kept, without holding the entries);
+  paused while on-demand capture is stopped.
 - **REST API**: `/api/entries` (filter, `since`/`until` half-open, cursor pagination, `sort=elapsedMs`),
-  `/api/entry/{id}`, `/api/stats`, `/api/stats/history`, `/api/summary` (group by workload/namespace/
+  `/api/entry/{id}`, `/api/entry/{id}/comparison` (nearest retained HTTP success on the same dst/host/method/
+  path, optional `sameCaller`, differences + same-route coverage), `/api/stats`, `/api/stats/history`, `/api/summary` (group by workload/namespace/
   `http_route`/any field, ranked by `count|errors|errorRate|p95|p50` before `limit`, `minCount`),
   `/api/error-clusters` (namespace-qualified signatures, baseline seen/absent/unknown), `/api/traffic/diff`
-  (two windows or `lookback`, coverage-aware novelty), `/api/timeline`, `/api/graph` (service graph, ranked and bounded),
+  (two windows or `lookback`, coverage-aware novelty), `/api/timeline`, `/api/graph` (service graph, ranked and bounded;
+  `direction=outbound|inbound` around `focus`, `examples=true`, per-edge `protocols`, `focusCandidates`),
   `/api/pcap` (synthesized pcap), `/api/workers`, `/api/fields`, `/api/policies`, `/api/appsec`,
   `/api/namespaces/flows`, capture session endpoints.
 - **WebSocket fan-out** to dashboards with live server-side filters (`MsgFilter`), shared batch bytes per
-  distinct filter, slow-client drop accounting.
+  distinct filter, slow-client drop accounting. A corrected entry is filtered on its corrected fields: sent
+  again if it matches, retracted in the same live batch format if it matched before and no longer does.
 - **Auth**: separate API (read), worker (ingest) and admin (mutations) bearer tokens; WebSocket bearer via
   `Sec-WebSocket-Protocol`; same-origin CORS + `--allow-origin`; **cross-site mutation guard** (Origin /
   Sec-Fetch-Site); loud WARN + Helm NOTES when running unauthenticated; optional TLS (`--tls-cert/--tls-key`).
 - **On-demand capture sessions**: the hub schedules/unschedules the worker DaemonSet (reserved nodeSelector,
   GitOps/Argo CD compatible), expiring sessions, **idle auto-stop** when nobody uses the dashboard/API/MCP.
+  `/api/capture/session` is served from the 5 s reconcile pass's snapshot (`observedAt`; refreshed on
+  start/stop/expiry, live read only past 10 s), so Kubernetes API calls don't grow with open dashboards.
 - **Continuous export**: JSONL file (rotating, writable volume in Helm, `k8shark_hub_export_file_disabled`) and
   batched webhook.
 - **Hubble integration** (`--hubble-relay`, h2c or TLS/mTLS, hand-rolled gRPC): streams Cilium PolicyVerdict +
   Drop events while someone is watching; `/api/policies` joins CNP/CCNP/NetworkPolicy inventory with live
-  allowed/denied/audit counters (incl. implicit default-deny).
+  allowed/denied/audit counters (incl. implicit default-deny); `/api/policy-verdicts` (`policy_verdicts.go`)
+  searches retained verdicts or correlates them with one entry (`entryId`, endpoints ± time, `matchedOn`),
+  attributes drops (`named-policy|default-deny|non-policy`) and reports `matched|no_observed_match|
+  coverage_unknown` from the current stream span (`hubble.connectedSince`).
 - **Self-observability**: `/metrics` (Prometheus text: ingest, buffer, fan-out drops, export, per-worker
   connected/capture_live/drops and byte-budget high-water marks/drops, enrichment failures), `/healthz`.
 - **CrowdSec AppSec mirror** (`crowdsec.appsec.*`, off by default): asynchronous, bounded, detection-only
@@ -153,6 +166,9 @@ user-visible capability.
   `docs/namespace-isolation.md`.
 
 ### Dashboard (`ui/`)
+- **Live corrections** are merged by `(id, seq)`, keeping the highest `rev`: rows update in place, newly
+  matching entries are inserted by `seq`, entries that stopped matching are removed. Paused and cleared views
+  stay as they are.
 - **List**: virtualized live table, pause/resume, protocol pills and status chips, entry detail (overview,
   request/response, headers, bodies with JSON rendering, raw hex, L4 metadata, Cilium verdict panel), copy as
   cURL, pin + **Compare** two entries (body diff), and a previewable plain-text finding with an entry permalink.
@@ -178,20 +194,29 @@ user-visible capability.
 
 ### MCP server (`k8shark mcp`, stdio JSON-RPC, no SDK)
 - Tools: `get_stats`, `list_entries` (bounded JSON pages, `nextCursor`, `sort: newest|slowest`), `get_entry`
-  (`detail: summary|full`), `get_traffic_summary` (ranked), `get_service_graph` (bounded, `totalEdges`),
-  `diff_traffic` (hub-side, coverage-aware), `find_error_clusters` (hub-side, baseline), `get_timeline`
-  (auto-coarsened buckets), `get_workers`, `list_filter_fields`, `list_namespaces`, `list_workloads`, gated
-  `start_pcap`/`export_pcap` (`--allow-capture`, single rolling `latest.pcap`).
+  (`detail: summary|full`), `get_traffic_summary` (ranked), `get_service_graph` (bounded, `totalEdges`, `direction`, `rank_by`,
+  `include_examples`, per-edge protocols, candidates for an ambiguous focus),
+  `diff_traffic` (hub-side, coverage-aware), `find_error_clusters` (hub-side, baseline), `find_policy_verdicts`
+  (Cilium drop evidence, coverage-aware), `compare_http_examples` (failure vs nearest success),
+  `get_namespace_flows` (crossings, `unexpected_only`, bounded edges, explicit `enabled=false`), `get_appsec_status`
+  (mirror counters by action/error kind; `/api/appsec` gained additive `filter`/`mirrored`/`dropped`/`verdicts`/`errors`), `get_timeline`
+  (auto-coarsened buckets), `get_workers`, `get_capture_status` (continuous vs on-demand session state + worker
+  capturing/paused rollup, so "no traffic" is distinguishable from "capture off"), `list_filter_fields` (`prefix`, `include_values`), `list_namespaces`,
+  `list_workloads`, gated `start_pcap`/`export_pcap` (`--allow-capture`, single rolling `latest.pcap`).
+- Prompt `investigate_incident(service, since?, symptom?)` (cheap-first triage order, validated args); resources
+  `k8shark://ifl/quick-reference` (generated from `/api/fields`) and template `k8shark://entry/{id}` (compact
+  record, explicit `expired`). `initialize` advertises tools, prompts and resources.
 - Argument validation (unknown/mistyped args → tool error), structured results for capable clients, logs on
   stderr only. Guide: `docs/mcp.md`.
 
 ### CLI
-- `tap` (Helm install from the embedded chart + port-forward + browser, auto-generates an API token unless
+- `tap` (Helm install from the embedded chart + port-forward + browser, auto-generates separate read, worker and admin tokens unless
   `--no-auth`), `clean`, `proxy`, `console`, `hub`, `worker`, `mcp`, `version`; global `--log-level`,
   `--log-format=text|json`.
 
 ### Deployment & operations
-- **Helm chart** (`helm/k8shark`, embedded in the binary): tokens, TLS, NetworkPolicy, PDB, ServiceMonitor,
+- **Helm chart** (`helm/k8shark`, embedded in the binary): distinct read, worker and admin tokens for authenticated installs,
+  scoped dashboard capture credential, TLS, default-on ingress NetworkPolicies, PDB, ServiceMonitor,
   priority classes, worker grace period, GOMEMLIMIT derived from limits, on-demand capture
   (`capture.onDemand.*` incl. `idleTimeout`), Hubble (`cilium.hubble.*` incl. `alwaysOn`), CrowdSec AppSec
   (`crowdsec.appsec.*`), namespace isolation + alerts (`isolation.*`), export, `logFormat`, images from
