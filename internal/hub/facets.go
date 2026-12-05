@@ -57,6 +57,8 @@ var fieldCatalog = []FieldSpec{
 		EnumValues: []string{"http", "dns", "redis", "valkey", "postgres", "mysql", "mongodb", "kafka", "tcp", "udp", "icmp", "amqp", "ws", "cilium"}},
 	{Name: "status", Type: FieldTypeEnum, Operators: opsEnum, TrackValues: true,
 		EnumValues: []string{"success", "warning", "error"}},
+	{Name: "pairing", Type: FieldTypeEnum, Operators: opsEnum, TrackValues: true,
+		EnumValues: []string{api.PairingUnpairedRequest, api.PairingUnpairedResponse}},
 	{Name: "node", Type: FieldTypeString, Operators: opsString, TrackValues: true},
 	{Name: "elapsedMs", Type: FieldTypeNumber, Operators: opsNumber, TrackValues: false},
 	{Name: "namespace", Type: FieldTypeString, Operators: opsString, TrackValues: true},

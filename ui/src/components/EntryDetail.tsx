@@ -121,8 +121,15 @@ export function EntryDetail({
       />
       <div className="detail-head">
         <span className={`proto-badge big st-${entry.status}`}>{entry.protocol}</span>
-        <span className="detail-title mono">{entry.request.summary}</span>
-        {entry.protocol === "http" && <CurlButton entry={entry} />}
+        {entry.pairing && (
+          <span className="pairing-badge" title={entry.pairingReason}>
+            {entry.pairing === "unpaired-request" ? "unpaired request" : "unpaired response"}
+          </span>
+        )}
+        <span className="detail-title mono">
+          {entry.pairing === "unpaired-response" ? entry.response.summary : entry.request.summary}
+        </span>
+        {entry.protocol === "http" && entry.pairing !== "unpaired-response" && <CurlButton entry={entry} />}
         <button ref={closeRef} type="button" className="icon-btn" onClick={onClose} title="close" aria-label="close">
           ✕
         </button>
@@ -130,7 +137,7 @@ export function EntryDetail({
 
       <div className="detail-meta">
         <Meta k="status" v={String(entry.statusCode || entry.status || (entry.protocol === "kafka" ? "unknown" : "—"))} />
-        {entry.protocol !== "amqp" && <Meta k="latency" v={`${entry.elapsedMs} ms`} />}
+        {entry.protocol !== "amqp" && <Meta k="latency" v={entry.pairing ? "—" : `${entry.elapsedMs} ms`} />}
         <Meta k="node" v={entry.node} sub={entry.nodeIp} />
         <Meta k="time" v={new Date(entry.timestamp).toLocaleString([], { hour12: false })} />
         {entry.appsec && (
@@ -140,6 +147,7 @@ export function EntryDetail({
             sub={`Detection only · ${new Date(entry.appsec.checkedAt).toLocaleString()}`}
           />
         )}
+        {entry.pairingReason && <Meta k="pairing" v={entry.pairingReason} />}
       </div>
 
       {entry.traceId && (

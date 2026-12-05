@@ -41,6 +41,17 @@ func (c connID) endpoints() (src, dst api.Endpoint) {
 	return api.Endpoint{IP: c.srcIP, Port: c.srcPort}, api.Endpoint{IP: c.dstIP, Port: c.dstPort}
 }
 
+type responseFlow struct {
+	key            string
+	protocol       api.Protocol
+	client, server api.Endpoint
+}
+
+func (c connID) responseFlow(proto api.Protocol) responseFlow {
+	server, client := c.endpoints()
+	return responseFlow{key: c.key(), protocol: proto, client: client, server: server}
+}
+
 // connIDFromFlows builds a connID from the gopacket flows AF_PACKET's TCP
 // reassembler hands the pipeline.
 func connIDFromFlows(netFlow, transport gopacket.Flow) connID {

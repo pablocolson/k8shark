@@ -110,25 +110,28 @@ function cellContent(key: string, e: Entry): ReactNode {
         </span>
       );
     case "status":
-      return <StatusBadge entry={e} />;
+      return e.pairing ? <span className="pairing-badge" title={e.pairingReason}>unpaired</span> : <StatusBadge entry={e} />;
     case "summary":
-      if (e.appsec && e.appsec.action !== "allow") {
-        return (
-          <>
-            <span className="proto-badge appsec-badge" title="CrowdSec AppSec verdict (not enforced)">
-              AppSec: {e.appsec.action}
-            </span>{" "}
-            {e.request.summary || "—"}
-          </>
-        );
+      {
+        const summary = (e.pairing === "unpaired-response" ? e.response.summary : e.request.summary) || "—";
+        if (e.appsec && e.appsec.action !== "allow") {
+          return (
+            <>
+              <span className="proto-badge appsec-badge" title="CrowdSec AppSec verdict (not enforced)">
+                AppSec: {e.appsec.action}
+              </span>{" "}
+              {summary}
+            </>
+          );
+        }
+        return summary;
       }
-      return e.request.summary || "—";
     case "source":
       return endpoint(e.src);
     case "destination":
       return endpoint(e.dst);
     case "latency":
-      return `${e.elapsedMs}ms`;
+      return e.pairing ? "—" : `${e.elapsedMs}ms`;
     case "time":
       return time(e.timestamp);
     case "node":

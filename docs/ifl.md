@@ -56,6 +56,7 @@ Which operators a given field accepts depends on its **type**:
 |-------|------|
 | `protocol` | enum (`http` `dns` `redis` `valkey` `postgres` `amqp` `ws` `tcp` `udp` `icmp`) |
 | `status` | enum (`success` `warning` `error`) |
+| `pairing` | enum (`unpaired-request` `unpaired-response`; absent for normal entries) |
 | `node` | string |
 | `elapsedMs` | number |
 | `namespace` | string (either endpoint's namespace) |

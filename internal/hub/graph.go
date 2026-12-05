@@ -88,7 +88,9 @@ func serviceGraph(entries []*api.Entry, focus string) []GraphEdge {
 		case "warning":
 			a.Warnings++
 		}
-		a.elapsed = append(a.elapsed, e.ElapsedMs)
+		if e.Pairing == "" {
+			a.elapsed = append(a.elapsed, e.ElapsedMs)
+		}
 	}
 
 	out := make([]GraphEdge, 0, len(edges))
