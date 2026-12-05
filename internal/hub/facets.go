@@ -53,6 +53,7 @@ var (
 // canonical name. Value extraction reuses fieldGetter directly -- no
 // duplicated accessors here.
 var fieldCatalog = []FieldSpec{
+	{Name: "entry.id", Type: FieldTypeString, Operators: []string{"==", "!="}},
 	{Name: "protocol", Type: FieldTypeEnum, Operators: opsEnum, TrackValues: true,
 		EnumValues: []string{"http", "dns", "redis", "valkey", "postgres", "mysql", "mongodb", "kafka", "tcp", "udp", "icmp", "amqp", "ws", "cilium"}},
 	{Name: "status", Type: FieldTypeEnum, Operators: opsEnum, TrackValues: true,
@@ -74,6 +75,7 @@ var fieldCatalog = []FieldSpec{
 	{Name: "dst.ip", Type: FieldTypeString, Operators: opsString, TrackValues: true},
 	{Name: "src.port", Type: FieldTypeNumber, Operators: opsNumber, TrackValues: false},
 	{Name: "dst.port", Type: FieldTypeNumber, Operators: opsNumber, TrackValues: true},
+	{Name: "http_route", Type: FieldTypeString, Operators: []string{"==", "!="}},
 	{Name: "http.method", Type: FieldTypeEnum, Operators: opsEnum, TrackValues: true},
 	{Name: "response.status", Type: FieldTypeNumber, Operators: opsNumber, TrackValues: true},
 	{Name: "request.host", Type: FieldTypeString, Operators: opsString, TrackValues: true},

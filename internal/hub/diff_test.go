@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"testing"
 	"time"
 
@@ -122,5 +123,35 @@ func TestHTTPRouteUsesDestinationNameWhenWorkloadIsMissing(t *testing.T) {
 	e.Request.Method, e.Request.Path = "GET", "/cart?user=42"
 	if keys := groupKeys(&e, "http_route"); len(keys) != 1 || keys[0] != "shop/demo GET /cart" {
 		t.Fatalf("group keys: %v", keys)
+	}
+}
+
+func TestHTTPRouteFilterMatchesGroupedTraffic(t *testing.T) {
+	s := New(discardLogger(), Options{})
+	for _, sample := range []struct {
+		method, path, namespace string
+		protocol                api.Protocol
+	}{
+		{"GET", "/Cart?user=42", "shop", api.ProtocolHTTP},
+		{"GET", "/Cart", "shop", api.ProtocolHTTP},
+		{"GET", "/cart", "shop", api.ProtocolHTTP},
+		{"GET", "/Cart/items", "shop", api.ProtocolHTTP},
+		{"POST", "/Cart", "shop", api.ProtocolHTTP},
+		{"GET", "/Cart", "other", api.ProtocolHTTP},
+		{"GET", "/Cart", "shop", api.ProtocolRedis},
+	} {
+		e := mkEntry(time.Unix(20, 0), sample.protocol, "success", 1, api.Endpoint{},
+			api.Endpoint{Namespace: sample.namespace, Name: "demo"})
+		e.Request.Method, e.Request.Path = sample.method, sample.path
+		s.store.add(e)
+	}
+
+	q := url.Values{"filter": {`http_route == "shop/demo GET /Cart"`}, "since": {"20"}, "until": {"21"}}
+	rec := httptest.NewRecorder()
+	s.handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/entries?"+q.Encode(), nil))
+	var got []api.Entry
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); rec.Code != http.StatusOK || err != nil ||
+		len(got) != 2 || got[0].Request.Path != "/Cart" || got[1].Request.Path != "/Cart?user=42" {
+		t.Fatalf("status = %d, decode = %v: %s", rec.Code, err, rec.Body)
 	}
 }

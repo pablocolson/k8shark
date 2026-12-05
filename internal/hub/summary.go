@@ -71,12 +71,10 @@ func groupKeys(e *api.Entry, groupBy string) []string {
 	case "workload":
 		return endpointUnion(e, nodeLabel)
 	case "http_route":
-		path, _, _ := strings.Cut(e.Request.Path, "?")
-		dst := nodeLabel(&e.Destination)
-		if e.Protocol != api.ProtocolHTTP || dst == "" || e.Request.Method == "" || path == "" {
-			return nil
+		if key := httpRouteKey(e); key != "" {
+			return []string{key}
 		}
-		return []string{dst + " " + e.Request.Method + " " + path}
+		return nil
 	default:
 		get := fieldGetter(groupBy)
 		if get == nil {
@@ -87,6 +85,18 @@ func groupKeys(e *api.Entry, groupBy string) []string {
 		}
 		return nil
 	}
+}
+
+func httpRouteKey(e *api.Entry) string {
+	if e.Protocol != api.ProtocolHTTP || e.Request.Method == "" {
+		return ""
+	}
+	path, _, _ := strings.Cut(e.Request.Path, "?")
+	dst := nodeLabel(&e.Destination)
+	if dst == "" || path == "" {
+		return ""
+	}
+	return dst + " " + e.Request.Method + " " + path
 }
 
 // endpointUnion applies key to both endpoints, deduping the pair.

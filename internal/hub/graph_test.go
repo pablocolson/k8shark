@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -270,7 +271,7 @@ func TestHandleGraphRanksBeforeLimit(t *testing.T) {
 func TestGraphNodeFilterAndExactFocus(t *testing.T) {
 	now := time.Now()
 	web := api.Endpoint{Workload: "web", Name: "web-123", Namespace: "shop"}
-	fallback := api.Endpoint{IP: "10.0.0.2", Namespace: "data"}
+	fallback := api.Endpoint{IP: "10.0.0.2", Name: strings.Repeat(strings.Repeat("pod", 20)+".", 3) + strings.Repeat("pod", 20), Namespace: "production-checkout"}
 	rows := []*api.Entry{
 		mkEntry(now, api.ProtocolHTTP, "success", 1, web, fallback),
 		mkEntry(now, api.ProtocolHTTP, "error", 1, web, fallback),
@@ -278,11 +279,12 @@ func TestGraphNodeFilterAndExactFocus(t *testing.T) {
 		mkEntry(now, api.ProtocolHTTP, "error", 1, web, api.Endpoint{IP: fallback.IP, Name: "redis", Namespace: "data"}),
 		mkEntry(now, api.ProtocolHTTP, "error", 1, api.Endpoint{Workload: "web", Namespace: "other"}, fallback),
 		mkEntry(now, api.ProtocolHTTP, "error", 1, api.Endpoint{Workload: "web"}, fallback),
+		mkEntry(now, api.ProtocolHTTP, "error", 1, api.Endpoint{Workload: "Web", Namespace: "shop"}, fallback),
 	}
 	if edges := serviceGraph(rows, "web", "", true); len(edges) != 1 || edges[0].Src != "web" {
 		t.Fatalf("exact focus kept %+v, want only the bare node label", edges)
 	}
-	pred, err := CompileFilter(`src.node matches "^shop/web$" and dst.node matches "^data/10\\.0\\.0\\.2$" and status == "error"`)
+	pred, err := CompileFilter(fmt.Sprintf(`src.node == "shop/web" and dst.node == %q and status == "error"`, nodeLabel(&fallback)))
 	if err != nil {
 		t.Fatal(err)
 	}

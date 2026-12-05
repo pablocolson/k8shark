@@ -316,7 +316,8 @@ export const TrafficTable = memo(function TrafficTable({
       if (!list || (focused !== document.body && focused !== list && (!row || !list.contains(row)))) return;
       const { displayEntries: rows, selectedId: curId, onSelect: select } = keyNavRef.current;
       if (rows.length === 0) return;
-      const curIdx = curId ? rows.findIndex((e) => e.id === curId) : -1;
+      const activeId = row?.getAttribute("data-entry-id") ?? curId;
+      const curIdx = activeId ? rows.findIndex((e) => e.id === activeId) : -1;
       const next =
         curIdx === -1
           ? 0

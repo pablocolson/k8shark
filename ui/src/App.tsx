@@ -10,21 +10,24 @@ import { TrafficTable } from "./components/TrafficTable";
 import { TrafficEmptyState } from "./components/TrafficEmptyState";
 import { EntryDetail } from "./components/EntryDetail";
 import { ServiceMap } from "./components/ServiceMap";
+import { FailuresView } from "./components/FailuresView";
+import { TrafficDiffView } from "./components/TrafficDiffView";
 import { TopView } from "./components/TopView";
 import { CompareView } from "./components/CompareView";
 import { PoliciesView } from "./components/PoliciesView";
 import { NamespacesView } from "./components/NamespacesView";
 import { KonamiShark } from "./components/KonamiShark";
 import { isTypingTarget } from "./dom";
-import type { Entry } from "./types";
+import type { Entry, TrafficDiffWindows } from "./types";
 
-type View = "list" | "map" | "top" | "policies" | "namespaces";
+type View = "list" | "map" | "top" | "policies" | "namespaces" | "failures" | "compare";
 
 // parseView maps the ?view= query param to a View, defaulting to the list.
 function parseView(search: string): View {
-  const v = new URLSearchParams(search).get("view");
-  if (v === null && new URLSearchParams(search).get("focus")) return "map";
-  return v === "map" || v === "top" || v === "policies" || v === "namespaces" ? v : "list";
+  const params = new URLSearchParams(search);
+  const v = params.get("view");
+  if (v === null && params.get("focus")) return "map";
+  return v === "map" || v === "top" || v === "policies" || v === "namespaces" || v === "failures" || v === "compare" ? v : "list";
 }
 
 function focusFilter() {
@@ -301,6 +304,27 @@ export function App() {
   );
   const openGraphCalls = useCallback((clause: string) => applyClauseAndShowList(clause, true), [applyClauseAndShowList]);
 
+  const openFailureExamples = useCallback((clause: string, id?: string) => {
+    setSlowest(false);
+    applyClauseAndShowList(clause);
+    if (id) setPendingEntry(id);
+  }, [applyClauseAndShowList]);
+
+  const [comparison, setComparison] = useState<(TrafficDiffWindows & { clause: string }) | null>(null);
+  const openComparisonEntries = useCallback((clause: string, windows: TrafficDiffWindows) => {
+    // Capture the bounds used by the hub when pivoting out of a rolling window.
+    const current = range ?? windows.current;
+    setComparison({ ...windows, current, clause });
+    setSlowest(false);
+    changeRange(current);
+    applyClauseAndShowList(clause);
+  }, [range, changeRange, applyClauseAndShowList]);
+
+  const otherComparisonRange = comparison && view === "list" &&
+    chips.some((chip) => chip.kind === "clause" && chip.value === comparison.clause)
+    ? range === comparison.current ? comparison.baseline : range === comparison.baseline ? comparison.current : null
+    : null;
+
   const openSlowest = useCallback(() => {
     resetSelectionAndPause();
     setSlowest(true);
@@ -375,7 +399,11 @@ export function App() {
         onApplySavedView={applySavedView}
         permalink={permalink}
       />
-      <RangeBar range={range} onChange={changeRange} />
+      <RangeBar range={range} onChange={changeRange}
+        comparisonSwitch={otherComparisonRange ? {
+          label: range === comparison?.current ? "Switch to baseline window" : "Switch to current window",
+          onClick: () => changeRange(otherComparisonRange),
+        } : undefined} />
       <Timeline filter={filter} onRangeSelect={selectRange} />
       {entryError && (
         <div className="entry-link-status">
@@ -383,8 +411,8 @@ export function App() {
           <button type="button" className="toggle" onClick={closeDetail}>Dismiss</button>
         </div>
       )}
-      {view === "list" ? (
-        <div className="main split">
+      <div className="main split">
+        {view === "list" ? (
           <TrafficTable
             entries={hub.entries}
             selectedId={selectedLive?.id ?? null}
@@ -400,34 +428,30 @@ export function App() {
             emptyState={emptyState}
             olderError={hub.olderError}
           />
-          {selectedLive && (
-            <EntryDetail entry={selectedLive} onClose={closeDetail} onApply={applyClauseAndShowList} onOpenTrace={openTrace}
-              focusOnOpen={!keepListFocus} />
-          )}
-          {showCompare && pinned.length === 2 && (
-            <CompareView a={pinned[0]} b={pinned[1]} onClose={closeCompare} restoreFocus={restoreCompareFocus} />
-          )}
-        </div>
-      ) : view === "map" ? (
-        <div className="main">
-          {!mapFocus && range && (hub.loadingRange || hub.requestError)
+        ) : view === "map" ? (
+          !mapFocus && range && (hub.loadingRange || hub.requestError)
             ? <div className="map-empty">{emptyState}</div>
             : <ServiceMap entries={hub.entries} filter={filter} range={range} focus={mapFocus}
-                onFocus={setMapFocus} onApply={openGraphCalls} />}
-        </div>
-      ) : view === "policies" ? (
-        <div className="main">
+                onFocus={setMapFocus} onApply={openGraphCalls} />
+        ) : view === "policies" ? (
           <PoliciesView onApply={applyClauseAndShowList} />
-        </div>
-      ) : view === "namespaces" ? (
-        <div className="main">
+        ) : view === "compare" ? (
+          <TrafficDiffView filter={filter} range={range} onPivot={openComparisonEntries} />
+        ) : view === "failures" ? (
+          <FailuresView filter={filter} range={range} onExamples={openFailureExamples} />
+        ) : view === "namespaces" ? (
           <NamespacesView filter={filter} range={range} onApply={showNamespaceEntries} />
-        </div>
-      ) : (
-        <div className="main">
+        ) : (
           <TopView filter={filter} range={range} onApply={applyClauseAndShowList} onSlowestRequests={openSlowest} />
-        </div>
-      )}
+        )}
+        {selectedLive && (
+          <EntryDetail entry={selectedLive} onClose={closeDetail} onApply={applyClauseAndShowList} onOpenTrace={openTrace}
+            focusOnOpen={!keepListFocus} />
+        )}
+        {view === "list" && showCompare && pinned.length === 2 && (
+          <CompareView a={pinned[0]} b={pinned[1]} onClose={closeCompare} restoreFocus={restoreCompareFocus} />
+        )}
+      </div>
     </div>
   );
 }

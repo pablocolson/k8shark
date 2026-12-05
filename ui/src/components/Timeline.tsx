@@ -34,8 +34,7 @@ export const Timeline = memo(function Timeline({ filter, onRangeSelect }: Props)
   const svgRef = useRef<SVGSVGElement>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
   const rangeTrigger = useRef<HTMLButtonElement>(null);
-  const [pickingRange, setPickingRange] = useState(false);
-  const [bounds, setBounds] = useState<{ first?: string; last?: string }>({});
+  const [rangePicker, setRangePicker] = useState<{ buckets: TimelineBucket[]; bucketSeconds: number } | null>(null);
   const [drag, setDrag] = useState<{ start: number; end: number } | null>(null);
   const [hover, setHover] = useState<Tooltip | null>(null);
 
@@ -58,22 +57,21 @@ export const Timeline = memo(function Timeline({ filter, onRangeSelect }: Props)
     if (!drag) return;
     setDrag((d) => (d ? { ...d, end: indexAt(e.clientX) } : d));
   };
-  const applyBuckets = (start: number, end: number) => {
-    const since = buckets[Math.min(start, end)]?.start;
-    const untilBucket = buckets[Math.max(start, end)];
-    if (since && untilBucket) {
-      const until = new Date(Date.parse(untilBucket.start) + bucketSeconds * 1000).toISOString();
+  const applyBuckets = (first: string | undefined, last: string | undefined, seconds: number) => {
+    if (first && last) {
+      const [since, end] = first <= last ? [first, last] : [last, first];
+      const until = new Date(Date.parse(end) + seconds * 1000).toISOString();
       onRangeSelect(since, until);
     }
   };
   const endDrag = () => {
     if (!drag) return;
-    applyBuckets(drag.start, drag.end);
+    applyBuckets(buckets[drag.start]?.start, buckets[drag.end]?.start, bucketSeconds);
     setDrag(null);
   };
 
   const closeRangePicker = () => {
-    setPickingRange(false);
+    setRangePicker(null);
     rangeTrigger.current?.focus();
   };
 
@@ -83,7 +81,7 @@ export const Timeline = memo(function Timeline({ filter, onRangeSelect }: Props)
     setHover({ x: e.clientX - rect.left, y: e.clientY - rect.top, bucket });
   };
 
-  if (buckets.length === 0) {
+  if (buckets.length === 0 && !rangePicker) {
     return null; // nothing meaningful to draw yet
   }
 
@@ -137,31 +135,29 @@ export const Timeline = memo(function Timeline({ filter, onRangeSelect }: Props)
       </svg>
 
       <div className="timeline-range" onKeyDown={(event) => {
-        if (event.key === "Escape" && pickingRange) {
+        if (event.key === "Escape" && rangePicker) {
           event.preventDefault();
           closeRangePicker();
         }
       }}>
-        <button ref={rangeTrigger} type="button" className="toggle" aria-expanded={pickingRange}
-          aria-controls={pickingRange ? "timeline-range-picker" : undefined}
-          onClick={() => setPickingRange(!pickingRange)}>Select timeline range</button>
-        {pickingRange && (
+        <button ref={rangeTrigger} type="button" className="toggle" aria-expanded={!!rangePicker}
+          aria-controls={rangePicker ? "timeline-range-picker" : undefined}
+          onClick={() => setRangePicker(rangePicker ? null : { buckets, bucketSeconds })}>Select timeline range</button>
+        {rangePicker && (
           <form id="timeline-range-picker" onSubmit={(event) => {
             event.preventDefault();
             const fields = new FormData(event.currentTarget);
-            applyBuckets(buckets.findIndex((bucket) => bucket.start === fields.get("first")),
-              buckets.findIndex((bucket) => bucket.start === fields.get("last")));
+            applyBuckets(rangePicker.buckets.find((bucket) => bucket.start === fields.get("first"))?.start,
+              rangePicker.buckets.find((bucket) => bucket.start === fields.get("last"))?.start, rangePicker.bucketSeconds);
             closeRangePicker();
           }}>
             {(["first", "last"] as const).map((end) => {
-              const value = buckets.some((bucket) => bucket.start === bounds[end]) ? bounds[end]
-                : buckets[end === "first" ? 0 : buckets.length - 1].start;
+              const value = rangePicker.buckets[end === "first" ? 0 : rangePicker.buckets.length - 1].start;
               return (
                 <label key={end}>
                   {end === "first" ? "First bucket" : "Last bucket"}{" "}
-                  <select name={end} value={value}
-                    onChange={(event) => setBounds({ ...bounds, [end]: event.target.value })}>
-                    {buckets.map((bucket) => (
+                  <select name={end} defaultValue={value}>
+                    {rangePicker.buckets.map((bucket) => (
                       <option key={bucket.start} value={bucket.start}>
                         {new Date(bucket.start).toLocaleTimeString([], { hour12: false })} · {bucket.entries} entries · {bucket.errors} errors
                       </option>

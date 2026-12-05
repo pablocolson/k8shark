@@ -351,3 +351,61 @@ export interface FieldMeta {
 export interface FieldsResponse {
   fields: FieldMeta[];
 }
+
+// GET /api/error-clusters (internal/hub/error_clusters.go).
+export interface ErrorCluster {
+  signature: string;
+  signatureVersion: number;
+  protocol: Protocol;
+  dstNamespace: string;
+  dstWorkload: string;
+  status: "error" | "warning";
+  statusCode: number;
+  summary: string;
+  count: number;
+  baselineCount: number;
+  baselineStatus: "seen" | "absent_in_retained_baseline" | "unknown";
+  firstSeen: string;
+  lastSeen: string;
+  exampleIds: string[];
+}
+
+export interface ErrorClustersResponse {
+  clusters: ErrorCluster[];
+  totalClusters: number;
+  truncated: boolean;
+  scannedEntries: number;
+  coverage: { oldestRetained: string | null; newestRetained: string | null };
+}
+
+// GET /api/traffic/diff (internal/hub/diff.go).
+export interface TrafficDiffWindows {
+  baseline: { since: string; until: string };
+  current: { since: string; until: string };
+}
+
+export type WindowCoverage = "none" | "partial" | "full";
+
+export interface TrafficDiffMetrics {
+  count: number;
+  errors: number;
+  errorRate: number;
+  p50: number;
+  p95: number;
+}
+
+export interface TrafficDiffGroup {
+  key: string;
+  baseline: TrafficDiffMetrics;
+  current: TrafficDiffMetrics;
+  delta: TrafficDiffMetrics;
+  novelty: "appeared" | "disappeared" | "unknown" | "both";
+}
+
+export interface TrafficDiffResponse {
+  windows: TrafficDiffWindows;
+  coverage: { baseline: WindowCoverage; current: WindowCoverage };
+  groups: TrafficDiffGroup[];
+  totalGroups: number;
+  truncated: boolean;
+}

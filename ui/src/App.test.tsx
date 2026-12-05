@@ -226,7 +226,7 @@ it("renders hub dependencies and opens the exact directed error pair within the 
   fireEvent.change(screen.getByLabelText("Rank by"), { target: { value: "errors" } });
   const errors = await screen.findByRole("button", { name: "View errors for store/web → shop/backend" });
   fireEvent.click(errors);
-  const chip = 'src.node matches "^store/web$" and dst.node matches "^shop/backend$" and status == "error"';
+  const chip = 'src.node == "store/web" and dst.node == "shop/backend" and status == "error"';
   expect(screen.getByRole("button", { name: `Remove filter ${chip}` })).toBeVisible();
   const params = new URLSearchParams(location.search);
   expect(params.get("view")).toBe("list");
@@ -298,8 +298,8 @@ it("applies a saved live view when storage reads and writes throw", async () => 
   expect(new URLSearchParams(location.search).has("since")).toBe(false);
 });
 
-it("copies the exact scope and selected entry", async () => {
-  const expected = new URLSearchParams({ ...range, filter: "http", protocol: "http", chip: "elapsedMs > 0", focus: "shop/backend", view: "list", entry: entry.id });
+it.each(["list", "map"])("shows the linked entry and copies its exact %s scope", async (view) => {
+  const expected = new URLSearchParams({ ...range, filter: "http", protocol: "http", chip: "elapsedMs > 0", focus: "shop/backend", view, entry: entry.id });
   history.replaceState(null, "", `?${expected}`);
   const user = userEvent.setup();
   const writeText = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue();

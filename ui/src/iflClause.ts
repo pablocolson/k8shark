@@ -30,7 +30,7 @@ function workloadLabelClause(side: "src" | "dst", namespace: string, label: stri
     `(${side}.workload == "" and (${side}.name == ${value} or (${side}.name == "" and ${side}.ip == ${value}))))`;
 }
 
-export function groupClause(groupBy: "workload" | "namespace" | "src.workload" | "dst.workload", key: string): string {
+export function groupClause(groupBy: "workload" | "namespace" | "src.workload" | "dst.workload" | "http_route", key: string): string {
   if (groupBy === "namespace") {
     return `src.namespace == ${iflString(key)} or dst.namespace == ${iflString(key)}`;
   }
@@ -40,10 +40,10 @@ export function groupClause(groupBy: "workload" | "namespace" | "src.workload" |
   const label = key.slice(slash + 1);
   return `(${workloadLabelClause("src", namespace, label)}) or (${workloadLabelClause("dst", namespace, label)})`;
 }
-
-// The hub uses the same case-sensitive node label for graph aggregation and
-// these IFL fields. Anchor the literal so punctuation in a label stays literal.
 export function graphEdgeClause(src: string, dst: string): string {
-  const pattern = (label: string) => iflString("^" + label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "$");
-  return `src.node matches ${pattern(src)} and dst.node matches ${pattern(dst)}`;
+  return `src.node == ${iflString(src)} and dst.node == ${iflString(dst)}`;
+}
+
+export function entryIdsClause(ids: string[]): string {
+  return ids.map((id) => `entry.id == ${iflString(id)}`).join(" or ");
 }

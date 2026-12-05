@@ -169,6 +169,15 @@ describe("TrafficTable", () => {
       expect(onSelect).toHaveBeenLastCalledWith(entries[2], true);
     });
 
+    it("moves from the focused row even when no entry is selected", async () => {
+      const user = userEvent.setup();
+      const onSelect = vi.fn();
+      render(<TrafficTable {...baseProps} entries={entries} selectedId={null} onSelect={onSelect} />);
+      screen.getByText("GET /b").closest("tr")?.focus();
+      await user.keyboard("{ArrowDown}");
+      expect(onSelect).toHaveBeenCalledExactlyOnceWith(entries[2], true);
+    });
+
     it("moves to the previous entry on ArrowUp", async () => {
       const user = userEvent.setup();
       const onSelect = vi.fn();
