@@ -61,10 +61,8 @@ function errorMessage(error: unknown): string {
 }
 
 // --- merging corrections ---------------------------------------------------
-// The hub republishes an entry it corrected after the fact (k8s names, AppSec
-// verdict) as a higher rev of the same (id, seq). It evaluates the filter on
-// the corrected fields: a row that now matches arrives like any entry, and one
-// that stopped matching is named in an "entryRetract" frame.
+// The hub republishes corrections as a higher rev of the same (id, seq).
+// A row that stops matching is named in the batch's retractions.
 
 // Mirrors the hub's replayHistory limit: a list at least this long may have
 // older matches that were never sent.
@@ -72,10 +70,12 @@ const HISTORY_REPLAY = 500;
 
 const entryKey = (e: EntryRef) => `${e.seq ?? 0}:${e.id}`;
 
-// Whether a is at least as recent a copy as b. The appsec tie-break covers a
-// hub that predates rev.
+// Legacy hubs mark HTTP and AppSec corrections without a revision number.
+const legacyCorrectionRank = (entry: Entry) =>
+  (entry.httpStreamRevision ? 2 : 0) + (entry.appsec ? 1 : 0);
+
 const supersedes = (a: Entry, b: Entry) =>
-  ((a.rev ?? 0) - (b.rev ?? 0) || Number(!!a.appsec) - Number(!!b.appsec)) >= 0;
+  ((a.rev ?? 0) - (b.rev ?? 0) || legacyCorrectionRank(a) - legacyCorrectionRank(b)) >= 0;
 
 // mergeEntries is an ordered upsert of a newest-first batch into the
 // newest-first list, keyed by (id, seq). Pure: inputs are left untouched.
@@ -109,10 +109,13 @@ export function mergeEntries(prev: Entry[], batch: Entry[]): Entry[] {
   return next;
 }
 
-// retractEntries drops the rows an "entryRetract" frame names, unless a newer
-// revision of them is already held.
+// Keep newer revisions even if a retraction for an earlier revision arrives.
 export function retractEntries(rows: Entry[], retracted: EntryRef[]): Entry[] {
-  const gone = new Map(retracted.map((r) => [entryKey(r), r.rev ?? 0]));
+  const gone = new Map<string, number>();
+  for (const ref of retracted) {
+    const key = entryKey(ref);
+    gone.set(key, Math.max(gone.get(key) ?? 0, ref.rev ?? 0));
+  }
   return rows.filter((e) => {
     const rev = gone.get(entryKey(e));
     return rev === undefined || (e.rev ?? 0) > rev;
@@ -126,9 +129,11 @@ export function retractEntries(rows: Entry[], retracted: EntryRef[]): Entry[] {
 // single update, so it must not mutate the captured batch. (This used to end up
 // doing `batch.reverse().concat(prev)`, which silently re-ordered the batch
 // oldest-first on the second call.)
-export function flushUpdater(batch: Entry[], cap: number): (prev: Entry[]) => Entry[] {
+export function flushUpdater(batch: Entry[], cap: number, removed = new Set<string>()): (prev: Entry[]) => Entry[] {
   return (prev) => {
-    const next = mergeEntries(prev, batch);
+    const next = removed.size
+      ? mergeEntries(prev.filter((e) => !removed.has(e.id)), batch.filter((e) => !removed.has(e.id)))
+      : mergeEntries(prev, batch);
     if (next.length > cap) next.length = cap;
     return next;
   };
@@ -195,6 +200,7 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
   // (browsers cap it to ~1/s), so we fall back to it whenever the document isn't
   // visible and switch back to rAF once it is.
   const bufRef = useRef<Entry[]>([]);
+  const removedRef = useRef(new Set<string>());
   const frameRef = useRef<number | null>(null);
   const frameKindRef = useRef<"raf" | "timeout">("raf");
 
@@ -221,8 +227,10 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
     const flush = () => {
       frameRef.current = null;
       const buf = bufRef.current;
-      if (buf.length === 0) return;
+      const removed = removedRef.current;
+      if (buf.length === 0 && removed.size === 0) return;
       bufRef.current = [];
+      removedRef.current = new Set();
       // buf holds this frame's entries oldest-first; newest goes to the front.
       // Reversed here rather than inside the updater because reverse() mutates
       // in place: a second invocation of the updater (StrictMode, dev) would
@@ -231,7 +239,7 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
       // Likewise hoisted out of the updater — queueing a further state update
       // from inside one is a side effect in what must be a pure function.
       if (entriesLenRef.current + buf.length > capRef.current) setTruncated(true);
-      setEntries(flushUpdater(buf, capRef.current));
+      setEntries(flushUpdater(buf, capRef.current, removed));
     };
     if (document.visibilityState === "hidden") {
       frameKindRef.current = "timeout";
@@ -246,7 +254,7 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
   const receive = useCallback((batch: Entry[]) => {
     if (pausedRef.current) {
       // A correction is not traffic that went by.
-      const captured = batch.filter((e) => !e.rev).length;
+      const captured = batch.filter((e) => !e.rev && !e.httpStreamRevision).length;
       setPausedCount((c) => c + captured);
       return;
     }
@@ -312,17 +320,21 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
         });
       } else if (msg.type === "entry" && msg.entry) {
         receive([msg.entry]);
-      } else if (msg.type === "entryBatch" && msg.entries) {
+      } else if (msg.type === "entryBatch") {
         // A batch is equivalent to its entries arriving as individual frames,
         // oldest first — feed them through the same buffer/pause path.
-        receive(msg.entries);
-      } else if (msg.type === "entryRetract" && msg.retracted) {
-        retract(msg.retracted);
+        if (msg.entries?.length) receive(msg.entries);
+        if (msg.retracted?.length) {
+          retract(msg.retracted);
+        } else if (!pausedRef.current && msg.removedIds?.length) {
+          for (const id of msg.removedIds) removedRef.current.add(id);
+          scheduleFlush();
+        }
       } else if (msg.type === "filterError") {
         setFilterError(msg.error ?? "invalid filter");
       }
     };
-  }, [receive, retract]);
+  }, [receive, retract, scheduleFlush]);
 
   // Hydrate history once from the hub's rolling buffer so a fresh page load
   // shows a trend immediately instead of an empty sparkline that only fills
@@ -379,6 +391,7 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
     restRef.current = controller;
     cancelScheduledFlush();
     bufRef.current = [];
+    removedRef.current = new Set();
     setEntries([]);
     setTruncated(false);
     setFilterError(null);
@@ -417,6 +430,7 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
     setOlderError(null);
     bufRef.current = [];
     clearedSeqRef.current = maxSeqRef.current;
+    removedRef.current = new Set();
     setEntries([]);
     setTruncated(false);
     setNoMoreHistory(false);

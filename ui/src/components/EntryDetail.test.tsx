@@ -44,6 +44,33 @@ describe("EntryDetail", () => {
     expect(screen.getByText("/api/cart")).toBeInTheDocument();
   });
 
+  it("shows upload and download timing with a zero wait when they overlap", () => {
+    render(<EntryDetail entry={{
+      ...httpEntry,
+      request: { ...httpEntry.request, http: { uploadMs: 125, timingSource: "capture" } },
+      response: { ...httpEntry.response, http: { finalTtfbMs: 0, downloadMs: 30, uploadOverlapMs: 55, timingSource: "capture" } },
+    }} onClose={vi.fn()} />);
+    expect(screen.getByText("Upload: 125 ms")).toBeInTheDocument();
+    expect(screen.getByText("Wait for final response: 0 ms")).toBeInTheDocument();
+    expect(screen.getByText("Download: 30 ms")).toBeInTheDocument();
+    expect(screen.getByText("Final response started 55 ms before upload ended.")).toBeInTheDocument();
+  });
+
+  it("distinguishes an interrupted response even with no captured preview", async () => {
+    const user = userEvent.setup();
+    render(<EntryDetail entry={{
+      ...httpEntry, response: {
+        ...httpEntry.response, body: undefined,
+        http: { bodyState: "incomplete", observedBytes: 12, transferEncoding: ["chunked"] },
+      },
+    }} onClose={vi.fn()} />);
+    expect(screen.getByText("incomplete")).toBeInTheDocument();
+    await user.click(screen.getByRole("tab", { name: "response" }));
+    expect(screen.getByRole("row", { name: "body bytes observed 12 B" })).toBeInTheDocument();
+    await user.click(screen.getByRole("tab", { name: "body" }));
+    expect(screen.getByText("No body preview available.")).toBeInTheDocument();
+  });
+
   it("shows a broker confirm's direction and scope without inventing latency", () => {
     render(<EntryDetail entry={{
       ...httpEntry, protocol: "amqp", elapsedMs: 0,
@@ -79,6 +106,30 @@ describe("EntryDetail", () => {
     expect(screen.getByText("udp")).toBeInTheDocument();
     expect(screen.getByText("truncated (TC)").nextSibling).toHaveTextContent("yes");
     expect(screen.queryByText("no data")).not.toBeInTheDocument();
+  });
+
+  it("distinguishes partial MySQL capture from a server error while showing observed results", async () => {
+    const user = userEvent.setup();
+    const entry: Entry = {
+      ...httpEntry, protocol: "mysql", status: "warning", statusCode: 0,
+      request: { query: "CALL report()", mysql: { command: "COM_QUERY" } },
+      response: { mysql: {
+        resultState: "partial", resultCount: 1, rowsReturned: 2,
+        results: [{ kind: "rows", rowsReturned: 2, columnCount: 1, columns: [{ name: "id", type: "LONG" }] }],
+      } },
+    };
+    const { rerender } = render(<EntryDetail entry={entry} onClose={vi.fn()} />);
+    expect(screen.getByRole("row", { name: "result state partial capture" })).toBeInTheDocument();
+    expect(screen.queryByRole("row", { name: /SQLSTATE/ })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("tab", { name: "response" }));
+    expect(screen.getByText("2 rows returned · id (LONG)")).toBeInTheDocument();
+
+    rerender(<EntryDetail entry={{
+      ...entry, status: "error", response: { mysql: { resultState: "error", sqlstate: "70100", errorCode: 1317 } },
+    }} onClose={vi.fn()} />);
+    expect(screen.getByRole("row", { name: "SQLSTATE 70100" })).toBeInTheDocument();
+    expect(screen.getByRole("row", { name: "error code 1317" })).toBeInTheDocument();
+    expect(screen.queryByText("partial capture")).not.toBeInTheDocument();
   });
 
   it("calls onClose from the close button", async () => {

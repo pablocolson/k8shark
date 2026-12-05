@@ -26,11 +26,10 @@ function endpointLabel(ep: Entry["src"]): string {
   return ep.namespace ? `${ep.name}.${ep.namespace}` : ep.name;
 }
 
-// csvEscape quotes a field only when needed (contains a comma, quote, or
-// newline), doubling any embedded quotes — standard RFC 4180 escaping.
 function csvEscape(v: string | number): string {
   const s = String(v);
-  return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+  const formula = typeof v === "string" && /^[=+@\t\r\n＝＋－＠-]/u.test(s);
+  return formula || /[",\r\n]/.test(s) ? `"${formula ? "'" : ""}${s.replace(/"/g, '""')}"` : s;
 }
 
 export function entriesToCSV(entries: Entry[]): string {

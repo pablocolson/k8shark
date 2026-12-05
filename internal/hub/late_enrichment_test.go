@@ -308,7 +308,8 @@ func TestCorrectionRESTAndWebSocketAgree(t *testing.T) {
 	}
 	got := readFrame(t, loses)
 	want := []api.EntryRef{{ID: "e1", Seq: rest.Seq, Rev: 1}}
-	if got.Type != api.MsgEntryRetract || !reflect.DeepEqual(got.Retracted, want) {
+	if got.Type != api.MsgEntryBatch || len(got.Entries) != 0 ||
+		!reflect.DeepEqual(got.Retracted, want) || !reflect.DeepEqual(got.RemovedIDs, []string{"e1"}) {
 		t.Errorf("no-longer-matching frame = %+v, want retraction %+v", got, want)
 	}
 	for filter, matches := range map[string]bool{"src.namespace == shop": true, "not src.namespace == shop": false} {

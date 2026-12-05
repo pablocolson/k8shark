@@ -122,7 +122,7 @@ func (p *pipeline) consumeRedisID(c connID, r io.Reader, isRequest bool, proto a
 				}
 				p.invalidateRedisPairing(key)
 				group, confirmations = nil, 0
-				p.emitUnpairedResponse(flow, api.Payload{Summary: tag}, 0, "success", time.Time{}, redisPairingGap)
+				p.emitUnpairedResponse(flow, pendingResp{payload: api.Payload{Summary: tag}, status: "success"}, redisPairingGap)
 				continue
 			}
 			group = pr
@@ -163,12 +163,12 @@ func (p *pipeline) consumeRedisID(c connID, r io.Reader, isRequest bool, proto a
 			reason = p.takeRedisPending(key, pr)
 		}
 		if reason != "" {
-			p.emitUnpairedResponse(flow, resp, 0, status, time.Time{}, reason)
+			p.emitUnpairedResponse(flow, pendingResp{payload: resp, status: status}, reason)
 			continue
 		}
 		state.apply(command, pr.req.Redis.Args, v)
 		pr.req.Redis.DBIndex = state.db
-		p.emitPair(key, pr, resp, 0, status, time.Time{})
+		p.emitPair(key, pr, pendingResp{payload: resp, status: status})
 	}
 }
 

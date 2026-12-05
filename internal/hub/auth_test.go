@@ -9,6 +9,8 @@ package hub
 // apiToken when unset so single-token setups keep the old behavior.
 
 import (
+	"crypto/sha256"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -16,6 +18,31 @@ import (
 
 	"github.com/gorilla/websocket"
 )
+
+func TestDashboardCaptureCredentialScope(t *testing.T) {
+	s := New(discardLogger(), Options{APIToken: "read-tok", WorkerToken: "worker-tok", AdminToken: "admin-tok"})
+	ts := httptest.NewServer(s.handler())
+	defer ts.Close()
+
+	token := fmt.Sprintf("%x", sha256.Sum256([]byte("k8shark-dashboard-capture:v1:admin-tok")))
+	for _, path := range []string{"/api/capture/session/start", "/api/capture/session/stop", "/api/workers/capture"} {
+		if code := reqStatus(t, ts.URL, http.MethodPost, path, token, `{}`); code == http.StatusUnauthorized {
+			t.Errorf("scoped token denied on %s", path)
+		}
+		if code := reqStatus(t, ts.URL, http.MethodPost, path, "read-tok", `{}`); code != http.StatusUnauthorized {
+			t.Errorf("read token on %s = %d, want 401", path, code)
+		}
+	}
+	if code := reqStatus(t, ts.URL, http.MethodGet, "/api/stats", token, ""); code != http.StatusUnauthorized {
+		t.Errorf("scoped token on GET stats = %d, want 401", code)
+	}
+	if code := reqStatus(t, ts.URL, http.MethodPost, "/api/future", token, ""); code != http.StatusUnauthorized {
+		t.Errorf("scoped token on unlisted mutation = %d, want 401", code)
+	}
+	if ok, code := dialStatus(t, wsURL(ts.URL, "/ws/worker"), token); ok || code != http.StatusUnauthorized {
+		t.Errorf("scoped token on worker socket = (%v, %d), want 401", ok, code)
+	}
+}
 
 // reqStatus issues method+path with a bearer token and returns the HTTP status.
 func reqStatus(t *testing.T, base, method, path, token, body string) int {

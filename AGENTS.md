@@ -1,6 +1,7 @@
 # AGENTS.md
 
-Guidance for AI agents working in this repository.
+Guidance for AI coding agents (Codex, Claude Code, Copilot…) working in this repository. This is the
+only agent instruction file — do not add a CLAUDE.md; keep everything here.
 
 ## What this is
 
@@ -70,7 +71,9 @@ user-visible capability.
 
 ### Protocols dissected (`pkg/api` `Protocol*`)
 - **HTTP/1.x** (methods, status, headers, bodies with bounded gzip/deflate decoding, HEAD and 1xx handling,
-  TTFB, W3C `traceparent` / `x-request-id` correlation → `trace.id`, WebSocket upgrade → `ws` frames).
+  capture-time upload/final response wait/download and overlap (parser-time estimate for decrypted TLS),
+  body framing state and observed bytes, open SSE/slow chunked response snapshots completed on the same row,
+  W3C `traceparent` / `x-request-id` correlation → `trace.id`, WebSocket upgrade → `ws` frames).
 - **DNS** over UDP and TCP (question/answers, rcode, flags), keyed by both endpoints + transport + ID with the
   echoed question checked; `dns.outcome` (answer/nxdomain/servfail/refused/nodata/no-reply/other),
   `dns.transport`, `dns.truncated`; unanswered queries reported as "no reply observed" (not "timeout").
@@ -82,9 +85,12 @@ user-visible capability.
   DB tracking from successful `SELECT`, filterable errors and `MOVED`/`ASK` targets; Valkey by port).
 - **Memcached** (text commands, FIFO replies, one-way `noreply`; metadata only: no keys, values,
   error text or raw payloads; binary and meta skipped).
-- **PostgreSQL** (simple + extended query, portals, bind params, row counts, SQLSTATE errors, tx status,
-  multi-statement simple queries coalesced at ReadyForQuery, PortalSuspended).
-- **MySQL/MariaDB** (COM_QUERY, prepared statements incl. PREPARE_OK definition blocks, result sets, errors).
+- **PostgreSQL** (simple + extended query, named portals and bind params, Sync error recovery, returned vs
+  affected rows, SQLSTATE errors, current-cycle tx status, bounded per-statement simple-query results,
+  PortalSuspended).
+- **MySQL/MariaDB** (COM_QUERY, prepared statements incl. PREPARE_OK definition blocks, text and binary rows,
+  chained results with bounded column metadata, returned vs affected rows, SQLSTATE and partial-capture
+  status).
 - **MongoDB** (OP_MSG / OP_QUERY / OP_REPLY, command, collection, database, ok/errmsg).
 - **Kafka** (correlation-id pairing, API key/version, topic, client id; Produce errors per partition,
   consumer-group RPC outcomes and group ids; `decodeState` decoded/partial/unknown — undecoded outcomes get a
@@ -110,15 +116,17 @@ user-visible capability.
   and counted once; waits up to 2 min for at most 8,192 entries, newest kept, without holding the entries);
   paused while on-demand capture is stopped.
 - **REST API**: `/api/entries` (filter, `since`/`until` half-open, cursor pagination, `sort=elapsedMs`),
-  `/api/entry/{id}`, `/api/stats`, `/api/stats/history`, `/api/summary` (group by workload/namespace/
+  `/api/entry/{id}`, `/api/entry/{id}/comparison` (nearest retained HTTP success on the same dst/host/method/
+  path, optional `sameCaller`, differences + same-route coverage), `/api/stats`, `/api/stats/history`, `/api/summary` (group by workload/namespace/
   `http_route`/any field, ranked by `count|errors|errorRate|p95|p50` before `limit`, `minCount`),
   `/api/error-clusters` (namespace-qualified signatures, baseline seen/absent/unknown), `/api/traffic/diff`
-  (two windows or `lookback`, coverage-aware novelty), `/api/timeline`, `/api/graph` (service graph, ranked and bounded),
+  (two windows or `lookback`, coverage-aware novelty), `/api/timeline`, `/api/graph` (service graph, ranked and bounded;
+  `direction=outbound|inbound` around `focus`, `examples=true`, per-edge `protocols`, `focusCandidates`),
   `/api/pcap` (synthesized pcap), `/api/workers`, `/api/fields`, `/api/policies`, `/api/appsec`,
   `/api/namespaces/flows`, capture session endpoints.
 - **WebSocket fan-out** to dashboards with live server-side filters (`MsgFilter`), shared batch bytes per
   distinct filter, slow-client drop accounting. A corrected entry is filtered on its corrected fields: sent
-  again if it matches, named in an `entryRetract` frame if it matched before and no longer does.
+  again if it matches, retracted in the same live batch format if it matched before and no longer does.
 - **Auth**: separate API (read), worker (ingest) and admin (mutations) bearer tokens; WebSocket bearer via
   `Sec-WebSocket-Protocol`; same-origin CORS + `--allow-origin`; **cross-site mutation guard** (Origin /
   Sec-Fetch-Site); loud WARN + Helm NOTES when running unauthenticated; optional TLS (`--tls-cert/--tls-key`).
@@ -130,7 +138,10 @@ user-visible capability.
   batched webhook.
 - **Hubble integration** (`--hubble-relay`, h2c or TLS/mTLS, hand-rolled gRPC): streams Cilium PolicyVerdict +
   Drop events while someone is watching; `/api/policies` joins CNP/CCNP/NetworkPolicy inventory with live
-  allowed/denied/audit counters (incl. implicit default-deny).
+  allowed/denied/audit counters (incl. implicit default-deny); `/api/policy-verdicts` (`policy_verdicts.go`)
+  searches retained verdicts or correlates them with one entry (`entryId`, endpoints ± time, `matchedOn`),
+  attributes drops (`named-policy|default-deny|non-policy`) and reports `matched|no_observed_match|
+  coverage_unknown` from the current stream span (`hubble.connectedSince`).
 - **Self-observability**: `/metrics` (Prometheus text: ingest, buffer, fan-out drops, export, per-worker
   connected/capture_live/drops, enrichment failures), `/healthz`.
 - **CrowdSec AppSec mirror** (`crowdsec.appsec.*`, off by default): asynchronous, bounded, detection-only
@@ -174,20 +185,29 @@ user-visible capability.
 
 ### MCP server (`k8shark mcp`, stdio JSON-RPC, no SDK)
 - Tools: `get_stats`, `list_entries` (bounded JSON pages, `nextCursor`, `sort: newest|slowest`), `get_entry`
-  (`detail: summary|full`), `get_traffic_summary` (ranked), `get_service_graph` (bounded, `totalEdges`),
-  `diff_traffic` (hub-side, coverage-aware), `find_error_clusters` (hub-side, baseline), `get_timeline`
-  (auto-coarsened buckets), `get_workers`, `list_filter_fields`, `list_namespaces`, `list_workloads`, gated
-  `start_pcap`/`export_pcap` (`--allow-capture`, single rolling `latest.pcap`).
+  (`detail: summary|full`), `get_traffic_summary` (ranked), `get_service_graph` (bounded, `totalEdges`, `direction`, `rank_by`,
+  `include_examples`, per-edge protocols, candidates for an ambiguous focus),
+  `diff_traffic` (hub-side, coverage-aware), `find_error_clusters` (hub-side, baseline), `find_policy_verdicts`
+  (Cilium drop evidence, coverage-aware), `compare_http_examples` (failure vs nearest success),
+  `get_namespace_flows` (crossings, `unexpected_only`, bounded edges, explicit `enabled=false`), `get_appsec_status`
+  (mirror counters by action/error kind; `/api/appsec` gained additive `filter`/`mirrored`/`dropped`/`verdicts`/`errors`), `get_timeline`
+  (auto-coarsened buckets), `get_workers`, `get_capture_status` (continuous vs on-demand session state + worker
+  capturing/paused rollup, so "no traffic" is distinguishable from "capture off"), `list_filter_fields` (`prefix`, `include_values`), `list_namespaces`,
+  `list_workloads`, gated `start_pcap`/`export_pcap` (`--allow-capture`, single rolling `latest.pcap`).
+- Prompt `investigate_incident(service, since?, symptom?)` (cheap-first triage order, validated args); resources
+  `k8shark://ifl/quick-reference` (generated from `/api/fields`) and template `k8shark://entry/{id}` (compact
+  record, explicit `expired`). `initialize` advertises tools, prompts and resources.
 - Argument validation (unknown/mistyped args → tool error), structured results for capable clients, logs on
   stderr only. Guide: `docs/mcp.md`.
 
 ### CLI
-- `tap` (Helm install from the embedded chart + port-forward + browser, auto-generates an API token unless
+- `tap` (Helm install from the embedded chart + port-forward + browser, auto-generates separate read, worker and admin tokens unless
   `--no-auth`), `clean`, `proxy`, `console`, `hub`, `worker`, `mcp`, `version`; global `--log-level`,
   `--log-format=text|json`.
 
 ### Deployment & operations
-- **Helm chart** (`helm/k8shark`, embedded in the binary): tokens, TLS, NetworkPolicy, PDB, ServiceMonitor,
+- **Helm chart** (`helm/k8shark`, embedded in the binary): distinct read, worker and admin tokens for authenticated installs,
+  scoped dashboard capture credential, TLS, default-on ingress NetworkPolicies, PDB, ServiceMonitor,
   priority classes, worker grace period, GOMEMLIMIT derived from limits, on-demand capture
   (`capture.onDemand.*` incl. `idleTimeout`), Hubble (`cilium.hubble.*` incl. `alwaysOn`), CrowdSec AppSec
   (`crowdsec.appsec.*`), namespace isolation + alerts (`isolation.*`), export, `logFormat`, images from

@@ -74,11 +74,22 @@ export interface RawView {
   truncated?: boolean;
 }
 
+export type HTTPBodyState = "complete" | "truncated-preview" | "incomplete" | "open";
+
 export interface HTTPDetail {
   version?: string;
   query?: Record<string, string>;
   contentType?: string;
   ttfbMs?: number;
+  timingSource?: "capture" | "parser" | "demo";
+  uploadMs?: number;
+  finalTtfbMs?: number;
+  downloadMs?: number;
+  uploadOverlapMs?: number;
+  bodyState?: HTTPBodyState;
+  observedBytes?: number;
+  transferEncoding?: string[];
+  trailers?: Record<string, string>;
 }
 
 export interface DNSQuestion {
@@ -144,6 +155,7 @@ export interface PGError {
 }
 
 export interface PGDetail {
+  operation?: string;
   statementName?: string;
   portal?: string;
   params?: string[];
@@ -151,12 +163,29 @@ export interface PGDetail {
   tag?: string;
   error?: PGError;
   txStatus?: string;
+  rowsAffected?: number;
+  resultCount?: number;
+  results?: { tag?: string; rowsReturned?: number; rowsAffected?: number; sqlstate?: string }[];
 }
 
 export interface MySQLDetail {
   command?: string;
   errorCode?: number;
   errorMessage?: string;
+  sqlstate?: string;
+  resultState?: "complete" | "partial" | "error";
+  resultCount?: number;
+  rowsReturned?: number;
+  rowsAffected?: number;
+  results?: MySQLResult[];
+}
+
+export interface MySQLResult {
+  kind: "rows" | "ok" | "error";
+  rowsReturned?: number;
+  rowsAffected?: number;
+  columnCount?: number;
+  columns?: { name: string; type: string }[];
 }
 
 export interface MongoDetail {
@@ -234,6 +263,7 @@ export interface Entry {
   protocol: Protocol;
   timestamp: string;
   elapsedMs: number;
+  httpStreamRevision?: boolean;
   node: string;
   nodeIp?: string;
   src: Endpoint;
@@ -257,7 +287,7 @@ export interface Entry {
   rev?: number;
 }
 
-// One revision of an entry, as named by an "entryRetract" frame.
+// One revision of an entry referenced by a live batch retraction.
 export interface EntryRef {
   id: string;
   seq?: number;
@@ -343,14 +373,15 @@ export interface WorkerInfo {
 }
 
 export interface Envelope {
-  type: "entry" | "entryBatch" | "entryRetract" | "stats" | "hello" | "filter" | "filterError";
-  // entryRetract: a correction made these stop matching this socket's filter.
+  type: "entry" | "entryBatch" | "stats" | "hello" | "filter" | "filterError";
+  // entryBatch: a correction made these stop matching this socket's filter.
   retracted?: EntryRef[];
   entry?: Entry;
   // entryBatch: several entries in one frame, oldest first — semantically the
   // same as that many "entry" frames in order (the hub coalesces the live
   // feed and history replay to cut frame count).
   entries?: Entry[];
+  removedIds?: string[];
   stats?: Stats;
   filter?: string;
   error?: string;

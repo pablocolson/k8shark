@@ -18,7 +18,7 @@ spec:
         {{- with .Values.front.extraLabels }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
-      {{- with .Values.front.podAnnotations }}
+      {{- with (mergeOverwrite (deepCopy .Values.front.podAnnotations) (include "k8shark.tokenAnnotations" . | fromYaml)) }}
       annotations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
@@ -67,6 +67,13 @@ spec:
             {{- else }}
             - name: HUB_TOKEN
               value: ""
+            {{- end }}
+            {{- if or .Values.hub.apiToken .Values.hub.adminToken }}
+            - name: HUB_CAPTURE_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: k8shark-api-token
+                  key: capture-token
             {{- end }}
           ports:
             - name: http

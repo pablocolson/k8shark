@@ -239,7 +239,11 @@ func (p *pipeline) consumeSniffedID(c connID, r io.Reader, isRequest bool) {
 }
 
 func (p *pipeline) consumeSniffed(c connID, r io.Reader, isRequest, incomingTLS bool) {
-	br := bufio.NewReader(r)
+	wire := tcpHTTPWireReader(r)
+	if wire != nil {
+		r = wire
+	}
+	br := bufio.NewReaderSize(r, httpReadBuffer)
 	proto, req := sniffTLS(br, isRequest)
 	switch proto {
 	case api.ProtocolPostgres:
@@ -257,7 +261,7 @@ func (p *pipeline) consumeSniffed(c connID, r io.Reader, isRequest, incomingTLS 
 		// HTTP self-detects request vs. response from its own first bytes
 		// (consumeHTTPID's "HTTP/" peek), and cleanly discards anything it
 		// can't parse — so it is also the safe fallback for unrecognized data.
-		p.consumeHTTPID(c, br)
+		p.consumeHTTPWithTiming(c, br, wire, br)
 	}
 }
 

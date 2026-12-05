@@ -144,6 +144,9 @@ var fieldCatalog = []FieldSpec{
 	// query/sql field; these add the protocol-specific extras.
 	{Name: "mysql.command", Type: FieldTypeEnum, Operators: opsEnum, TrackValues: true},
 	{Name: "mysql.error", Type: FieldTypeNumber, Operators: opsNumber, TrackValues: true},
+	{Name: "mysql.sqlstate", Type: FieldTypeString, Operators: opsString, TrackValues: true},
+	{Name: "mysql.resultState", Type: FieldTypeEnum, Operators: opsEnum, TrackValues: true,
+		EnumValues: []string{"complete", "partial", "error"}},
 	{Name: "mongo.collection", Type: FieldTypeString, Operators: opsString, TrackValues: true},
 	{Name: "mongo.command", Type: FieldTypeEnum, Operators: opsEnum, TrackValues: true},
 
@@ -198,6 +201,10 @@ var fieldCatalog = []FieldSpec{
 	{Name: "response.size", Type: FieldTypeNumber, Operators: opsNumber, TrackValues: false},
 	{Name: "postgres.rowcount", Type: FieldTypeNumber, Operators: opsNumber, TrackValues: false},
 	{Name: "http.ttfbms", Type: FieldTypeNumber, Operators: opsNumber, TrackValues: false},
+	{Name: "http.uploadms", Type: FieldTypeNumber, Operators: opsNumber, TrackValues: false},
+	{Name: "http.finalttfbms", Type: FieldTypeNumber, Operators: opsNumber, TrackValues: false},
+	{Name: "http.downloadms", Type: FieldTypeNumber, Operators: opsNumber, TrackValues: false},
+	{Name: "http.response.bodystate", Type: FieldTypeString, Operators: opsString, TrackValues: true},
 
 	// Remaining L4Info fields (previously view-only in the detail L4 tab).
 	{Name: "l4.srcmac", Type: FieldTypeString, Operators: opsString, TrackValues: false},
@@ -312,7 +319,7 @@ var facetGates = []facetGate{
 	{func(e *api.Entry) bool { return e.Request.Postgres != nil }, []string{"postgres.statement", "postgres.portal"}},
 	{func(e *api.Entry) bool { return e.Response.Postgres != nil }, []string{"postgres.error", "postgres.txstatus"}},
 	{func(e *api.Entry) bool { return e.Request.MySQL != nil }, []string{"mysql.command"}},
-	{func(e *api.Entry) bool { return e.Response.MySQL != nil }, []string{"mysql.error"}},
+	{func(e *api.Entry) bool { return e.Response.MySQL != nil }, []string{"mysql.error", "mysql.sqlstate", "mysql.resultState"}},
 	{func(e *api.Entry) bool { return e.Request.Mongo != nil }, []string{"mongo.collection", "mongo.command"}},
 	{func(e *api.Entry) bool { return e.Request.Kafka != nil }, []string{"kafka.topic", "kafka.apikey", "kafka.groupId"}},
 	{func(e *api.Entry) bool { return e.Response.Kafka != nil }, []string{"kafka.errorCode"}},
@@ -438,6 +445,12 @@ func (f *facetIndex) observe(e *api.Entry) {
 	for name := range e.Response.Headers {
 		f.responseHeaderNames.increment(name)
 	}
+}
+
+func (f *facetIndex) observeHTTPBodyState(state api.HTTPBodyState) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.fields["http.response.bodystate"].increment(string(state))
 }
 
 // headerFieldNames returns the observed request/response header keys

@@ -36,7 +36,10 @@ const serverInstructions = "Start with get_stats or get_traffic_summary for the 
 	"you're looking for, and get_entry for a single entry (use detail=full for headers and bodies). " +
 	"find_error_clusters and diff_traffic answer \"what's failing\" and \"what changed\" directly, without " +
 	"needing to page through entries yourself; get_service_graph maps who calls whom when you need the " +
-	"dependency chain around a service."
+	"dependency chain around a service (direction=inbound/outbound). Call get_capture_status before reading an " +
+	"empty result as \"nothing happened\". compare_http_examples diffs a failure against a nearby success; " +
+	"find_policy_verdicts checks Cilium drops and says when its coverage is unknown. The investigate_incident " +
+	"prompt gives a full triage order."
 
 // Server exposes the hub REST API to an AI agent over MCP/stdio.
 type Server struct {
@@ -124,6 +127,13 @@ func (s *Server) ServeStdio(ctx context.Context) error {
 	return s.serve(ctx, os.Stdin, os.Stdout)
 }
 
+const (
+	maxStdinLineBytes   = 1 << 20
+	maxHubResponseBytes = 16 << 20
+	maxPcapResponse     = 64 << 20
+	maxHubErrorBytes    = 64 << 10
+)
+
 // serve is ServeStdio over injectable streams (tested with in-memory pipes).
 // Each request is dispatched on its own goroutine, so a slow tools/call (the
 // hub HTTP timeout is 10s) can't block a concurrent ping or another call —
@@ -133,7 +143,8 @@ func (s *Server) ServeStdio(ctx context.Context) error {
 func (s *Server) serve(ctx context.Context, in io.Reader, out io.Writer) error {
 	s.log.Info("mcp server starting", "hub", s.hubURL, "allowCapture", s.allowCapture, "tools", len(s.tools))
 
-	reader := bufio.NewReader(in)
+	scanner := bufio.NewScanner(in)
+	scanner.Buffer(make([]byte, 4096), maxStdinLineBytes)
 	enc := json.NewEncoder(out)
 	var wmu sync.Mutex
 	write := func(resp rpcResponse) {
@@ -147,24 +158,17 @@ func (s *Server) serve(ctx context.Context, in io.Reader, out io.Writer) error {
 	// Read input on a goroutine so the loop can still observe ctx cancellation
 	// while a read is blocked.
 	lines := make(chan string)
+	readErr := make(chan error, 1)
 	go func() {
 		defer close(lines)
-		for {
-			line, err := reader.ReadString('\n')
-			if line != "" {
-				select {
-				case lines <- line:
-				case <-ctx.Done():
-					return
-				}
-			}
-			if err != nil {
-				if err != io.EOF {
-					s.log.Error("reading stdin", "err", err)
-				}
+		for scanner.Scan() {
+			select {
+			case lines <- scanner.Text():
+			case <-ctx.Done():
 				return
 			}
 		}
+		readErr <- scanner.Err()
 	}()
 
 	var wg sync.WaitGroup
@@ -176,6 +180,9 @@ func (s *Server) serve(ctx context.Context, in io.Reader, out io.Writer) error {
 			return nil
 		case line, ok := <-lines:
 			if !ok {
+				if err := <-readErr; err != nil {
+					return fmt.Errorf("reading MCP stdin (max line %d bytes): %w", maxStdinLineBytes, err)
+				}
 				s.log.Info("stdin closed, exiting")
 				return nil
 			}
@@ -232,7 +239,7 @@ func (s *Server) dispatch(ctx context.Context, req rpcRequest) rpcResponse {
 		s.structured.Store(protocolVersion >= "2025-06-18")
 		return s.ok(req.ID, map[string]any{
 			"protocolVersion": protocolVersion,
-			"capabilities":    map[string]any{"tools": map[string]any{}},
+			"capabilities":    map[string]any{"tools": map[string]any{}, "prompts": map[string]any{}, "resources": map[string]any{}},
 			"serverInfo":      map[string]any{"name": config.Name, "version": config.Ver()},
 			"instructions":    serverInstructions,
 		})
@@ -242,6 +249,24 @@ func (s *Server) dispatch(ctx context.Context, req rpcRequest) rpcResponse {
 		return s.ok(req.ID, map[string]any{"tools": s.toolDefs()})
 	case "tools/call":
 		return s.callTool(ctx, req)
+	case "prompts/list":
+		return s.ok(req.ID, map[string]any{"prompts": prompts})
+	case "prompts/get":
+		result, rerr := s.getPrompt(req.Params)
+		if rerr != nil {
+			return s.fail(req.ID, rerr.Code, rerr.Message)
+		}
+		return s.ok(req.ID, result)
+	case "resources/list":
+		return s.ok(req.ID, resourceList())
+	case "resources/templates/list":
+		return s.ok(req.ID, resourceTemplateList())
+	case "resources/read":
+		result, rerr := s.readResource(ctx, req.Params)
+		if rerr != nil {
+			return s.fail(req.ID, rerr.Code, rerr.Message)
+		}
+		return s.ok(req.ID, result)
 	default:
 		return s.fail(req.ID, -32601, "method not found")
 	}
@@ -482,11 +507,12 @@ func (s *Server) registerTools() {
 		{
 			name: "get_service_graph",
 			description: "Get the service dependency graph from buffered traffic: one directed src→dst edge per " +
-				"workload pair (falling back to pod/service name, then IP) with call count, error/warning counts and " +
-				"latency percentiles (p50/p95/max), busiest edges first. totalEdges counts all matching edges before " +
-				"the limit; truncated is true if only the busiest subset is returned. Use it to walk the call chain around an " +
-				"incident — who calls the failing service, and what does it call downstream — before assigning blame " +
-				"to a single hop. Pass focus to restrict to edges touching one service.",
+				"workload pair (falling back to pod/service name, then IP) with call count, error/warning counts, " +
+				"per-protocol counts and latency percentiles (p50/p95/max), ranked by rank_by. totalEdges counts all " +
+				"matching edges before the limit; truncated is true if only a subset is returned. Use it to walk the call " +
+				"chain around an incident before assigning blame to a single hop: focus on a service, then direction=" +
+				"inbound for its callers or outbound for its dependencies. If an unqualified focus names several " +
+				"services, the result lists candidates instead of edges.",
 			inputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -503,6 +529,9 @@ func (s *Server) registerTools() {
 							"against its workload, pod/service name, or namespace-qualified label (e.g. \"checkout\" " +
 							"or \"shop/checkout\").",
 					},
+					"direction":        map[string]any{"type": "string", "enum": []string{"both", "outbound", "inbound"}, "description": "With focus: edges leaving it (outbound), entering it (inbound) or both (default)."},
+					"rank_by":          map[string]any{"type": "string", "enum": []string{"volume", "errors", "p95"}, "description": "Edge ranking before the limit (default volume)."},
+					"include_examples": map[string]any{"type": "boolean", "description": "Add one exampleId per edge (newest error, else newest entry)."},
 				},
 			},
 			handler: s.handleGetServiceGraph,
@@ -558,6 +587,68 @@ func (s *Server) registerTools() {
 			handler: s.handleFindErrorClusters,
 		},
 		{
+			name: "find_policy_verdicts",
+			description: "Search retained Cilium/Hubble verdicts (FORWARDED, DROPPED, AUDIT), or pass entry_id to find " +
+				"verdicts whose endpoints and time match that entry (±2m unless since/until given; matchedOn lists the " +
+				"agreeing fields). decidedBy separates named-policy, default-deny and non-policy drops. " +
+				"coverage.result is matched, no_observed_match, or coverage_unknown (Hubble off, disconnected, idle or " +
+				"window not collected) — never read coverage_unknown as \"not dropped\".",
+			inputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"entry_id": map[string]any{"type": "string", "description": "Captured entry to correlate verdicts with."},
+					"filter":   map[string]any{"type": "string", "description": "Extra IFL filter on verdict entries (e.g. `policy.name == \"shop/deny\"`)."},
+					"since":    sinceProp,
+					"until":    untilProp,
+					"verdict":  map[string]any{"type": "string", "enum": []string{"FORWARDED", "DROPPED", "AUDIT", "ERROR"}, "description": "Only this verdict."},
+					"limit":    map[string]any{"type": "integer", "description": "Maximum matches (default 20, clamped to 1..200)."},
+				},
+			},
+			handler: s.handleFindPolicyVerdicts,
+		},
+		{
+			name: "compare_http_examples",
+			description: "Pair a failing HTTP entry with the nearest retained successful call to the same destination, " +
+				"host, method and path (query ignored), and list what differs (query, caller, status, latency, header " +
+				"names). success is null with a reason when none exists; coverage counts same-route successes/failures.",
+			inputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"failure_id":  map[string]any{"type": "string", "description": "ID of the failing HTTP entry."},
+					"since":       sinceProp,
+					"until":       untilProp,
+					"same_caller": map[string]any{"type": "boolean", "description": "Only compare against calls from the same source workload (default false)."},
+				},
+				"required": []string{"failure_id"},
+			},
+			handler: s.handleCompareHTTPExamples,
+		},
+		{
+			name: "get_namespace_flows",
+			description: "Namespace-to-namespace crossings classified by the hub: per edge via (direct|ingress), " +
+				"expected or unexpected against the allow-list, evidence signals, protocol counts, Cilium " +
+				"forwarded/dropped/audit counts and example IDs, unexpected edges first, plus coverage. " +
+				"Says enabled=false when isolation analysis is off.",
+			inputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"filter":          map[string]any{"type": "string", "description": filterDesc},
+					"since":           sinceProp,
+					"until":           untilProp,
+					"unexpected_only": map[string]any{"type": "boolean", "description": "Only crossings outside the allow-list."},
+					"limit":           map[string]any{"type": "integer", "description": "Maximum edges (default 50, clamped to 1..500)."},
+				},
+			},
+			handler: s.handleGetNamespaceFlows,
+		},
+		{
+			name: "get_appsec_status",
+			description: "CrowdSec AppSec mirror status: enabled, endpoint, filter, mirrored/dropped counts, verdicts by " +
+				"action, errors by kind and last error. Verdicts are detection-only; filter entries with appsec.action.",
+			inputSchema: noArgs(),
+			handler:     s.handleGetAppSecStatus,
+		},
+		{
 			name: "get_timeline",
 			description: "Bucket matching traffic into a fixed-step time series (entries, errors, warnings per bucket, " +
 				"zero-filled). The hub increases the bucket width for long ranges and reports the effective bucketSeconds.",
@@ -584,11 +675,25 @@ func (s *Server) registerTools() {
 			handler:     s.handleGetWorkers,
 		},
 		{
-			name: "list_filter_fields",
-			description: "List every IFL filter field with its type, operators and most-seen values — call this before " +
-				"writing non-trivial filters.",
+			name: "get_capture_status",
+			description: "Report whether traffic is being captured right now: mode (continuous or on-demand), " +
+				"session state, expiry, worker readiness and a connected/capturing/paused worker rollup. Check it " +
+				"before concluding that missing traffic means nothing happened.",
 			inputSchema: noArgs(),
-			handler:     s.handleListFilterFields,
+			handler:     s.handleGetCaptureStatus,
+		},
+		{
+			name: "list_filter_fields",
+			description: "List IFL filter fields with type, operators and most-seen values — call this before " +
+				"writing non-trivial filters. Narrow with prefix (e.g. \"dns.\") and skip values for a cheaper listing.",
+			inputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"prefix":         map[string]any{"type": "string", "description": "Only fields whose name starts with this."},
+					"include_values": map[string]any{"type": "boolean", "description": "Include up to 8 observed values per field (default true)."},
+				},
+			},
+			handler: s.handleListFilterFields,
 		},
 		{
 			name:        "list_namespaces",
@@ -624,6 +729,7 @@ func (s *Server) registerTools() {
 					"until":  untilProp,
 					"limit": map[string]any{
 						"type":        "integer",
+						"minimum":     1,
 						"description": "Maximum entries to include (default: the whole buffer, newest kept).",
 					},
 				},
@@ -726,10 +832,39 @@ func (s *Server) handleGetServiceGraph(ctx context.Context, args map[string]any)
 		q.Set("filter", f)
 	}
 	setTimeArgs(q, args)
-	if f := argString(args, "focus"); f != "" {
-		q.Set("focus", f)
+	focus := argString(args, "focus")
+	if focus != "" {
+		q.Set("focus", focus)
 	}
-	return s.getPretty(ctx, "/api/graph?"+q.Encode(), "graph")
+	if d := argString(args, "direction"); d != "" && d != "both" {
+		if focus == "" {
+			return "", fmt.Errorf("direction %s requires focus", d)
+		}
+		q.Set("direction", d)
+	}
+	if r := argString(args, "rank_by"); r != "" {
+		q.Set("rank", r)
+	}
+	if v, ok := args["include_examples"].(bool); ok && v {
+		q.Set("examples", "true")
+	}
+	var graph map[string]any
+	if err := s.getJSON(ctx, "/api/graph?"+q.Encode(), &graph); err != nil {
+		return "", err
+	}
+	// An unqualified name matching several nodes (e.g. "api" in two
+	// namespaces) would merge unrelated services: return the candidates.
+	if cands, ok := graph["focusCandidates"].([]any); ok && len(cands) > 1 && !strings.Contains(focus, "/") {
+		return marshalPretty(map[string]any{
+			"edges":      []any{},
+			"ambiguous":  true,
+			"focus":      focus,
+			"candidates": cands,
+			"hint":       "focus matches several services; call again with one candidate label as focus",
+		}, "graph")
+	}
+	delete(graph, "focusCandidates")
+	return marshalPretty(graph, "graph")
 }
 
 // handleTimeline proxies /api/timeline: zero-filled per-bucket entry/error
@@ -758,30 +893,27 @@ func (s *Server) handleGetWorkers(ctx context.Context, _ map[string]any) (string
 
 // handleListFilterFields renders the hub's field catalog, truncating each
 // field's observed values so the result stays compact.
-func (s *Server) handleListFilterFields(ctx context.Context, _ map[string]any) (string, error) {
-	var catalog struct {
-		Fields []struct {
-			Name      string   `json:"name"`
-			Type      string   `json:"type"`
-			Operators []string `json:"operators"`
-			Values    []struct {
-				Value string `json:"value"`
-				Count int64  `json:"count"`
-			} `json:"values"`
-		} `json:"fields"`
-	}
-	if err := s.getJSON(ctx, "/api/fields", &catalog); err != nil {
+func (s *Server) handleListFilterFields(ctx context.Context, args map[string]any) (string, error) {
+	fields, err := s.fieldCatalog(ctx)
+	if err != nil {
 		return "", err
 	}
-	const maxValues = 8
+	prefix := argString(args, "prefix")
+	maxValues := 8
+	if v, ok := args["include_values"].(bool); ok && !v {
+		maxValues = 0
+	}
 	type field struct {
 		Name      string   `json:"name"`
 		Type      string   `json:"type"`
 		Operators []string `json:"operators"`
 		Values    []string `json:"values,omitempty"`
 	}
-	out := make([]field, 0, len(catalog.Fields))
-	for _, f := range catalog.Fields {
+	out := make([]field, 0, len(fields))
+	for _, f := range fields {
+		if !strings.HasPrefix(f.Name, prefix) {
+			continue
+		}
 		vals := make([]string, 0, min(len(f.Values), maxValues))
 		for _, v := range f.Values[:min(len(f.Values), maxValues)] {
 			vals = append(vals, v.Value)
@@ -879,9 +1011,22 @@ func (s *Server) get(ctx context.Context, path string) ([]byte, int, error) {
 		return nil, 0, fmt.Errorf("cannot reach hub at %s: %w — is it running / port-forwarded?", s.hubURL, err)
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
+	limit := int64(maxHubResponseBytes)
+	switch {
+	case resp.StatusCode != http.StatusOK:
+		limit = maxHubErrorBytes
+	case req.URL.Path == "/api/pcap":
+		limit = maxPcapResponse
+	}
+	if resp.ContentLength > limit {
+		return nil, resp.StatusCode, fmt.Errorf("hub response exceeds %d bytes; narrow the request", limit)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
 		return nil, resp.StatusCode, fmt.Errorf("reading hub response: %w", err)
+	}
+	if int64(len(body)) > limit {
+		return nil, resp.StatusCode, fmt.Errorf("hub response exceeds %d bytes; narrow the request", limit)
 	}
 	return body, resp.StatusCode, nil
 }
@@ -899,6 +1044,16 @@ func (s *Server) getJSON(ctx context.Context, path string, out any) error {
 		return fmt.Errorf("decoding hub response: %w", err)
 	}
 	return nil
+}
+
+// prettyJSON re-indents a hub JSON body for tools that check the status
+// code themselves before relaying.
+func prettyJSON(body []byte, what string) (string, error) {
+	var v any
+	if err := json.Unmarshal(body, &v); err != nil {
+		return "", fmt.Errorf("decoding hub response: %w", err)
+	}
+	return marshalPretty(v, what)
 }
 
 // getPretty GETs path and re-renders the JSON body indented, for tools that

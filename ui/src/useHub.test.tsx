@@ -187,16 +187,22 @@ describe("useHub background-tab flush", () => {
     flush();
     expect(rows()).toEqual(["c/0", "b/1", "a/0"]);
 
-    act(() => ws.emit({ type: "entryRetract", retracted: [{ id: "b", seq: 2, rev: 2 }] }));
+    act(() => ws.emit({ type: "entryBatch", retracted: [{ id: "b", seq: 2, rev: 2 }], removedIds: ["b"] }));
     expect(rows()).toEqual(["c/0", "a/0"]);
 
     // Retraction also reaches an entry still waiting for its flush.
-    act(() => {
-      ws.emit({ type: "entry", entry: at("d", 4) });
-      ws.emit({ type: "entryRetract", retracted: [{ id: "d", seq: 4, rev: 1 }] });
-    });
+    act(() => ws.emit({
+      type: "entryBatch",
+      entries: [at("d", 4), at("c", 3, 2)],
+      retracted: [{ id: "d", seq: 4, rev: 1 }, { id: "c", seq: 3, rev: 1 }],
+      removedIds: ["d", "c"],
+    }));
     flush();
-    expect(rows()).toEqual(["c/0", "a/0"]);
+    expect(rows()).toEqual(["c/2", "a/0"]);
+
+    act(() => ws.emit({ type: "entryBatch", removedIds: ["c"] }));
+    flush();
+    expect(rows()).toEqual(["a/0"]);
 
     act(() => latest?.clear());
     act(() => ws.emit({ type: "entryBatch", entries: [at("a", 1, 1), at("e", 5)] }));
@@ -310,6 +316,15 @@ describe("useHub flush updater", () => {
     expect(flushUpdater([corrected], 2)([first, original])).toEqual([first, corrected]);
     expect(flushUpdater([original], 2)([first, corrected])).toEqual([first, corrected]);
     expect(flushUpdater([corrected, original], 2)([])).toEqual([corrected]);
+  });
+
+  it("replaces a completed HTTP stream in place or removes it from an open-only view", () => {
+    const open = fakeEntry("stream");
+    const final = { ...open, httpStreamRevision: true, elapsedMs: 1200 };
+    const another = fakeEntry("another");
+    expect(flushUpdater([final, open], 5)([another, open])).toEqual([another, final]);
+    expect(flushUpdater([open], 5)([another, final])).toEqual([another, final]);
+    expect(flushUpdater([open], 5, new Set([open.id]))([another, open])).toEqual([another]);
   });
 });
 

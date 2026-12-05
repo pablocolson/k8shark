@@ -77,6 +77,113 @@ func httpEntry(id string) *api.Entry {
 	}
 }
 
+func TestE2EHTTPStreamCompletionReplacesRowAndUpdatesLiveFilters(t *testing.T) {
+	s := New(discardLogger(), Options{})
+	ts := httptest.NewServer(s.handler())
+	defer ts.Close()
+	worker := dialWS(t, wsURL(ts.URL, "/ws/worker"), nil)
+	defer worker.Close()
+	all := dialWS(t, wsURL(ts.URL, "/ws"), nil)
+	defer all.Close()
+	openOnly := dialWS(t, wsURL(ts.URL, "/ws?filter="+url.QueryEscape(`http.response.bodyState == open`)), nil)
+	defer openOnly.Close()
+
+	readBatch := func(conn *websocket.Conn) api.Envelope {
+		t.Helper()
+		for {
+			env := readEnvelope(t, conn)
+			if env.Type == api.MsgEntryBatch {
+				return env
+			}
+		}
+	}
+	writeEnvelope(t, worker, api.Envelope{Type: api.MsgHello, Hello: &api.Hello{Node: "node-a"}})
+	open := httpEntry("stream")
+	open.Node, open.StatusCode = "node-a", 200
+	open.Response.HTTP = &api.HTTPDetail{BodyState: api.HTTPBodyOpen, ObservedBytes: new(int64(0))}
+	writeEnvelope(t, worker, api.Envelope{Type: api.MsgEntry, Entry: open})
+	original := readBatch(all).Entries
+	filtered := readBatch(openOnly).Entries
+	if len(original) != 1 || len(filtered) != 1 || !original[0].HTTPResponseOpen() || filtered[0].ID != open.ID {
+		t.Fatalf("want the open row in both feeds, got %+v and %+v", original, filtered)
+	}
+	final := *open
+	final.ElapsedMs = 1234
+	final.Response.Body = "event captured"
+	final.Response.HTTP = &api.HTTPDetail{BodyState: api.HTTPBodyComplete, ObservedBytes: new(int64(14))}
+	writeEnvelope(t, worker, api.Envelope{Type: api.MsgEntryBatch, HTTPUpdates: []*api.Entry{&final, &final}})
+	updated := readBatch(all).Entries
+	if len(updated) != 1 || updated[0].ID != open.ID || updated[0].Seq != original[0].Seq ||
+		updated[0].Rev != 1 || updated[0].HTTPResponseOpen() || !updated[0].HTTPStreamRevision || updated[0].ElapsedMs != 1234 {
+		t.Fatalf("want one same-sequence correction, got %+v", updated)
+	}
+	ref := api.EntryRef{ID: open.ID, Seq: original[0].Seq, Rev: 1}
+	if batch := readBatch(openOnly); len(batch.Entries) != 0 || len(batch.RemovedIDs) != 1 ||
+		batch.RemovedIDs[0] != open.ID || len(batch.Retracted) != 1 || batch.Retracted[0] != ref {
+		t.Fatalf("open-only subscriber should remove the completed entry, got %+v", batch)
+	}
+	readAPI := func(path string, value any) {
+		t.Helper()
+		res, err := ts.Client().Get(ts.URL + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		if err := json.NewDecoder(res.Body).Decode(value); err != nil {
+			t.Fatalf("%s: %v", path, err)
+		}
+	}
+	var stats api.Stats
+	readAPI("/api/stats", &stats)
+	if stats.TotalEntries != 1 {
+		t.Errorf("stream was counted %d times in stats", stats.TotalEntries)
+	}
+	var summary summaryResponse
+	readAPI("/api/summary?groupBy=protocol", &summary)
+	if len(summary.Groups) != 1 || summary.Groups[0].Count != 1 {
+		t.Errorf("want one call in summary, got %+v", summary.Groups)
+	}
+	var entries []api.Entry
+	readAPI("/api/entries?filter="+url.QueryEscape(`http.response.bodyState == complete`), &entries)
+	if len(entries) != 1 || entries[0].Response.Body != final.Response.Body {
+		t.Errorf("REST needs the final body only: %+v", entries)
+	}
+}
+
+func TestWorkerHandshakeRejectsInvalidSequence(t *testing.T) {
+	tests := map[string][]api.Envelope{
+		"missing node":       {{Type: api.MsgHello, Hello: &api.Hello{}}},
+		"entry before hello": {{Type: api.MsgEntry, Entry: httpEntry("fixture")}},
+		"stats before hello": {{Type: api.MsgWorkerStats, WorkerStats: &api.WorkerStats{Node: "node-a"}}},
+		"repeated hello": {
+			{Type: api.MsgHello, Hello: &api.Hello{Node: "node-a"}},
+			{Type: api.MsgHello, Hello: &api.Hello{Node: "node-a"}},
+		},
+	}
+	for name, frames := range tests {
+		t.Run(name, func(t *testing.T) {
+			s := New(discardLogger(), Options{})
+			ts := httptest.NewServer(s.handler())
+			defer ts.Close()
+			c := dialWS(t, wsURL(ts.URL, "/ws/worker"), nil)
+			defer c.Close()
+			for _, frame := range frames {
+				writeEnvelope(t, c, frame)
+			}
+			_ = c.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+			if _, _, err := c.ReadMessage(); !websocket.IsCloseError(err, websocket.ClosePolicyViolation) {
+				t.Fatalf("read = %v, want WebSocket policy violation", err)
+			}
+			waitFor(t, func() bool { return atomic.LoadInt32(&s.workerCount) == 0 }, "worker handler to unregister")
+			for _, row := range s.workerSnapshot() {
+				if row.Connected {
+					t.Errorf("worker %q still connected after rejection", row.Node)
+				}
+			}
+		})
+	}
+}
+
 func TestWorkerReconnectKeepsReplacementConnected(t *testing.T) {
 	s := New(discardLogger(), Options{})
 	ts := httptest.NewServer(s.handler())

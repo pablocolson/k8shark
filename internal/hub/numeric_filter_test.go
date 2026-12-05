@@ -53,6 +53,7 @@ func TestNumericPredicatesMatchLegacyGetters(t *testing.T) {
 	for _, f := range fieldCatalog {
 		fields = append(fields, f.Name)
 	}
+
 	fixtures := []*api.Entry{{}, numericFixture(false), numericFixture(true)}
 	for _, field := range fields {
 		if numericFieldGetter(field) == nil || fieldGetter(field) == nil {
@@ -83,5 +84,23 @@ func TestNumericPredicatesMatchLegacyGetters(t *testing.T) {
 		if err != nil || !pred(e) {
 			t.Fatalf("numeric string fallback %s: %v", field, err)
 		}
+	}
+}
+
+func TestHTTPTimingFilterDistinguishesZeroFromMissing(t *testing.T) {
+	e := &api.Entry{
+		Request:  api.Payload{HTTP: &api.HTTPDetail{UploadMs: new(int64(20))}},
+		Response: api.Payload{HTTP: &api.HTTPDetail{FinalTTFBMs: new(int64(0)), DownloadMs: new(int64(50))}},
+	}
+	pred, err := CompileFilter("http.uploadMs < 25 and http.finalTtfbMs == 0 and http.downloadMs >= 50")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !pred(e) {
+		t.Fatal("expected a recorded zero wait and matching upload/download")
+	}
+	e.Response.HTTP.FinalTTFBMs = nil
+	if pred(e) {
+		t.Fatal("missing wait must not match a recorded zero")
 	}
 }

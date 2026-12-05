@@ -2,13 +2,16 @@ package hub
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -130,6 +133,60 @@ func TestHandleEntriesBeforeSeq(t *testing.T) {
 	}
 	if len(got) != 0 {
 		t.Errorf("before_seq=0 = %+v, want [] (past the start of the stream)", got)
+	}
+}
+
+func TestTimeQueryRejectsUnserializableUnixSeconds(t *testing.T) {
+	s := New(discardLogger(), Options{})
+	for _, path := range []string{
+		"/api/entries?since=-62167219201",
+		"/api/timeline?until=253402300800",
+		"/api/traffic/diff?baselineSince=0&baselineUntil=1&currentSince=1&currentUntil=253402300800",
+	} {
+		rec := httptest.NewRecorder()
+		s.handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("%s = %d, want 400", path, rec.Code)
+		}
+	}
+}
+
+func TestPolicyInventoryKeepsLastCompleteSnapshot(t *testing.T) {
+	var fail atomic.Bool
+	kube := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/networkpolicies"):
+			if fail.Load() {
+				http.Error(w, "unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			_, _ = io.WriteString(w, `{"items":[{"metadata":{"name":"keep","namespace":"shop"}}]}`)
+		default:
+			_, _ = io.WriteString(w, `{"items":[]}`)
+		}
+	}))
+	defer kube.Close()
+	s := New(discardLogger(), Options{})
+	s.policies.resolve = &resolver{api: kube.URL, client: kube.Client(), log: discardLogger()}
+	get := func(canceled bool) (int, string) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "/api/policies", nil)
+		if canceled {
+			ctx, cancel := context.WithCancel(req.Context())
+			cancel()
+			req = req.WithContext(ctx)
+		}
+		rec := httptest.NewRecorder()
+		s.handler().ServeHTTP(rec, req)
+		return rec.Code, rec.Body.String()
+	}
+	if code, body := get(true); code != http.StatusOK || !strings.Contains(body, `"name":"keep"`) {
+		t.Errorf("canceled client prevented refresh: %d %s", code, body)
+	}
+	s.policies.invAt = time.Time{}
+	fail.Store(true)
+	if code, body := get(false); code != http.StatusOK || !strings.Contains(body, `"name":"keep"`) || !strings.Contains(body, `"inventoryError"`) {
+		t.Errorf("failed refresh must serve last complete inventory with error: %d %s", code, body)
 	}
 }
 
@@ -294,6 +351,36 @@ func TestFlushBroadcastGroupsByFilter(t *testing.T) {
 	}
 	if reflect.ValueOf(fr).Pointer() == reflect.ValueOf(fa).Pointer() {
 		t.Error("clients with different filters must not share a frame")
+	}
+}
+
+func TestFlushBroadcastKeepsEntryThatMatchesAgainInSameBatch(t *testing.T) {
+	s := New(discardLogger(), Options{})
+	c := &frontClient{
+		send: make(chan []byte, 1),
+		pred: func(e *api.Entry) bool { return e.Status == "success" },
+	}
+	s.frontClients[c] = struct{}{}
+	original := &api.Entry{ID: "entry", Seq: 1, Status: "success"}
+	excluded := &api.Entry{ID: "entry", Seq: 1, Rev: 1, Status: "error"}
+	matching := &api.Entry{ID: "entry", Seq: 1, Rev: 2, Status: "success"}
+	raw, err := json.Marshal(matching)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.pending = []pendingEntry{{entry: excluded, prev: original}, {entry: matching, raw: raw, prev: excluded}}
+	s.flushBroadcast()
+	select {
+	case frame := <-c.send:
+		var got api.Envelope
+		if err := json.Unmarshal(frame, &got); err != nil {
+			t.Fatal(err)
+		}
+		if len(got.Entries) != 1 || got.Entries[0].Rev != matching.Rev || len(got.RemovedIDs) != 0 || len(got.Retracted) != 0 {
+			t.Fatalf("want the final matching revision without a retraction, got %+v", got)
+		}
+	default:
+		t.Fatal("no live batch sent")
 	}
 }
 

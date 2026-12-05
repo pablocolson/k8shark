@@ -37,20 +37,12 @@ func tapCmd() *cobra.Command {
 				sets = append(sets, "worker.demo=true")
 			}
 
-			// Without hub.apiToken, anyone who can reach the hub Service reads
-			// every captured request/response cluster-wide. Generate one
-			// unless the caller opted out or already set it explicitly.
-			token := ""
-			if !noAuth && !hasSetValue(sets, "hub.apiToken") {
-				var err error
-				token, err = generateAPIToken()
-				if err != nil {
-					return fmt.Errorf("generate API token: %w", err)
-				}
-				sets = append(sets, "hub.apiToken="+token)
+			installSets, token, err := tapAuthSets(sets, noAuth)
+			if err != nil {
+				return err
 			}
 
-			if err := k8s.Install(ctx, log, release, namespace, sets); err != nil {
+			if err := k8s.Install(ctx, log, release, namespace, installSets); err != nil {
 				return err
 			}
 
@@ -85,16 +77,36 @@ func tapCmd() *cobra.Command {
 	return cmd
 }
 
-// hasSetValue reports whether sets already assigns key (e.g. "hub.apiToken"),
-// so tap doesn't override a value the caller passed explicitly via --set.
-func hasSetValue(sets []string, key string) bool {
+func setValue(sets []string, key string) (string, bool) {
 	prefix := key + "="
-	for _, s := range sets {
-		if strings.HasPrefix(s, prefix) {
-			return true
+	for i := len(sets) - 1; i >= 0; i-- {
+		if value, ok := strings.CutPrefix(sets[i], prefix); ok {
+			return value, true
 		}
 	}
-	return false
+	return "", false
+}
+
+func tapAuthSets(sets []string, noAuth bool) ([]string, string, error) {
+	apiToken, explicit := setValue(sets, "hub.apiToken")
+	if explicit && apiToken == "" || !explicit && noAuth {
+		return sets, "", nil
+	}
+	var generatedAPI string
+	for _, key := range []string{"hub.apiToken", "hub.workerToken", "hub.adminToken"} {
+		if _, exists := setValue(sets, key); exists {
+			continue
+		}
+		token, err := generateAPIToken()
+		if err != nil {
+			return nil, "", fmt.Errorf("generate %s: %w", key, err)
+		}
+		sets = append(sets, key+"="+token)
+		if key == "hub.apiToken" {
+			generatedAPI = token
+		}
+	}
+	return sets, generatedAPI, nil
 }
 
 // generateAPIToken returns a random hex-encoded bearer token for hub.apiToken.

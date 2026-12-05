@@ -2,6 +2,7 @@ package worker
 
 import (
 	"encoding/binary"
+	"encoding/json"
 	"log/slog"
 	"net"
 	"sync/atomic"
@@ -12,6 +13,87 @@ import (
 	"github.com/google/gopacket/layers"
 	"github.com/google/gopacket/tcpassembly"
 )
+
+func TestAssemblerHTTPCaptureTiming(t *testing.T) {
+	tests := []struct {
+		name     string
+		overtake bool
+		upload   float64
+		wait     float64
+		overlap  float64
+		download float64
+		elapsed  int64
+	}{
+		{name: "100 continue and three phases", upload: 25, wait: 45, download: 30, elapsed: 100},
+		{name: "response ends before upload", overtake: true, upload: 125, wait: 0, overlap: 55, download: 30, elapsed: 100},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := newSink("", "", "timing", slog.Default())
+			p := newPipeline(s, "timing", "", slog.Default())
+			a := newWorkerAssembler(p, nil, nil)
+			client := gopacket.NewFlow(layers.EndpointIPv4, net.IPv4(10, 0, 0, 1), net.IPv4(10, 0, 0, 2))
+			const clientPort, serverPort layers.TCPPort = 12345, 80
+			transport := gopacket.NewFlow(layers.EndpointTCPPort, layers.NewTCPPortEndpoint(clientPort).Raw(), layers.NewTCPPortEndpoint(serverPort).Raw())
+			start := time.Date(2024, 1, 2, 3, 4, 5, 0, time.UTC)
+			send := func(response bool, seq uint32, at time.Duration, syn bool, data string) {
+				t.Helper()
+				if response {
+					assembleTestTCP(a, client.Reverse(), transport.Reverse(), serverPort, clientPort, seq, syn, false, data, start.Add(at*time.Millisecond))
+				} else {
+					assembleTestTCP(a, client, transport, clientPort, serverPort, seq, syn, false, data, start.Add(at*time.Millisecond))
+				}
+			}
+			send(false, 10, -2, true, "")
+			send(true, 20, -1, true, "")
+			const request = "POST /slow HTTP/1.1\r\nHost: test\r\nContent-Length: 4\r\nExpect: 100-continue\r\n\r\n"
+			const interim = "HTTP/1.1 100 Continue\r\n\r\n"
+			const response = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nab"
+			send(false, 11, 0, false, request)
+			send(true, 21, 5, false, interim)
+			if !tt.overtake {
+				send(false, 11+uint32(len(request)), 25, false, "data")
+			}
+			send(true, 21+uint32(len(interim)), 70, false, response)
+			send(true, 21+uint32(len(interim+response)), 100, false, "cd")
+			if tt.overtake {
+				send(false, 11+uint32(len(request)), 125, false, "data")
+			}
+			a.FlushAll()
+			got := drain(s)
+			if len(got) != 1 || got[0].StatusCode != 200 {
+				t.Fatalf("want exactly one final response, got %+v", got)
+			}
+			entry := got[0]
+			if !entry.Timestamp.Equal(start) || entry.ElapsedMs != tt.elapsed {
+				t.Errorf("timestamp=%v elapsed=%d; want %v and %dms", entry.Timestamp, entry.ElapsedMs, start, tt.elapsed)
+			}
+			check := func(detail any, want map[string]any) {
+				t.Helper()
+				wire, err := json.Marshal(detail)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var fields map[string]any
+				if err := json.Unmarshal(wire, &fields); err != nil {
+					t.Fatal(err)
+				}
+				for key, value := range want {
+					if fields[key] != value {
+						t.Errorf("%s=%v, want %v; HTTP detail %s", key, fields[key], value, wire)
+					}
+				}
+			}
+			check(entry.Request.HTTP, map[string]any{"uploadMs": tt.upload})
+			check(entry.Response.HTTP, map[string]any{
+				"timingSource": "capture", "finalTtfbMs": tt.wait, "downloadMs": tt.download,
+			})
+			if tt.overtake {
+				check(entry.Response.HTTP, map[string]any{"uploadOverlapMs": tt.overlap})
+			}
+		})
+	}
+}
 
 func assembleTestTCP(a *tcpassembly.Assembler, netFlow, transport gopacket.Flow, src, dst layers.TCPPort, seq uint32, syn, fin bool, payload string, ts time.Time) {
 	raw := make([]byte, 20+len(payload))

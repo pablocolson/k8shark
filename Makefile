@@ -75,7 +75,7 @@ bench:
 	GOFLAGS=-mod=mod GOTOOLCHAIN=local go test -run='^$$' -bench=. -benchmem \
 		$(if $(filter darwin,$(GOOS)),-ldflags='-linkmode=external',) ./internal/hub/ ./internal/worker/
 
-## fuzz the dissectors and the IFL parser (FUZZTIME per target, default 30s).
+## fuzz the decoders, scrubbers and IFL parser (FUZZTIME per target, default 30s).
 ## `make test` already runs each fuzz target's seed corpus; this explores further.
 FUZZTIME ?= 30s
 fuzz:
@@ -84,6 +84,7 @@ fuzz:
 		internal/worker:FuzzConsumeAMQP internal/worker:FuzzConsumeStream \
 		internal/worker:FuzzConsumeMySQL internal/worker:FuzzConsumeMongo \
 		internal/worker:FuzzConsumeKafka internal/worker:FuzzConsumeDNSTCP \
+		internal/worker:FuzzRawScrubbers internal/hub:FuzzDecodeGetFlowsResponse \
 		internal/hub:FuzzCompileFilter; do \
 		pkg=$${pkg_tgt%%:*}; tgt=$${pkg_tgt##*:}; \
 		echo "=== fuzz $$tgt ($$pkg) ==="; \
@@ -100,22 +101,24 @@ helm-lint:
 ## byte-diff the whole thing. Instead we render the chart's ClusterRole and
 ## compare its RBAC *rules* semantically (apiGroups/resources/verbs, order-
 ## insensitive) against deploy/k8shark.yaml's ClusterRole. Fails if deploy/
-## grants anything the chart doesn't — keeping the hub's cluster privileges in
-## deploy/ from silently widening past helm/k8shark and internal/hub/k8s.go.
+## grants anything the chart doesn't or drifts from its default network policy.
 ## Needs helm + ruby (both present on CI ubuntu runners).
 deploy-manifest-check:
 	@command -v helm >/dev/null 2>&1 || { echo "deploy-manifest-check: helm not found (needed to render the chart)"; exit 1; }
 	@command -v ruby >/dev/null 2>&1 || { echo "deploy-manifest-check: ruby not found (needed to compare YAML)"; exit 1; }
 	@ruby -e 'require "yaml"; \
-	  norm = ->(src) { YAML.load_stream(src).compact.select { |d| d["kind"] == "ClusterRole" }.flat_map { |d| d["rules"] || [] }.map { |r| { "apiGroups" => (r["apiGroups"] || []).sort, "resources" => (r["resources"] || []).sort, "verbs" => (r["verbs"] || []).sort } }.sort_by(&:to_s) }; \
-	  chart = norm.call(`helm template helm/k8shark`); \
-	  deploy = norm.call(File.read("deploy/k8shark.yaml")); \
+	  norm = ->(src) { docs = YAML.load_stream(src).compact; \
+	    rules = docs.select { |d| d["kind"] == "ClusterRole" }.flat_map { |d| d["rules"] || [] }.map { |r| { "apiGroups" => (r["apiGroups"] || []).sort, "resources" => (r["resources"] || []).sort, "verbs" => (r["verbs"] || []).sort } }.sort_by(&:to_s); \
+	    policies = docs.select { |d| d["kind"] == "NetworkPolicy" }.to_h { |d| [d.dig("metadata", "name"), d["spec"]] }; \
+	    [rules, policies] }; \
+	  rendered = `helm template helm/k8shark`; abort "helm template failed" unless $$?.success?; \
+	  chart = norm.call(rendered); deploy = norm.call(File.read("deploy/k8shark.yaml")); \
 	  if chart == deploy; \
-	    puts "deploy-manifest-check: OK (deploy/k8shark.yaml ClusterRole matches helm/k8shark)"; \
+	    puts "deploy-manifest-check: OK (ClusterRole and NetworkPolicies match helm/k8shark)"; \
 	  else; \
-	    warn "deploy-manifest-check: DRIFT (deploy/k8shark.yaml ClusterRole differs from helm/k8shark)"; \
-	    warn "  chart rules:  " + chart.inspect; \
-	    warn "  deploy rules: " + deploy.inspect; \
+	    warn "deploy-manifest-check: DRIFT (ClusterRole or NetworkPolicies differ from helm/k8shark)"; \
+	    warn "  chart:  " + chart.inspect; \
+	    warn "  deploy: " + deploy.inspect; \
 	    exit 1; \
 	  end'
 

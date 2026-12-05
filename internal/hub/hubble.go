@@ -38,6 +38,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/pablocolson/k8shark/pkg/api"
 )
@@ -55,6 +56,9 @@ type HubbleOptions struct {
 const (
 	hubbleGetFlowsPath = "/observer.Observer/GetFlows"
 	hubbleMaxMessage   = 4 << 20
+	hubbleMaxString    = 1024
+	hubbleMaxRepeated  = 64
+	hubbleString       = -1 // bounded UTF-8 string encoded as pbBytes
 	// Cilium monitor message types (pkg/monitor/api.MessageType*).
 	ciliumMsgDrop          = 1
 	ciliumMsgPolicyVerdict = 5
@@ -70,10 +74,14 @@ type hubbleClient struct {
 	onEntry func(*api.Entry)
 
 	connected atomic.Bool
-	flows     atomic.Int64
-	seq       atomic.Uint64
-	errMu     sync.Mutex
-	lastErr   string
+	// connectedSince is when the current stream connected (unix nanos, 0
+	// while disconnected): verdicts before it may be missing.
+	connectedSince atomic.Int64
+	flows          atomic.Int64
+	rejected       atomic.Int64
+	seq            atomic.Uint64
+	errMu          sync.Mutex
+	lastErr        string
 }
 
 func newHubbleClient(log *slog.Logger, opts HubbleOptions) (*hubbleClient, error) {
@@ -107,10 +115,13 @@ func newHubbleClient(log *slog.Logger, opts HubbleOptions) (*hubbleClient, error
 		tr.Protocols.SetUnencryptedHTTP2(true)
 	}
 	return &hubbleClient{
-		opts:   opts,
-		log:    log,
-		client: &http.Client{Transport: tr},
-		url:    scheme + "://" + opts.Relay + hubbleGetFlowsPath,
+		opts: opts,
+		log:  log,
+		client: &http.Client{
+			Transport:     tr,
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
+		url: scheme + "://" + opts.Relay + hubbleGetFlowsPath,
 	}, nil
 }
 
@@ -120,8 +131,12 @@ type hubbleStatus struct {
 	Relay     string `json:"relay,omitempty"`
 	Connected bool   `json:"connected"`
 	Streaming bool   `json:"streaming"` // false while idle (nobody watching)
-	Flows     int64  `json:"flows"`
-	Error     string `json:"error,omitempty"`
+	// ConnectedSince is when the current stream connected; verdicts before
+	// it (idle or disconnected periods) were not collected.
+	ConnectedSince *time.Time `json:"connectedSince,omitempty"`
+	Flows          int64      `json:"flows"`
+	Rejected       int64      `json:"rejectedFlows,omitempty"`
+	Error          string     `json:"error,omitempty"`
 }
 
 func (h *hubbleClient) status() hubbleStatus {
@@ -130,7 +145,16 @@ func (h *hubbleClient) status() hubbleStatus {
 	}
 	h.errMu.Lock()
 	defer h.errMu.Unlock()
-	return hubbleStatus{Enabled: true, Relay: h.opts.Relay, Connected: h.connected.Load(), Streaming: h.active == nil || h.active(), Flows: h.flows.Load(), Error: h.lastErr}
+	st := hubbleStatus{
+		Enabled: true, Relay: h.opts.Relay, Connected: h.connected.Load(),
+		Streaming: h.active == nil || h.active(), Flows: h.flows.Load(),
+		Rejected: h.rejected.Load(), Error: h.lastErr,
+	}
+	if ns := h.connectedSince.Load(); ns != 0 && st.Connected {
+		t := time.Unix(0, ns).UTC()
+		st.ConnectedSince = &t
+	}
+	return st
 }
 
 func (h *hubbleClient) setErr(err error) {
@@ -176,6 +200,7 @@ func (h *hubbleClient) run(ctx context.Context) {
 		err := h.stream(streamCtx)
 		cancel()
 		h.connected.Store(false)
+		h.connectedSince.Store(0)
 		if ctx.Err() != nil {
 			return
 		}
@@ -239,6 +264,7 @@ func (h *hubbleClient) stream(ctx context.Context) error {
 	if err := grpcStatusErr(resp.Header); err != nil { // trailers-only response
 		return err
 	}
+	h.connectedSince.Store(time.Now().UnixNano())
 	h.connected.Store(true)
 	h.setErr(nil)
 	h.log.Info("hubble stream connected", "relay", h.opts.Relay)
@@ -265,7 +291,13 @@ func (h *hubbleClient) stream(ctx context.Context) error {
 		if _, err := io.ReadFull(br, buf); err != nil {
 			return err
 		}
-		f, node, ok := decodeGetFlowsResponse(buf)
+		f, node, ok, err := decodeGetFlowsResponse(buf)
+		if err != nil {
+			if n := h.rejected.Add(1); n&(n-1) == 0 {
+				h.log.Warn("rejected invalid Hubble record", "err", err, "count", n)
+			}
+			continue
+		}
 		if !ok {
 			continue
 		}
@@ -292,6 +324,7 @@ type hubbleEndpoint struct {
 	names                             []string // DNS names (source_names / destination_names)
 	ip                                string
 	port                              int
+	workloads                         int
 }
 
 type hubbleFlow struct {
@@ -309,37 +342,80 @@ type hubbleFlow struct {
 	deniedBy   []api.PolicyRef
 }
 
-// decodeGetFlowsResponse returns the Flow of a GetFlowsResponse (field 1),
-// or ok=false for node-status/lost-events messages.
-func decodeGetFlowsResponse(b []byte) (f hubbleFlow, node string, ok bool) {
-	_ = pbEach(b, func(fl pbField) error {
+func hubbleFields(b []byte, types map[int]int, fn func(pbField) error) error {
+	return pbEach(b, func(f pbField) error {
+		want, known := types[f.num]
+		if !known {
+			return nil
+		}
+		if want == hubbleString {
+			if f.typ != pbBytes || len(f.data) > hubbleMaxString || !utf8.Valid(f.data) {
+				return fmt.Errorf("hubble field %d: invalid or oversized string", f.num)
+			}
+		} else if f.typ != want {
+			return fmt.Errorf("hubble field %d: wrong wire type", f.num)
+		}
+		return fn(f)
+	})
+}
+
+func hubbleAppend[T any](dst *[]T, value T) error {
+	if len(*dst) >= hubbleMaxRepeated {
+		return errors.New("hubble repeated field exceeds limit")
+	}
+	*dst = append(*dst, value)
+	return nil
+}
+
+// decodeGetFlowsResponse returns ok=false for node-status/lost-events messages
+// and an error for malformed or oversized flow records.
+func decodeGetFlowsResponse(b []byte) (f hubbleFlow, node string, ok bool, err error) {
+	if len(b) > hubbleMaxMessage {
+		return f, "", false, errors.New("hubble record exceeds message limit")
+	}
+	err = hubbleFields(b, map[int]int{1: pbBytes, 1000: hubbleString}, func(fl pbField) error {
 		switch fl.num {
 		case 1:
-			if fl.typ == pbBytes {
-				f, ok = decodeFlow(fl.data), true
+			if ok {
+				return errors.New("duplicate Hubble flow field")
 			}
+			ok = true
+			var err error
+			f, err = decodeFlow(fl.data)
+			return err
 		case 1000:
 			node = string(fl.data)
 		}
 		return nil
 	})
+	if err != nil {
+		return hubbleFlow{}, "", false, err
+	}
 	if f.node == "" {
 		f.node = node
 	}
-	return f, node, ok
+	return f, node, ok, nil
 }
 
-func decodeFlow(b []byte) hubbleFlow {
+func decodeFlow(b []byte) (hubbleFlow, error) {
 	var f hubbleFlow
 	var egressAllowed, ingressAllowed, egressDenied, ingressDenied []api.PolicyRef
-	_ = pbEach(b, func(fl pbField) error {
+	types := map[int]int{
+		1: pbBytes, 2: pbVarint, 5: pbBytes, 6: pbBytes, 8: pbBytes, 9: pbBytes,
+		11: hubbleString, 13: hubbleString, 14: hubbleString, 19: pbBytes, 20: pbBytes, 21: pbBytes,
+		22: pbVarint, 23: pbVarint, 25: pbVarint, 26: pbBytes,
+		21001: pbBytes, 21002: pbBytes, 21004: pbBytes, 21005: pbBytes,
+	}
+	err := hubbleFields(b, types, func(fl pbField) error {
 		switch fl.num {
 		case 1:
-			f.time = decodeTimestamp(fl.data)
+			var err error
+			f.time, err = decodeTimestamp(fl.data)
+			return err
 		case 2:
 			f.verdict = int(fl.v)
 		case 5: // IP
-			_ = pbEach(fl.data, func(g pbField) error {
+			return hubbleFields(fl.data, map[int]int{1: hubbleString, 2: hubbleString}, func(g pbField) error {
 				switch g.num {
 				case 1:
 					f.src.ip = string(g.data)
@@ -349,28 +425,26 @@ func decodeFlow(b []byte) hubbleFlow {
 				return nil
 			})
 		case 6:
-			decodeL4(fl.data, &f)
+			return decodeL4(fl.data, &f)
 		case 8:
-			decodeEndpoint(fl.data, &f.src)
+			return decodeEndpoint(fl.data, &f.src)
 		case 9:
-			decodeEndpoint(fl.data, &f.dst)
+			return decodeEndpoint(fl.data, &f.dst)
 		case 11:
 			f.node = string(fl.data)
 		case 13:
-			f.src.names = append(f.src.names, string(fl.data))
+			return hubbleAppend(&f.src.names, string(fl.data))
 		case 14:
-			f.dst.names = append(f.dst.names, string(fl.data))
+			return hubbleAppend(&f.dst.names, string(fl.data))
 		case 19: // CiliumEventType
-			_ = pbEach(fl.data, func(g pbField) error {
-				if g.num == 1 {
-					f.eventType = int(int32(g.v))
-				}
+			return hubbleFields(fl.data, map[int]int{1: pbVarint}, func(g pbField) error {
+				f.eventType = int(int32(g.v))
 				return nil
 			})
 		case 20:
-			f.src.service = decodeService(fl.data)
+			return decodeService(fl.data, &f.src.service)
 		case 21:
-			f.dst.service = decodeService(fl.data)
+			return decodeService(fl.data, &f.dst.service)
 		case 22:
 			f.direction = int(fl.v)
 		case 23:
@@ -378,50 +452,60 @@ func decodeFlow(b []byte) hubbleFlow {
 		case 25:
 			f.dropReason = int(fl.v)
 		case 26: // google.protobuf.BoolValue
-			_ = pbEach(fl.data, func(g pbField) error {
-				f.isReply = g.num == 1 && g.v != 0
+			return hubbleFields(fl.data, map[int]int{1: pbVarint}, func(g pbField) error {
+				f.isReply = g.v != 0
 				return nil
 			})
 		case 21001:
-			egressAllowed = append(egressAllowed, decodePolicy(fl.data))
+			return decodePolicy(fl.data, &egressAllowed)
 		case 21002:
-			ingressAllowed = append(ingressAllowed, decodePolicy(fl.data))
+			return decodePolicy(fl.data, &ingressAllowed)
 		case 21004:
-			egressDenied = append(egressDenied, decodePolicy(fl.data))
+			return decodePolicy(fl.data, &egressDenied)
 		case 21005:
-			ingressDenied = append(ingressDenied, decodePolicy(fl.data))
+			return decodePolicy(fl.data, &ingressDenied)
 		}
 		return nil
 	})
+	if err != nil {
+		return hubbleFlow{}, err
+	}
 	f.allowedBy = append(egressAllowed, ingressAllowed...)
 	f.deniedBy = append(egressDenied, ingressDenied...)
-	return f
+	return f, nil
 }
 
-func decodeTimestamp(b []byte) time.Time {
-	var sec, nsec int64
-	_ = pbEach(b, func(g pbField) error {
+func decodeTimestamp(b []byte) (time.Time, error) {
+	var sec int64
+	var nsec uint64
+	err := hubbleFields(b, map[int]int{1: pbVarint, 2: pbVarint}, func(g pbField) error {
 		switch g.num {
 		case 1:
 			sec = int64(g.v)
 		case 2:
-			nsec = int64(int32(g.v))
+			nsec = g.v
 		}
 		return nil
 	})
-	return time.Unix(sec, nsec).UTC()
+	if err != nil {
+		return time.Time{}, err
+	}
+	if sec < -62135596800 || sec > 253402300799 || nsec >= 1e9 {
+		return time.Time{}, errors.New("hubble timestamp out of protobuf range")
+	}
+	return time.Unix(sec, int64(nsec)).UTC(), nil
 }
 
-func decodeL4(b []byte, f *hubbleFlow) {
-	_ = pbEach(b, func(g pbField) error {
-		names := map[int]string{1: "TCP", 2: "UDP", 3: "ICMPv4", 4: "ICMPv6", 5: "SCTP", 6: "VRRP", 7: "IGMP"}
-		name, ok := names[g.num]
-		if !ok || g.typ != pbBytes {
-			return nil
-		}
-		f.l4 = name
+func decodeL4(b []byte, f *hubbleFlow) error {
+	names := [...]string{"", "TCP", "UDP", "ICMPv4", "ICMPv6", "SCTP", "VRRP", "IGMP"}
+	return hubbleFields(b, map[int]int{1: pbBytes, 2: pbBytes, 3: pbBytes, 4: pbBytes, 5: pbBytes, 6: pbBytes, 7: pbBytes}, func(g pbField) error {
+		f.l4 = names[g.num]
+		f.src.port, f.dst.port = 0, 0
 		if g.num == 1 || g.num == 2 || g.num == 5 { // TCP / UDP / SCTP carry ports 1 and 2
-			_ = pbEach(g.data, func(p pbField) error {
+			return hubbleFields(g.data, map[int]int{1: pbVarint, 2: pbVarint}, func(p pbField) error {
+				if p.v > 65535 {
+					return errors.New("hubble port out of range")
+				}
 				switch p.num {
 				case 1:
 					f.src.port = int(p.v)
@@ -431,36 +515,38 @@ func decodeL4(b []byte, f *hubbleFlow) {
 				return nil
 			})
 		}
-		return nil
+		return pbEach(g.data, func(pbField) error { return nil })
 	})
 }
 
-func decodeEndpoint(b []byte, e *hubbleEndpoint) {
-	_ = pbEach(b, func(g pbField) error {
+func decodeEndpoint(b []byte, e *hubbleEndpoint) error {
+	return hubbleFields(b, map[int]int{3: hubbleString, 4: hubbleString, 5: hubbleString, 6: pbBytes}, func(g pbField) error {
 		switch g.num {
 		case 3:
 			e.namespace = string(g.data)
 		case 4:
-			e.labels = append(e.labels, string(g.data))
+			return hubbleAppend(&e.labels, string(g.data))
 		case 5:
 			e.pod = string(g.data)
 		case 6: // Workload{name=1, kind=2}
-			if e.workload == "" {
-				_ = pbEach(g.data, func(w pbField) error {
-					if w.num == 1 {
-						e.workload = string(w.data)
-					}
-					return nil
-				})
+			if e.workloads >= hubbleMaxRepeated {
+				return errors.New("hubble workloads exceed limit")
 			}
+			e.workloads++
+			return hubbleFields(g.data, map[int]int{1: hubbleString}, func(w pbField) error {
+				if e.workload == "" {
+					e.workload = string(w.data)
+				}
+				return nil
+			})
 		}
 		return nil
 	})
 }
 
-func decodeService(b []byte) string {
+func decodeService(b []byte, dst *string) error {
 	var name, ns string
-	_ = pbEach(b, func(g pbField) error {
+	err := hubbleFields(b, map[int]int{1: hubbleString, 2: hubbleString}, func(g pbField) error {
 		switch g.num {
 		case 1:
 			name = string(g.data)
@@ -470,14 +556,15 @@ func decodeService(b []byte) string {
 		return nil
 	})
 	if ns != "" && name != "" {
-		return ns + "/" + name
+		name = ns + "/" + name
 	}
-	return name
+	*dst = name
+	return err
 }
 
-func decodePolicy(b []byte) api.PolicyRef {
+func decodePolicy(b []byte, dst *[]api.PolicyRef) error {
 	var r api.PolicyRef
-	_ = pbEach(b, func(g pbField) error {
+	err := hubbleFields(b, map[int]int{1: hubbleString, 2: hubbleString, 5: hubbleString}, func(g pbField) error {
 		switch g.num {
 		case 1:
 			r.Name = string(g.data)
@@ -488,7 +575,10 @@ func decodePolicy(b []byte) api.PolicyRef {
 		}
 		return nil
 	})
-	return r
+	if err != nil {
+		return err
+	}
+	return hubbleAppend(dst, r)
 }
 
 var hubbleVerdicts = map[int]string{0: "UNKNOWN", 1: "FORWARDED", 2: "DROPPED", 3: "ERROR", 4: "AUDIT", 5: "REDIRECTED", 6: "TRACED", 7: "TRANSLATED"}

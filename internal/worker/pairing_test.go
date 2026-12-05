@@ -238,8 +238,8 @@ func TestPostgresMultiStatementError(t *testing.T) {
 	}
 }
 
-// Extended protocol is unchanged: each Execute completes on its own result,
-// and a PortalSuspended ('s') answers an Execute that hit its row limit.
+// Each Execute gets its own result, and a PortalSuspended ('s') answers an
+// Execute that hit its row limit.
 func TestPostgresExtendedPortalSuspended(t *testing.T) {
 	s := newSink("", "", "n", discardLogger())
 	p := newPipeline(s, "n", "1.2.3.4", discardLogger())
@@ -248,10 +248,14 @@ func TestPostgresExtendedPortalSuspended(t *testing.T) {
 	var req []byte
 	req = append(req, pgStartup()...)
 	req = append(req, pgMsg('P', []byte("\x00SELECT * FROM big\x00\x00\x00"))...)
+	req = append(req, pgMsg('B', pgBindPayload("", "", nil))...)
 	req = append(req, pgMsg('E', []byte("\x00\x00\x00\x00\x02"))...) // maxRows 2
 	req = append(req, pgMsg('E', []byte("\x00\x00\x00\x00\x00"))...)
+	req = append(req, pgMsg('S', nil)...)
 
 	var resp []byte
+	resp = append(resp, pgMsg('1', nil)...)
+	resp = append(resp, pgMsg('2', nil)...)
 	resp = append(resp, pgMsg('D', []byte{0, 1})...)
 	resp = append(resp, pgMsg('D', []byte{0, 1})...)
 	resp = append(resp, pgMsg('s', nil)...)
@@ -284,19 +288,17 @@ func TestMySQLStmtPrepareKeepsPairing(t *testing.T) {
 		req = append(req, mysqlPacket(0, append([]byte{comStmtPrepare}, "SELECT a, b FROM t WHERE id = ?"...))...)
 		req = append(req, comQueryPacket("UPDATE t SET x=1")...)
 
-		eof := mysqlPacket(0, []byte{0xfe, 0x00, 0x00, 0x02, 0x00})
-		var resp []byte
+		eof := []byte{0xfe, 0x00, 0x00, 0x02, 0x00}
 		// PREPARE_OK: stmt 1, 2 columns, 1 param, filler, 0 warnings.
-		resp = append(resp, mysqlPacket(1, []byte{0x00, 1, 0, 0, 0, 2, 0, 1, 0, 0, 0, 0})...)
-		resp = append(resp, mysqlPacket(2, []byte{0x03, 'd', 'e', 'f', 0x01})...) // param def
+		packets := [][]byte{{0x00, 1, 0, 0, 0, 2, 0, 1, 0, 0, 0, 0}, mysqlIDColumn}
 		if legacyEOF {
-			resp = append(resp, eof...)
+			packets = append(packets, eof)
 		}
-		resp = append(resp, mysqlPacket(3, []byte{0x03, 'd', 'e', 'f', 0x01})...) // col a
-		resp = append(resp, mysqlPacket(4, []byte{0x03, 'd', 'e', 'f', 0x02})...) // col b
+		packets = append(packets, mysqlIDColumn, mysqlIDColumn)
 		if legacyEOF {
-			resp = append(resp, eof...)
+			packets = append(packets, eof)
 		}
+		resp := mysqlReplies(packets...)
 		// OK for the UPDATE: 3 affected rows.
 		resp = append(resp, mysqlPacket(1, []byte{0x00, 0x03, 0x00, 0x02, 0x00, 0x00, 0x00})...)
 

@@ -12,7 +12,6 @@ import (
 	"strconv"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/google/gopacket"
 	"github.com/google/gopacket/layers"
@@ -287,8 +286,10 @@ func TestPostgresPairingEndToEnd(t *testing.T) {
 	req = append(req, pgMsg('Q', []byte("SELECT id FROM t\x00"))...)
 	// Parse: stmt "s1", query, then int16 numParams(0).
 	req = append(req, pgMsg('P', []byte("s1\x00UPDATE t SET x=1\x00\x00\x00"))...)
+	req = append(req, pgMsg('B', pgBindPayload("", "s1", nil))...)
 	// Execute: empty portal cstr + int32 maxRows(0).
 	req = append(req, pgMsg('E', []byte("\x00\x00\x00\x00\x00"))...)
+	req = append(req, pgMsg('S', nil)...)
 
 	// Responses: two DataRows + CommandComplete for the SELECT and the
 	// ReadyForQuery ending its simple-query cycle, then a CommandComplete for
@@ -298,7 +299,10 @@ func TestPostgresPairingEndToEnd(t *testing.T) {
 	resp = append(resp, pgMsg('D', []byte{0, 1})...)
 	resp = append(resp, pgMsg('C', []byte("SELECT 2\x00"))...)
 	resp = append(resp, pgMsg('Z', []byte("I"))...)
+	resp = append(resp, pgMsg('1', nil)...)
+	resp = append(resp, pgMsg('2', nil)...)
 	resp = append(resp, pgMsg('C', []byte("UPDATE 3\x00"))...)
+	resp = append(resp, pgMsg('Z', []byte("I"))...)
 
 	p.consumePostgres(rNet, rTr, strings.NewReader(string(req)), true)
 	p.consumePostgres(sNet, sTr, strings.NewReader(string(resp)), false)
@@ -460,12 +464,17 @@ func TestPostgresExtendedDetail(t *testing.T) {
 	req = append(req, pgStartup()...)
 	req = append(req, pgMsg('P', []byte("s1\x00SELECT id,email FROM users WHERE id=$1 AND name=$2\x00\x00\x00"))...)
 	req = append(req, pgMsg('B', pgBindPayload("", "s1", []string{"42", "bob"}))...)
+	req = append(req, pgMsg('D', []byte("P\x00"))...)
 	req = append(req, pgMsg('E', []byte("\x00\x00\x00\x00\x00"))...)
+	req = append(req, pgMsg('S', nil)...)
 
 	var resp []byte
+	resp = append(resp, pgMsg('1', nil)...)
+	resp = append(resp, pgMsg('2', nil)...)
 	resp = append(resp, pgMsg('T', pgRowDesc(pgCol{"id", 23}, pgCol{"email", 1043}))...)
 	resp = append(resp, pgMsg('D', []byte{0, 2})...)
 	resp = append(resp, pgMsg('C', []byte("SELECT 1\x00"))...)
+	resp = append(resp, pgMsg('Z', []byte("I"))...)
 
 	p.consumePostgres(rNet, rTr, strings.NewReader(string(req)), true)
 	p.consumePostgres(sNet, sTr, strings.NewReader(string(resp)), false)
@@ -1103,16 +1112,12 @@ func TestPostgresSSLPreferDoubleUntyped(t *testing.T) {
 
 // --- HTTP ---------------------------------------------------------------
 
-// TTFBMs must measure request-sent -> response-first-byte, distinct from (and
-// smaller than) the total ElapsedMs — a real gap between the two consumeHTTP
-// calls proves it's an actual duration, not a dead always-zero field.
-func TestHTTPTTFB(t *testing.T) {
+func TestHTTPWithoutPacketTimestampsReportsParserTiming(t *testing.T) {
 	s := newSink("", "", "n", discardLogger())
 	p := newPipeline(s, "n", "1.2.3.4", discardLogger())
 	rNet, rTr, sNet, sTr := flows(40200, 80)
 
 	p.consumeHTTP(rNet, rTr, strings.NewReader("GET /x HTTP/1.1\r\nHost: h\r\n\r\n"))
-	time.Sleep(10 * time.Millisecond)
 	p.consumeHTTP(sNet, sTr, strings.NewReader("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"))
 
 	got := drain(s)
@@ -1122,8 +1127,8 @@ func TestHTTPTTFB(t *testing.T) {
 	if got[0].Response.HTTP == nil {
 		t.Fatalf("entry has no Response.HTTP")
 	}
-	if got[0].Response.HTTP.TTFBMs <= 0 {
-		t.Errorf("TTFBMs = %d, want > 0 given a real gap between request and response", got[0].Response.HTTP.TTFBMs)
+	if h := got[0].Response.HTTP; h.TimingSource != "parser" || h.FinalTTFBMs != nil || h.DownloadMs != nil {
+		t.Errorf("want parser timing without capture phases: %+v", h)
 	}
 	if got[0].Response.HTTP.TTFBMs > got[0].ElapsedMs {
 		t.Errorf("TTFBMs (%d) should not exceed total ElapsedMs (%d)", got[0].Response.HTTP.TTFBMs, got[0].ElapsedMs)
