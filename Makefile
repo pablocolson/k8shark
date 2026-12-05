@@ -2,7 +2,7 @@
 BINARY      := bin/k8shark
 PKG         := ./cmd/k8shark
 VERSION     ?= dev
-REGISTRY    ?= ghcr.io/pablocolson
+REGISTRY    ?= ghcr.io/pcolson-inherent
 TAG         ?= latest
 PLATFORM    ?= linux/amd64
 PLATFORMS   ?= linux/amd64,linux/arm64
