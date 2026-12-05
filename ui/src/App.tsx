@@ -8,16 +8,17 @@ import { EntryDetail } from "./components/EntryDetail";
 import { ServiceMap } from "./components/ServiceMap";
 import { TopView } from "./components/TopView";
 import { CompareView } from "./components/CompareView";
+import { PoliciesView } from "./components/PoliciesView";
 import { KonamiShark } from "./components/KonamiShark";
 import { isTypingTarget } from "./dom";
 import type { Entry } from "./types";
 
-type View = "list" | "map" | "top";
+type View = "list" | "map" | "top" | "policies";
 
 // parseView maps the ?view= query param to a View, defaulting to the list.
 function parseView(search: string): View {
   const v = new URLSearchParams(search).get("view");
-  return v === "map" || v === "top" ? v : "list";
+  return v === "map" || v === "top" || v === "policies" ? v : "list";
 }
 
 const PROTO_CLAUSE_RE = /\bprotocol\s*==\s*"?([\w.-]+)"?/i;
@@ -268,6 +269,10 @@ export function App() {
       ) : view === "map" ? (
         <div className="main">
           <ServiceMap entries={hub.entries} onNodeClick={applyClauseAndShowList} />
+        </div>
+      ) : view === "policies" ? (
+        <div className="main">
+          <PoliciesView onApply={applyClauseAndShowList} />
         </div>
       ) : (
         <div className="main">

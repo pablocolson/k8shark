@@ -65,8 +65,8 @@ interface Props {
   pausedCount: number;
   onTogglePause: () => void;
   onClear: () => void;
-  view: "list" | "map" | "top";
-  onViewChange: (v: "list" | "map" | "top") => void;
+  view: "list" | "map" | "top" | "policies";
+  onViewChange: (v: "list" | "map" | "top" | "policies") => void;
   count: number;
   truncated: boolean;
   filterError: string | null;
@@ -326,6 +326,13 @@ export function FilterBar({
           </button>
           <button className={view === "top" ? "active" : ""} onClick={() => onViewChange("top")}>
             Top
+          </button>
+          <button
+            className={view === "policies" ? "active" : ""}
+            onClick={() => onViewChange("policies")}
+            title="Cilium network policies with live allowed/denied counts (Hubble)"
+          >
+            Policies
           </button>
         </div>
         <ExportMenu entries={entries} filter={value} historicalRange={historicalRange} />

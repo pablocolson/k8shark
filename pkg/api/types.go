@@ -22,6 +22,7 @@ const (
 	ProtocolTCP      Protocol = "tcp"     // generic L4 flow (undissected TCP)
 	ProtocolUDP      Protocol = "udp"     // generic L4 flow (non-DNS UDP)
 	ProtocolICMP     Protocol = "icmp"    // ICMP echo / errors
+	ProtocolCilium   Protocol = "cilium"  // Cilium policy verdict / drop event, streamed from Hubble (not captured)
 )
 
 // Endpoint is one side of a captured conversation.
@@ -302,6 +303,50 @@ type Entry struct {
 	// front->api->db chain (filter field trace.id). Empty when no correlation
 	// header was present; never fabricated.
 	TraceID string `json:"traceId,omitempty"`
+	// Policy is the Cilium network-policy verdict of a ProtocolCilium entry,
+	// streamed from Hubble by the hub (nil on every captured entry).
+	Policy *PolicyVerdict `json:"policy,omitempty"`
+}
+
+// PolicyVerdict is one Cilium policy decision (a PolicyVerdict or Drop event
+// from Hubble): what Cilium did with a new flow, and which
+// CiliumNetworkPolicy / CiliumClusterwideNetworkPolicy decided it.
+type PolicyVerdict struct {
+	// Verdict: "FORWARDED" | "DROPPED" | "AUDIT" | "ERROR" | ...
+	Verdict string `json:"verdict"`
+	// Direction: "ingress" | "egress" ("" when Hubble doesn't say).
+	Direction string `json:"direction,omitempty"`
+	// Event: "policy-verdict" (a policy decision on a new flow) or "drop".
+	Event string `json:"event,omitempty"`
+	// MatchType is how the allowing rule matched: "l3-only", "l3-l4",
+	// "l4-only", "all", "none" (policy_match_type).
+	MatchType string `json:"matchType,omitempty"`
+	// DropReason is Cilium's drop reason, e.g. "POLICY_DENIED".
+	DropReason string `json:"dropReason,omitempty"`
+	// L4 is the transport of the flow: "TCP" | "UDP" | "ICMPv4" | ...
+	L4 string `json:"l4,omitempty"`
+	// AllowedBy / DeniedBy are the policies Cilium reports as having
+	// allowed / denied the flow in this direction (Cilium >= 1.15). An empty
+	// DeniedBy on a POLICY_DENIED drop means "no rule allowed it" (default
+	// deny once any policy selects the endpoint).
+	AllowedBy []PolicyRef `json:"allowedBy,omitempty"`
+	DeniedBy  []PolicyRef `json:"deniedBy,omitempty"`
+}
+
+// PolicyRef names a Cilium policy.
+type PolicyRef struct {
+	Kind      string `json:"kind,omitempty"` // CiliumNetworkPolicy | CiliumClusterwideNetworkPolicy | NetworkPolicy
+	Namespace string `json:"namespace,omitempty"`
+	Name      string `json:"name"`
+}
+
+// Key is the "namespace/name" (or bare name for cluster-wide) form used by
+// the policy.name filter field and the /api/policies counters.
+func (r PolicyRef) Key() string {
+	if r.Namespace == "" {
+		return r.Name
+	}
+	return r.Namespace + "/" + r.Name
 }
 
 // --- Wire messages ---------------------------------------------------------

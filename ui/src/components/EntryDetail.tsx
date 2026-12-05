@@ -3,7 +3,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { curlCommand } from "../curl";
 import { conversationClause, endpointClause } from "../iflClause";
 import { rawBytes, renderHexDump } from "../rawView";
-import type { Entry, L4Info, Payload, PGColumn, RawView } from "../types";
+import type { Entry, L4Info, Payload, PGColumn, PolicyRef, PolicyVerdict, RawView } from "../types";
+import { policyKey } from "../policy";
 
 type TabId = "overview" | "request" | "response" | "headers" | "body" | "raw" | "l4";
 
@@ -147,6 +148,8 @@ export function EntryDetail({
           )}
         </div>
       )}
+
+      {entry.policy && <PolicySection pv={entry.policy} onApply={onApply} />}
 
       <div className="detail-flow">
         <EndpointCard title="source" ep={entry.src} onFilter={onApply && (() => onApply(endpointClause(entry.src)))} />
@@ -667,6 +670,51 @@ function PGErrorBlock({ err }: { err: NonNullable<Payload["postgres"]>["error"] 
       <div className="subhead">error</div>
       <KV rows={rows} />
     </>
+  );
+}
+
+// The Cilium verdict of a Hubble event: what Cilium did and which policy
+// decided it, each policy a pivot to every flow it decided.
+function PolicySection({ pv, onApply }: { pv: PolicyVerdict; onApply?: (clause: string) => void }) {
+  const rows: Row[] = [];
+  push(rows, "verdict", pv.verdict);
+  push(rows, "direction", pv.direction);
+  push(rows, "event", pv.event);
+  push(rows, "match", pv.matchType);
+  push(rows, "drop reason", pv.dropReason);
+  push(rows, "transport", pv.l4);
+  const refs: [string, PolicyRef][] = [
+    ...(pv.allowedBy ?? []).map((r): [string, PolicyRef] => ["allowed by", r]),
+    ...(pv.deniedBy ?? []).map((r): [string, PolicyRef] => ["denied by", r]),
+  ];
+  return (
+    <Section title="cilium policy">
+      <KV rows={rows} />
+      {refs.length === 0 && pv.dropReason === "POLICY_DENIED" && (
+        <div className="empty-note">no rule allows this flow (default deny once a policy selects the endpoint)</div>
+      )}
+      {refs.length > 0 && (
+        <ul className="policy-refs">
+          {refs.map(([label, r]) => (
+            <li key={label + policyKey(r)}>
+              <span className="policy-ref-label">{label}</span>{" "}
+              <span className="mono">{policyKey(r)}</span>
+              {r.kind && <span className="policy-kind"> {r.kind}</span>}
+              {onApply && (
+                <button
+                  type="button"
+                  className="toggle"
+                  onClick={() => onApply(`policy.name == "${policyKey(r)}"`)}
+                  title="show every flow this policy decided"
+                >
+                  flows
+                </button>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+    </Section>
   );
 }
 

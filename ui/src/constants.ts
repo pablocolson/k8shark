@@ -12,4 +12,5 @@ export const PROTO_COLORS: Record<string, string> = {
   tcp: "#7a8699",
   udp: "#7f9c6c",
   icmp: "#c98b6a",
+  cilium: "#f8c517",
 };

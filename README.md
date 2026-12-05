@@ -44,6 +44,7 @@ A single Go binary provides three roles, selected by sub-command:
   ```
   Operators: `== != contains > < >= <=`, plus `matches` (regex), `startswith`, `in (…)`, boolean `and / or / not`, parentheses. Depth- and length-bounded against pathological input. **Full field + operator reference: [docs/ifl.md](docs/ifl.md).**
 - **Entry detail** — method/path/host/status, headers, body snippet, raw hex view, source→destination endpoints with k8s names.
+- **Cilium policies in action** — with `cilium.hubble.enabled`, the hub streams Cilium's policy verdicts and policy drops from hubble-relay: each one becomes a `protocol == cilium` entry naming the CNP/CCNP that allowed or denied it, and the **Policies** tab lists every CNP / CCNP / NetworkPolicy with live allowed/denied counts (unused policies included).
 - **Live service map** — service-to-service graph built from live flows.
 - **Live stats** — total entries, entries/sec, worker count, per-protocol breakdown; click a protocol pill to filter by it.
 - **Self-observable** — `/metrics` (Prometheus text) and `/healthz` on the hub.
@@ -204,6 +205,28 @@ and gate-based ownership rules together, with capture stopped.
 
 Do not ignore the whole pod specification: image, resources, and all other
 Helm scheduling configuration remain GitOps-managed.
+
+A running session stops by itself after `capture.onDemand.idleTimeout`
+(default 10m) without any dashboard, API or MCP client, and while capture is
+stopped the hub also pauses its cluster-wide pod/service re-list — with
+capture off, k8shark costs nothing on the nodes.
+
+### Cilium network policies (Hubble)
+
+```bash
+helm upgrade k8shark helm/k8shark --reuse-values \
+  --set cilium.hubble.enabled=true \
+  --set cilium.hubble.relayAddress=hubble-relay.kube-system.svc.cluster.local:80
+```
+
+The hub (not the workers) opens one gRPC stream to hubble-relay, filtered to
+PolicyVerdict and Drop events, only while someone is viewing. It needs read
+access to `ciliumnetworkpolicies`, `ciliumclusterwidenetworkpolicies` and
+`networkpolicies` (added to its ClusterRole by the chart) for the inventory.
+Filter fields: `policy.verdict`, `policy.name` (`namespace/name`, bare name
+for cluster-wide), `policy.direction`, `policy.dropReason`, `policy.matchType`.
+Policy names in verdicts need Cilium ≥ 1.15; a relay with TLS takes
+`cilium.hubble.tls.*` (a client cert Secret in the k8shark namespace).
 
 ## Protocols dissected
 

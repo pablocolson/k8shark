@@ -55,6 +55,15 @@ rules:
   - apiGroups: ["apps"]
     resources: ["replicasets"]
     verbs: ["get", "list"]
+  {{- if .Values.cilium.hubble.enabled }}
+  # /api/policies inventory: the policies Cilium enforces, read-only.
+  - apiGroups: ["cilium.io"]
+    resources: ["ciliumnetworkpolicies", "ciliumclusterwidenetworkpolicies"]
+    verbs: ["get", "list"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["networkpolicies"]
+    verbs: ["get", "list"]
+  {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -169,6 +178,22 @@ spec:
             - --capture-max-duration={{ .Values.capture.onDemand.maxDuration }}
             - --capture-idle-timeout={{ .Values.capture.onDemand.idleTimeout }}
             {{- end }}
+            {{- if .Values.cilium.hubble.enabled }}
+            - --hubble-relay={{ .Values.cilium.hubble.relayAddress }}
+            {{- with .Values.cilium.hubble.tls }}
+            {{- if .enabled }}
+            - --hubble-tls
+            {{- if .secretName }}
+            - --hubble-tls-ca=/etc/k8shark/hubble-tls/ca.crt
+            - --hubble-tls-cert=/etc/k8shark/hubble-tls/tls.crt
+            - --hubble-tls-key=/etc/k8shark/hubble-tls/tls.key
+            {{- end }}
+            {{- with .serverName }}
+            - --hubble-tls-server-name={{ . }}
+            {{- end }}
+            {{- end }}
+            {{- end }}
+            {{- end }}
             {{- if .Values.hub.bufferSize }}
             - --buffer={{ .Values.hub.bufferSize }}
             {{- end }}
@@ -247,17 +272,30 @@ spec:
             readOnlyRootFilesystem: true
             capabilities: { drop: ["ALL"] }
             seccompProfile: { type: RuntimeDefault }
-          {{- if .Values.hub.tls.enabled }}
+          {{- $hubbleTLS := and .Values.cilium.hubble.enabled .Values.cilium.hubble.tls.enabled .Values.cilium.hubble.tls.secretName }}
+          {{- if or .Values.hub.tls.enabled $hubbleTLS }}
           volumeMounts:
+            {{- if .Values.hub.tls.enabled }}
             - { name: tls, mountPath: /etc/k8shark/tls, readOnly: true }
+            {{- end }}
+            {{- if $hubbleTLS }}
+            - { name: hubble-tls, mountPath: /etc/k8shark/hubble-tls, readOnly: true }
+            {{- end }}
           {{- end }}
           resources:
             {{- toYaml .Values.hub.resources | nindent 12 }}
-      {{- if .Values.hub.tls.enabled }}
+      {{- if or .Values.hub.tls.enabled $hubbleTLS }}
       volumes:
+        {{- if .Values.hub.tls.enabled }}
         - name: tls
           secret:
             secretName: {{ .Values.hub.tls.secretName }}
+        {{- end }}
+        {{- if $hubbleTLS }}
+        - name: hubble-tls
+          secret:
+            secretName: {{ .Values.cilium.hubble.tls.secretName }}
+        {{- end }}
       {{- end }}
 ---
 apiVersion: v1

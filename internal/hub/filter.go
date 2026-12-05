@@ -777,6 +777,49 @@ func fieldGetter(field string) func(*api.Entry) string {
 		return func(e *api.Entry) string { return e.Request.Flags }
 	case "summary":
 		return func(e *api.Entry) string { return e.Request.Summary + " " + e.Response.Summary }
+	case "policy.verdict", "verdict":
+		return func(e *api.Entry) string {
+			if e.Policy != nil {
+				return e.Policy.Verdict
+			}
+			return ""
+		}
+	case "policy.name":
+		// The deciding policy as namespace/name (bare name when cluster-wide):
+		// the denying one on a drop, else the first allowing one.
+		return func(e *api.Entry) string {
+			if e.Policy == nil {
+				return ""
+			}
+			if len(e.Policy.DeniedBy) > 0 {
+				return e.Policy.DeniedBy[0].Key()
+			}
+			if len(e.Policy.AllowedBy) > 0 {
+				return e.Policy.AllowedBy[0].Key()
+			}
+			return ""
+		}
+	case "policy.direction":
+		return func(e *api.Entry) string {
+			if e.Policy != nil {
+				return e.Policy.Direction
+			}
+			return ""
+		}
+	case "policy.dropreason":
+		return func(e *api.Entry) string {
+			if e.Policy != nil {
+				return e.Policy.DropReason
+			}
+			return ""
+		}
+	case "policy.matchtype":
+		return func(e *api.Entry) string {
+			if e.Policy != nil {
+				return e.Policy.MatchType
+			}
+			return ""
+		}
 	case "trace.id", "traceid":
 		// EXT-3: end-to-end correlation id (traceparent trace-id / x-request-id
 		// / x-correlation-id) extracted into the top-level Entry.TraceID.

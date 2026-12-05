@@ -174,6 +174,26 @@ front:
 # an explicit, expiring investigation session. It is on by default: a fresh
 # Helm install has no worker pods until an operator starts a capture in the UI.
 # Set enabled=false only for the legacy continuously-capturing DaemonSet mode.
+# cilium.hubble: watch CiliumNetworkPolicies in action. The hub streams
+# Cilium's policy verdicts and policy drops from hubble-relay (no worker pod
+# needed) into the traffic table as protocol=cilium entries, filterable with
+# policy.verdict / policy.name / policy.direction / policy.dropReason, and
+# the Policies tab lists every CNP / CCNP / NetworkPolicy with live
+# allowed/denied counters. The stream only runs while someone has the
+# dashboard (or API/MCP) open. Requires Hubble with hubble-relay enabled in
+# Cilium; "allowed by"/"denied by" policy names need Cilium >= 1.15.
+cilium:
+  hubble:
+    enabled: false
+    relayAddress: hubble-relay.kube-system.svc.cluster.local:80
+    tls:
+      # enabled: relay serves TLS (Cilium hubble.relay.tls.server.enabled).
+      enabled: false
+      # secretName: a Secret in this namespace with ca.crt, tls.crt, tls.key
+      # (a client certificate trusted by hubble-relay, for mTLS).
+      secretName: ""
+      serverName: ""
+
 capture:
   onDemand:
     enabled: true
