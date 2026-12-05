@@ -97,6 +97,7 @@ func TestE2EHTTPStreamCompletionReplacesRowAndUpdatesLiveFilters(t *testing.T) {
 			}
 		}
 	}
+	writeEnvelope(t, worker, api.Envelope{Type: api.MsgHello, Hello: &api.Hello{Node: "node-a"}})
 	open := httpEntry("stream")
 	open.Node, open.StatusCode = "node-a", 200
 	open.Response.HTTP = &api.HTTPDetail{BodyState: api.HTTPBodyOpen, ObservedBytes: new(int64(0))}
