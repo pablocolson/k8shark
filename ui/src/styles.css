@@ -335,6 +335,10 @@ table.compare-meta .diff-row .kv-v { color: var(--warn); }
 .st-success .code, .code.st-success { color: var(--ok); }
 .st-warning .code, .code.st-warning { color: var(--warn); }
 .st-error .code, .code.st-error { color: var(--err); }
+.pairing-badge {
+  padding: 1px 3px; border: 1px solid var(--border);
+  border-radius: 4px; color: var(--warn); font: 10px var(--mono);
+}
 .row.st-error { background: rgba(255, 107, 107, 0.05); }
 
 /* ---------- detail ---------- */

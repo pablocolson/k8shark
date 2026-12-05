@@ -547,7 +547,7 @@ func valueMatcher(field, op, want string) (func(actual string) bool, error) {
 func numericFieldGetter(field string) func(*api.Entry) (float64, bool) {
 	switch strings.ToLower(field) {
 	case "elapsedms", "elapsed", "latency":
-		return func(e *api.Entry) (float64, bool) { return float64(e.ElapsedMs), true }
+		return func(e *api.Entry) (float64, bool) { return float64(e.ElapsedMs), e.Pairing == "" }
 	case "src.port":
 		return func(e *api.Entry) (float64, bool) { return float64(e.Source.Port), true }
 	case "dst.port":
@@ -739,8 +739,15 @@ func fieldGetter(field string) func(*api.Entry) string {
 		return func(e *api.Entry) string { return e.Node }
 	case "status":
 		return func(e *api.Entry) string { return e.Status }
+	case "pairing":
+		return func(e *api.Entry) string { return e.Pairing }
 	case "elapsedms", "elapsed", "latency":
-		return func(e *api.Entry) string { return strconv.FormatInt(e.ElapsedMs, 10) }
+		return func(e *api.Entry) string {
+			if e.Pairing != "" {
+				return ""
+			}
+			return strconv.FormatInt(e.ElapsedMs, 10)
+		}
 	case "src.ip":
 		return func(e *api.Entry) string { return e.Source.IP }
 	case "src.port":
@@ -870,6 +877,28 @@ func fieldGetter(field string) func(*api.Entry) string {
 		return func(e *api.Entry) string {
 			if e.Request.DNS != nil && len(e.Request.DNS.Questions) > 0 {
 				return e.Request.DNS.Questions[0].Type
+			}
+			return ""
+		}
+	case "dns.outcome", "dns.transport", "dns.truncated":
+		field := strings.ToLower(field)
+		return func(e *api.Entry) string {
+			d := e.Response.DNS
+			if d == nil {
+				d = e.Request.DNS
+			}
+			if d == nil {
+				return ""
+			}
+			switch field {
+			case "dns.outcome":
+				return d.Outcome
+			case "dns.transport":
+				return d.Transport
+			case "dns.truncated":
+				if d.Transport != "" { // older entries never recorded the TC bit
+					return strconv.FormatBool(d.Truncated)
+				}
 			}
 			return ""
 		}

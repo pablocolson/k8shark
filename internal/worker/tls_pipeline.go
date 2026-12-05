@@ -212,8 +212,16 @@ func newTLSStream(p *pipeline, rec ebpf.TLSRecord, budget *tlsByteBudget) *tlsSt
 		}
 	}
 	st := &tlsStream{write: newChanPipe(64, budget), read: newChanPipe(64, budget)}
-	go func() { defer st.write.discard(); p.consumeSniffedID(c, st.write, true) }()
-	go func() { defer st.read.discard(); p.consumeSniffed(c, st.read, false, true) }()
+	key := c.key()
+	p.addPairingStream(key, false)
+	p.addPairingStream(key, false)
+	consume := func(pipe *chanPipe, isWrite, incomingTLS bool) {
+		defer p.removePairingStream(key, false)
+		defer pipe.discard()
+		p.consumeSniffed(c, pipe, isWrite, incomingTLS)
+	}
+	go consume(st.write, true, false)
+	go consume(st.read, false, true)
 	return st
 }
 

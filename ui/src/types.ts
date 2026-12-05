@@ -101,6 +101,9 @@ export interface DNSDetail {
   rcode?: string;
   authoritative?: boolean;
   recursionAvailable?: boolean;
+  outcome?: "answer" | "nxdomain" | "servfail" | "refused" | "nodata" | "no-reply" | "other";
+  transport?: "udp" | "tcp";
+  truncated?: boolean;
 }
 
 export interface RedisDetail {
@@ -225,6 +228,8 @@ export interface Entry {
   response: Payload;
   status: "success" | "warning" | "error" | "";
   statusCode: number;
+  pairing?: "unpaired-request" | "unpaired-response";
+  pairingReason?: string;
   l4?: L4Info;
   seq?: number;
   // EXT-3: end-to-end correlation id (traceparent trace-id / x-request-id /

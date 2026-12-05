@@ -199,17 +199,18 @@ var maxFlows = 100000
 // periodic sweeps (flushFlows for p.flows, gc for the pairing maps) already
 // reap stale entries properly, by timestamp, every 15s; this cap only matters
 // for the burst between those cycles. Callers must hold the mutex guarding m.
-func evictOverCapLocked[V any](m map[string]V, cap int, counter *atomic.Uint64) {
+func evictOverCapLocked[K comparable, V any](m map[K]V, cap int, counter *atomic.Uint64) (evicted V) {
 	if len(m) <= cap {
 		return
 	}
-	for k := range m {
+	for k, v := range m {
 		delete(m, k)
 		if counter != nil {
 			counter.Add(1)
 		}
-		return
+		return v
 	}
+	return
 }
 
 // evictOverCapLocked applies the cap above to p.flows. Callers must hold flowMu.

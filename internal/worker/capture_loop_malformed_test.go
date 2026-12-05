@@ -91,7 +91,7 @@ waitHTTP:
 	waitForBool(t, func() bool {
 		p.mu.Lock()
 		defer p.mu.Unlock()
-		return len(p.afPacketStreams) == 0
+		return len(p.pairingStreams) == 0
 	}, true, "all TCP consumers drained")
 	cancel()
 	select {

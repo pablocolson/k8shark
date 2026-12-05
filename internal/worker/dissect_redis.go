@@ -92,6 +92,7 @@ func (p *pipeline) consumeRedisID(c connID, r io.Reader, isRequest bool, proto a
 
 	// Response side: server -> client. On this flow Src is the server.
 	srv, cli := c.endpoints()
+	flow := c.responseFlow(proto)
 	for {
 		v, err := parseRESP(br)
 		if err != nil {
@@ -111,7 +112,7 @@ func (p *pipeline) consumeRedisID(c connID, r io.Reader, isRequest bool, proto a
 		if reply == "" {
 			reply = summary
 		}
-		p.completeResponse(key, api.Payload{
+		p.completeResponse(flow, api.Payload{
 			Summary: summary,
 			Body:    body,
 			Size:    len(body),

@@ -59,7 +59,7 @@ func (p *pipeline) consumePostgresID(c connID, r io.Reader, isRequest bool) {
 		p.pgRequests(br, cr, key, src, dst)
 		return
 	}
-	p.pgResponses(br, cr, key)
+	p.pgResponses(br, cr, c.responseFlow(api.ProtocolPostgres))
 }
 
 func (p *pipeline) pgRequests(br *bufio.Reader, cr *capReader, key string, src, dst api.Endpoint) {
@@ -124,7 +124,7 @@ func (p *pipeline) pgRequests(br *bufio.Reader, cr *capReader, key string, src, 
 	}
 }
 
-func (p *pipeline) pgResponses(br *bufio.Reader, cr *capReader, key string) {
+func (p *pipeline) pgResponses(br *bufio.Reader, cr *capReader, flow responseFlow) {
 	if err := skipLeadingUntyped(br); err != nil {
 		return
 	}
@@ -139,13 +139,13 @@ func (p *pipeline) pgResponses(br *bufio.Reader, cr *capReader, key string) {
 	// cycle. Extended-protocol Executes keep completing per result.
 	var batch []pgResult
 	complete := func(r pgResult) {
-		if req, ok := p.peekPendingRequest(key); ok && req.Postgres == nil {
+		if req, ok := p.peekPendingRequest(flow.key); ok && req.Postgres == nil {
 			if len(batch) < pgMaxBatch {
 				batch = append(batch, r)
 				return
 			}
 		}
-		p.completeResponse(key, r.payload, 0, r.status, time.Time{})
+		p.completeResponse(flow, r.payload, 0, r.status, time.Time{})
 	}
 	for {
 		// DataRow ('D') is only counted, so its payload — the bulk of a big
@@ -155,7 +155,7 @@ func (p *pipeline) pgResponses(br *bufio.Reader, cr *capReader, key string) {
 			if len(batch) > 0 {
 				// Stream ended (or misframed) before ReadyForQuery: still answer
 				// the query with what was seen.
-				p.completeResponse(key, mergePGResults(batch), 0, batchStatus(batch), time.Time{})
+				p.completeResponse(flow, mergePGResults(batch), 0, batchStatus(batch), time.Time{})
 			}
 			return
 		}
@@ -166,7 +166,7 @@ func (p *pipeline) pgResponses(br *bufio.Reader, cr *capReader, key string) {
 			rows++
 		case 'Z': // ReadyForQuery: 1-byte transaction status (I|T|E)
 			if len(batch) > 0 {
-				p.completeResponse(key, mergePGResults(batch), 0, batchStatus(batch), time.Time{})
+				p.completeResponse(flow, mergePGResults(batch), 0, batchStatus(batch), time.Time{})
 				batch = batch[:0]
 			}
 			if len(payload) >= 1 {

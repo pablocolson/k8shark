@@ -206,6 +206,9 @@ type DNSDetail struct {
 	Rcode         string        `json:"rcode,omitempty"`
 	Authoritative bool          `json:"authoritative,omitempty"`
 	RecursionAvl  bool          `json:"recursionAvailable,omitempty"`
+	Outcome       string        `json:"outcome,omitempty"`
+	Transport     string        `json:"transport,omitempty"`
+	Truncated     bool          `json:"truncated,omitempty"` // DNS header TC bit
 }
 
 // RedisDetail is the rich RESP request/response extras.
@@ -293,6 +296,11 @@ const (
 	KafkaUnknown KafkaDecodeState = "unknown" // no outcome decoded
 )
 
+const (
+	PairingUnpairedRequest  = "unpaired-request"
+	PairingUnpairedResponse = "unpaired-response"
+)
+
 // Entry is a single captured L7 interaction. It is the atomic unit streamed
 // from worker -> hub -> front.
 type Entry struct {
@@ -312,6 +320,9 @@ type Entry struct {
 	// StatusCode is a protocol-agnostic numeric code (HTTP status, etc.) used
 	// for quick colouring in the UI.
 	StatusCode int `json:"statusCode"`
+	// Pairing marks a one-sided observation for which no latency was measured.
+	Pairing       string `json:"pairing,omitempty"`
+	PairingReason string `json:"pairingReason,omitempty"`
 	// L4 is connection-level L2/L3/L4 metadata for TCP/UDP entries (nil for
 	// entries captured mid-connection or without header context).
 	L4 *L4Info `json:"l4,omitempty"`

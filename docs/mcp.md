@@ -104,6 +104,11 @@ too large for an empty page uses shorter previews and sets
 The hub increases `get_timeline`'s bucket width when needed to fit the full
 time range. Use the returned `bucketSeconds` for the effective width.
 
+For DNS diagnostics, use `dns.outcome`, `dns.transport`, or `dns.truncated` in
+`list_entries` filters. For example, `dns.outcome == "no-reply"` finds queries
+with no observed reply, not confirmed timeouts. `pairing` selects one-sided
+observations; see the [IFL field reference](ifl.md).
+
 For `/api/summary` and `get_traffic_summary`, `total` counts each matching
 entry once. With `groupCountMode: "distinctEndpoints"` (workload or namespace),
 traffic between different known groups counts once in each; traffic within the

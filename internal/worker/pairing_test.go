@@ -2,11 +2,120 @@ package worker
 
 import (
 	"bytes"
+	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/gopacket/layers"
+	"github.com/pablocolson/k8shark/pkg/api"
 )
+
+func TestHTTPPairingBacklogDoesNotShift(t *testing.T) {
+	s := newSink("", "", "n", discardLogger())
+	s.ch = make(chan *api.Entry, reqBacklogCap+4)
+	p := newPipeline(s, "n", "1.2.3.4", discardLogger())
+	rNet, rTr, sNet, sTr := flows(40000, 80)
+
+	var requests strings.Builder
+	for i := 0; i <= reqBacklogCap; i++ {
+		fmt.Fprintf(&requests, "GET /%d HTTP/1.1\r\nHost: x\r\n\r\n", i)
+	}
+	p.consumeHTTP(rNet, rTr, strings.NewReader(requests.String()))
+	p.consumeHTTP(sNet, sTr, strings.NewReader("HTTP/1.1 500 Error\r\nContent-Length: 0\r\n\r\n"+
+		"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"))
+
+	var requestsSeen, responsesSeen int
+	for _, e := range drain(s) {
+		switch {
+		case e.Request.Path != "" && e.Response.StatusCode != 0:
+			t.Errorf("paired %s with %d after the backlog overflowed", e.Request.Path, e.Response.StatusCode)
+		case e.Request.Path != "":
+			requestsSeen++
+			if e.Pairing != api.PairingUnpairedRequest || e.PairingReason != pairingBacklog {
+				t.Errorf("request %s: pairing = %q (%q)", e.Request.Path, e.Pairing, e.PairingReason)
+			}
+		case e.Response.StatusCode != 0:
+			responsesSeen++
+			if e.Pairing != api.PairingUnpairedResponse || e.PairingReason != pairingBacklog {
+				t.Errorf("response %d: pairing = %q (%q)", e.Response.StatusCode, e.Pairing, e.PairingReason)
+			}
+		}
+	}
+	if requestsSeen != reqBacklogCap+1 || responsesSeen != 2 {
+		t.Errorf("got %d standalone requests and %d standalone responses, want %d and 2",
+			requestsSeen, responsesSeen, reqBacklogCap+1)
+	}
+}
+
+func TestHTTPPairingExpiryDoesNotShift(t *testing.T) {
+	s := newSink("", "", "n", discardLogger())
+	p := newPipeline(s, "n", "1.2.3.4", discardLogger())
+	rNet, rTr, sNet, sTr := flows(40000, 80)
+	key := connKey(rNet, rTr)
+	p.addPairingStream(key, true)
+	defer p.removePairingStream(key, true)
+	p.consumeHTTP(rNet, rTr, strings.NewReader("GET /old HTTP/1.1\r\nHost: x\r\n\r\n"+
+		"GET /fresh HTTP/1.1\r\nHost: x\r\n\r\n"))
+	p.mu.Lock()
+	p.conns[key].reqs[0].ts = time.Now().Add(-livePendingTimeout - time.Minute)
+	p.mu.Unlock()
+	p.gc()
+	p.gc() // a second sweep must not restore pairing on a live connection
+	p.consumeHTTP(rNet, rTr, strings.NewReader("GET /later HTTP/1.1\r\nHost: x\r\n\r\n"))
+	p.consumeHTTP(sNet, sTr, strings.NewReader("HTTP/1.1 500 Error\r\nContent-Length: 0\r\n\r\n"+
+		"HTTP/1.1 404 Missing\r\nContent-Length: 0\r\n\r\n"+
+		"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"))
+
+	wantRequests := map[string]bool{"/old": true, "/fresh": true, "/later": true}
+	wantResponses := map[int]bool{500: true, 404: true, 200: true}
+	for _, e := range drain(s) {
+		switch {
+		case e.Request.Path != "" && e.Response.StatusCode != 0:
+			t.Errorf("paired %s with %d after a pending request expired", e.Request.Path, e.Response.StatusCode)
+		case wantRequests[e.Request.Path] && e.Pairing == api.PairingUnpairedRequest:
+			delete(wantRequests, e.Request.Path)
+		case wantResponses[e.Response.StatusCode] && e.Pairing == api.PairingUnpairedResponse:
+			delete(wantResponses, e.Response.StatusCode)
+		default:
+			t.Errorf("unexpected entry: %+v", e)
+		}
+	}
+	if len(wantRequests)+len(wantResponses) != 0 {
+		t.Errorf("missing standalone requests %v or responses %v", wantRequests, wantResponses)
+	}
+}
+
+// A request that is merely slow on a still-open capture stream (a long-poll,
+// a 45s SQL query) is not a hole: gc must leave the connection paired, so
+// the slow response still lands on its own request and later pairs too.
+func TestHTTPSlowResponseOnLiveStreamStaysPaired(t *testing.T) {
+	s := newSink("", "", "n", discardLogger())
+	p := newPipeline(s, "n", "1.2.3.4", discardLogger())
+	rNet, rTr, sNet, sTr := flows(40001, 80)
+	key := connKey(rNet, rTr)
+	p.addPairingStream(key, true)
+	defer p.removePairingStream(key, true)
+	p.consumeHTTP(rNet, rTr, strings.NewReader("GET /slow HTTP/1.1\r\nHost: x\r\n\r\n"+
+		"GET /next HTTP/1.1\r\nHost: x\r\n\r\n"))
+	p.mu.Lock()
+	p.conns[key].reqs[0].ts = time.Now().Add(-time.Minute) // past the 30s dead-stream cutoff
+	p.mu.Unlock()
+	p.gc()
+	p.consumeHTTP(sNet, sTr, strings.NewReader("HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 0\r\n\r\n"+
+		"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"))
+
+	want := map[string]int{"/slow": 504, "/next": 200}
+	for _, e := range drain(s) {
+		if e.Pairing != "" || want[e.Request.Path] != e.Response.StatusCode {
+			t.Errorf("entry %s -> %d (pairing %q %q), want %v", e.Request.Path, e.Response.StatusCode, e.Pairing, e.PairingReason, want)
+		}
+		delete(want, e.Request.Path)
+	}
+	if len(want) != 0 {
+		t.Errorf("missing paired entries %v", want)
+	}
+}
 
 // Requests without responses must stay within each map's cap before GC runs.
 func TestMaxPendingCapEvicts(t *testing.T) {

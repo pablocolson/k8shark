@@ -490,6 +490,32 @@ func TestCompileFilterErrors(t *testing.T) {
 	}
 }
 
+func TestCompileFilterDNSObservation(t *testing.T) {
+	tests := []struct {
+		filter string
+		entry  *api.Entry
+		want   bool
+	}{
+		{`dns.outcome == "no-reply" and pairing == "unpaired-request" and dns.transport == "udp"`,
+			&api.Entry{Protocol: api.ProtocolDNS, Pairing: api.PairingUnpairedRequest,
+				Request: api.Payload{DNS: &api.DNSDetail{Outcome: "no-reply", Transport: "udp"}}}, true},
+		{`dns.transport == "tcp" and dns.truncated == true`,
+			&api.Entry{Protocol: api.ProtocolDNS, Request: api.Payload{DNS: &api.DNSDetail{Transport: "tcp"}},
+				Response: api.Payload{DNS: &api.DNSDetail{Transport: "tcp", Truncated: true}}}, true},
+		{`dns.truncated == false`, &api.Entry{Protocol: api.ProtocolDNS,
+			Response: api.Payload{DNS: &api.DNSDetail{Rcode: "NOERROR"}}}, false},
+	}
+	for _, tt := range tests {
+		pred, err := CompileFilter(tt.filter)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := pred(tt.entry); got != tt.want {
+			t.Errorf("%s matched = %v, want %v", tt.filter, got, tt.want)
+		}
+	}
+}
+
 // Latency and workload are first-class filter fields — the two most common
 // debugging pivots ("what's slow?", "which service?").
 func TestCompileFilterLatencyAndWorkload(t *testing.T) {
