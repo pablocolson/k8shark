@@ -299,8 +299,27 @@ type MySQLDetail struct {
 	// itself reuses the shared Payload.Query field.
 	Command string `json:"command,omitempty"`
 	// ErrorCode/ErrorMessage decode an ERR packet on the response side.
-	ErrorCode    int    `json:"errorCode,omitempty"`
-	ErrorMessage string `json:"errorMessage,omitempty"`
+	ErrorCode    int           `json:"errorCode,omitempty"`
+	ErrorMessage string        `json:"errorMessage,omitempty"`
+	SQLState     string        `json:"sqlstate,omitempty"`
+	ResultState  string        `json:"resultState,omitempty"` // complete|partial|error
+	ResultCount  int           `json:"resultCount,omitempty"`
+	RowsReturned int           `json:"rowsReturned,omitempty"`
+	RowsAffected uint64        `json:"rowsAffected,omitempty"`
+	Results      []MySQLResult `json:"results,omitempty"`
+}
+
+type MySQLResult struct {
+	Kind         string        `json:"kind"` // rows|ok|error
+	RowsReturned int           `json:"rowsReturned,omitempty"`
+	RowsAffected uint64        `json:"rowsAffected,omitempty"`
+	ColumnCount  int           `json:"columnCount,omitempty"`
+	Columns      []MySQLColumn `json:"columns,omitempty"`
+}
+
+type MySQLColumn struct {
+	Name string `json:"name"`
+	Type string `json:"type"`
 }
 
 // MongoDetail is the rich MongoDB request/response extras (DIS-11). The command

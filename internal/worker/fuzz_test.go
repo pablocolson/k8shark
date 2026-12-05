@@ -93,6 +93,12 @@ func FuzzConsumeMySQL(f *testing.F) {
 	f.Add(comQueryPacket("UPDATE t SET x=1"), mysqlPacket(1, []byte{0x00, 0x03, 0x00, 0x02, 0x00, 0x00, 0x00}))
 	errPayload := append([]byte{0xff, 0x7a, 0x04, '#'}, "42S02Table 'shop.nope' doesn't exist"...)
 	f.Add(comQueryPacket("SELECT * FROM nope"), mysqlPacket(1, errPayload))
+	f.Add(comQueryPacket("CALL report()"), mysqlReplies(
+		[]byte{1}, mysqlIDColumn, []byte{1, '7'}, []byte{0xfe, 0, 0, 0x0a, 0, 0, 0}, errPayload,
+	))
+	f.Add(mysqlPacket(0, []byte{comStmtExecute, 1, 0, 0, 0, 0, 1, 0, 0, 0}), mysqlReplies(
+		[]byte{1}, mysqlIDColumn, []byte{0xfe, 0, 0, 2, 0}, []byte{0, 0, 42, 0, 0, 0}, []byte{0xfe, 0, 0, 2, 0},
+	))
 	f.Fuzz(func(t *testing.T, request, response []byte) {
 		fuzzTCPExchange(mysqlPort, request, response)
 	})

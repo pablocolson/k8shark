@@ -108,6 +108,30 @@ describe("EntryDetail", () => {
     expect(screen.queryByText("no data")).not.toBeInTheDocument();
   });
 
+  it("distinguishes partial MySQL capture from a server error while showing observed results", async () => {
+    const user = userEvent.setup();
+    const entry: Entry = {
+      ...httpEntry, protocol: "mysql", status: "warning", statusCode: 0,
+      request: { query: "CALL report()", mysql: { command: "COM_QUERY" } },
+      response: { mysql: {
+        resultState: "partial", resultCount: 1, rowsReturned: 2,
+        results: [{ kind: "rows", rowsReturned: 2, columnCount: 1, columns: [{ name: "id", type: "LONG" }] }],
+      } },
+    };
+    const { rerender } = render(<EntryDetail entry={entry} onClose={vi.fn()} />);
+    expect(screen.getByRole("row", { name: "result state partial capture" })).toBeInTheDocument();
+    expect(screen.queryByRole("row", { name: /SQLSTATE/ })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("tab", { name: "response" }));
+    expect(screen.getByText("2 rows returned · id (LONG)")).toBeInTheDocument();
+
+    rerender(<EntryDetail entry={{
+      ...entry, status: "error", response: { mysql: { resultState: "error", sqlstate: "70100", errorCode: 1317 } },
+    }} onClose={vi.fn()} />);
+    expect(screen.getByRole("row", { name: "SQLSTATE 70100" })).toBeInTheDocument();
+    expect(screen.getByRole("row", { name: "error code 1317" })).toBeInTheDocument();
+    expect(screen.queryByText("partial capture")).not.toBeInTheDocument();
+  });
+
   it("calls onClose from the close button", async () => {
     const user = userEvent.setup();
     const onClose = vi.fn();

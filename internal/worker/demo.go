@@ -604,16 +604,32 @@ func genMySQL(rnd *rand.Rand, e *api.Entry) {
 		Query: q, Summary: q,
 		MySQL: &api.MySQLDetail{Command: "COM_QUERY"},
 	}
+	if rnd.Intn(5) == 0 {
+		e.Request.Query, e.Request.Summary = "CALL report()", "CALL report()"
+		e.Response = api.Payload{Summary: "2 results (3 rows returned, 1 affected)", RowCount: 3, MySQL: &api.MySQLDetail{
+			ResultState: mysqlResultComplete, ResultCount: 2, RowsReturned: 3, RowsAffected: 1,
+			Results: []api.MySQLResult{
+				{Kind: "rows", RowsReturned: 3, ColumnCount: 1, Columns: []api.MySQLColumn{{Name: "id", Type: "LONG"}}},
+				{Kind: "ok", RowsAffected: 1},
+			},
+		}}
+		e.Status = "success"
+		return
+	}
 	if rnd.Intn(20) == 0 {
 		e.Response = api.Payload{
 			Summary: "ERROR 1146: Table 'shop.nope' doesn't exist",
-			MySQL:   &api.MySQLDetail{ErrorCode: 1146, ErrorMessage: "Table 'shop.nope' doesn't exist"},
+			MySQL: &api.MySQLDetail{
+				ErrorCode: 1146, ErrorMessage: "Table 'shop.nope' doesn't exist",
+				SQLState: "42S02", ResultState: mysqlResultError,
+			},
 		}
 		e.Status, e.StatusCode = "error", 0
 		return
 	}
 	rows := rnd.Intn(50)
-	e.Response = api.Payload{Summary: strconv.Itoa(rows) + " rows", RowCount: rows}
+	e.Response = api.Payload{Summary: strconv.Itoa(rows) + " rows", RowCount: rows,
+		MySQL: &api.MySQLDetail{ResultState: mysqlResultComplete, ResultCount: 1, RowsReturned: rows}}
 	e.Status, e.StatusCode = "success", 0
 }
 

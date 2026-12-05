@@ -305,9 +305,7 @@ function OverviewTab({ entry }: { entry: Entry }) {
   } else if (proto === "mysql") {
     push(rows, "query", rq.query);
     push(rows, "command", rq.mysql?.command);
-    push(rows, "rows", rs.rowCount);
-    push(rows, "error code", rs.mysql?.errorCode);
-    push(rows, "error", rs.mysql?.errorMessage);
+    mysqlResponseRows(rows, rs);
   } else if (proto === "mongodb") {
     push(rows, "command", rq.mongo?.command);
     push(rows, "collection", rq.mongo?.collection);
@@ -440,9 +438,7 @@ function MessageTab({
       push(rows, "query", p.query);
       push(rows, "command", p.mysql?.command);
     } else {
-      push(rows, "rows", p.rowCount);
-      push(rows, "error code", p.mysql?.errorCode);
-      push(rows, "error", p.mysql?.errorMessage);
+      mysqlResponseRows(rows, p);
     }
   } else if (protocol === "mongodb") {
     if (side === "request") {
@@ -503,6 +499,23 @@ function MessageTab({
         />
       )}
       {p.postgres?.error && <PGErrorBlock err={p.postgres.error} />}
+      {p.mysql?.results && p.mysql.results.length > 0 && (
+        <ListBlock
+          title={`results (${p.mysql.results.length} of ${p.mysql.resultCount ?? p.mysql.results.length})`}
+          items={p.mysql.results.map((result) => {
+            if (result.kind === "error") return "Server error";
+            if (result.kind === "ok") return `${result.rowsAffected ?? 0} rows affected`;
+            const columns = result.columns?.map(({ name, type }) => `${name} (${type})`).join(", ");
+            const shown = result.columns?.length ?? 0;
+            const total = result.columnCount ?? shown;
+            return [
+              `${result.rowsReturned ?? 0} rows returned`,
+              columns,
+              shown < total ? `${shown} of ${total} columns shown` : undefined,
+            ].filter(Boolean).join(" · ");
+          })}
+        />
+      )}
       {p.dns?.questions && p.dns.questions.length > 0 && (
         <RecordTable title="questions" recs={p.dns.questions.map((q) => ({ name: q.name, type: q.type, data: q.class || "" }))} />
       )}
@@ -676,6 +689,22 @@ function L4Tab({ l4 }: { l4: L4Info }) {
 // --- shared building blocks --------------------------------------------------
 
 type Row = [string, string];
+
+function mysqlResponseRows(rows: Row[], payload: Payload) {
+  const d = payload.mysql;
+  if (d?.resultState) {
+    push(rows, "result state", d.resultState === "partial" ? "partial capture" : d.resultState);
+    if (d.resultCount) {
+      push(rows, "rows returned", String(d.rowsReturned ?? 0));
+      push(rows, "rows affected", String(d.rowsAffected ?? 0));
+    }
+  } else {
+    push(rows, "rows", payload.rowCount);
+  }
+  push(rows, "SQLSTATE", d?.sqlstate);
+  push(rows, "error code", d?.errorCode);
+  push(rows, "error", d?.errorMessage);
+}
 
 function kafkaResponseRows(rows: Row[], k: KafkaDetail | undefined) {
   push(rows, "decode state", k?.decodeState);

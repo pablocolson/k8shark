@@ -87,7 +87,9 @@ user-visible capability.
 - **PostgreSQL** (simple + extended query, named portals and bind params, Sync error recovery, returned vs
   affected rows, SQLSTATE errors, current-cycle tx status, bounded per-statement simple-query results,
   PortalSuspended).
-- **MySQL/MariaDB** (COM_QUERY, prepared statements incl. PREPARE_OK definition blocks, result sets, errors).
+- **MySQL/MariaDB** (COM_QUERY, prepared statements incl. PREPARE_OK definition blocks, text and binary rows,
+  chained results with bounded column metadata, returned vs affected rows, SQLSTATE and partial-capture
+  status).
 - **MongoDB** (OP_MSG / OP_QUERY / OP_REPLY, command, collection, database, ok/errmsg).
 - **Kafka** (correlation-id pairing, API key/version, topic, client id; Produce errors per partition,
   consumer-group RPC outcomes and group ids; `decodeState` decoded/partial/unknown — undecoded outcomes get a

@@ -288,19 +288,17 @@ func TestMySQLStmtPrepareKeepsPairing(t *testing.T) {
 		req = append(req, mysqlPacket(0, append([]byte{comStmtPrepare}, "SELECT a, b FROM t WHERE id = ?"...))...)
 		req = append(req, comQueryPacket("UPDATE t SET x=1")...)
 
-		eof := mysqlPacket(0, []byte{0xfe, 0x00, 0x00, 0x02, 0x00})
-		var resp []byte
+		eof := []byte{0xfe, 0x00, 0x00, 0x02, 0x00}
 		// PREPARE_OK: stmt 1, 2 columns, 1 param, filler, 0 warnings.
-		resp = append(resp, mysqlPacket(1, []byte{0x00, 1, 0, 0, 0, 2, 0, 1, 0, 0, 0, 0})...)
-		resp = append(resp, mysqlPacket(2, []byte{0x03, 'd', 'e', 'f', 0x01})...) // param def
+		packets := [][]byte{{0x00, 1, 0, 0, 0, 2, 0, 1, 0, 0, 0, 0}, mysqlIDColumn}
 		if legacyEOF {
-			resp = append(resp, eof...)
+			packets = append(packets, eof)
 		}
-		resp = append(resp, mysqlPacket(3, []byte{0x03, 'd', 'e', 'f', 0x01})...) // col a
-		resp = append(resp, mysqlPacket(4, []byte{0x03, 'd', 'e', 'f', 0x02})...) // col b
+		packets = append(packets, mysqlIDColumn, mysqlIDColumn)
 		if legacyEOF {
-			resp = append(resp, eof...)
+			packets = append(packets, eof)
 		}
+		resp := mysqlReplies(packets...)
 		// OK for the UPDATE: 3 affected rows.
 		resp = append(resp, mysqlPacket(1, []byte{0x00, 0x03, 0x00, 0x02, 0x00, 0x00, 0x00})...)
 
