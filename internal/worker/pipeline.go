@@ -1446,10 +1446,22 @@ func (p *pipeline) gc() {
 
 	// Requests are append-ordered: once the oldest expires there is a hole,
 	// so even the newer requests on that connection are no longer pairable.
+	//
+	// A connection whose capture stream is still open is not a hole, though:
+	// its oldest request is just slow (a long-poll, a 45s SQL query, a
+	// BLPOP 60). Invalidating it would leave a pooled connection unpaired for
+	// the rest of its life over one slow call, and its memory is already
+	// bounded by reqBacklogCap. Live streams therefore only expire past
+	// livePendingTimeout, a backstop against a dissector that stopped reading
+	// responses; the 30s cutoff stays for connections no stream feeds.
+	liveCutoff := time.Now().Add(-livePendingTimeout)
 	p.mu.Lock()
 	var stale []string
 	for k, cs := range p.conns {
-		if cs.unsynced == "" && (len(cs.reqs) == 0 || cs.reqs[0].ts.Before(cutoff)) {
+		if cs.unsynced != "" {
+			continue
+		}
+		if len(cs.reqs) == 0 || cs.reqs[0].ts.Before(p.pendingCutoffLocked(k, cutoff, liveCutoff)) {
 			stale = append(stale, k)
 		}
 	}
@@ -1471,7 +1483,7 @@ func (p *pipeline) gc() {
 			}
 			if len(cs.reqs) == 0 {
 				delete(p.conns, k)
-			} else if cs.reqs[0].ts.Before(cutoff) {
+			} else if cs.reqs[0].ts.Before(p.pendingCutoffLocked(k, cutoff, liveCutoff)) {
 				retired = append(retired, struct {
 					key  string
 					reqs []*pendingReq
@@ -1483,6 +1495,20 @@ func (p *pipeline) gc() {
 			p.emitUnpairedRequests(conn.key, conn.reqs, pairingExpired)
 		}
 	}
+}
+
+// livePendingTimeout is how long a request may wait for its response on a
+// connection whose capture stream is still open before gc treats it as a hole.
+const livePendingTimeout = 10 * time.Minute
+
+// pendingCutoffLocked picks gc's expiry cutoff for one connection: the long
+// live-stream backstop while a capture stream still feeds it, the normal
+// cutoff otherwise. Caller holds p.mu.
+func (p *pipeline) pendingCutoffLocked(key string, cutoff, liveCutoff time.Time) time.Time {
+	if stream := p.pairingStreams[key]; stream != nil && stream.refs > 0 {
+		return liveCutoff
+	}
+	return cutoff
 }
 
 // --- helpers ----------------------------------------------------------------

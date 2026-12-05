@@ -58,7 +58,7 @@ func TestHTTPPairingExpiryDoesNotShift(t *testing.T) {
 	p.consumeHTTP(rNet, rTr, strings.NewReader("GET /old HTTP/1.1\r\nHost: x\r\n\r\n"+
 		"GET /fresh HTTP/1.1\r\nHost: x\r\n\r\n"))
 	p.mu.Lock()
-	p.conns[key].reqs[0].ts = time.Now().Add(-time.Minute)
+	p.conns[key].reqs[0].ts = time.Now().Add(-livePendingTimeout - time.Minute)
 	p.mu.Unlock()
 	p.gc()
 	p.gc() // a second sweep must not restore pairing on a live connection
@@ -83,6 +83,37 @@ func TestHTTPPairingExpiryDoesNotShift(t *testing.T) {
 	}
 	if len(wantRequests)+len(wantResponses) != 0 {
 		t.Errorf("missing standalone requests %v or responses %v", wantRequests, wantResponses)
+	}
+}
+
+// A request that is merely slow on a still-open capture stream (a long-poll,
+// a 45s SQL query) is not a hole: gc must leave the connection paired, so
+// the slow response still lands on its own request and later pairs too.
+func TestHTTPSlowResponseOnLiveStreamStaysPaired(t *testing.T) {
+	s := newSink("", "", "n", discardLogger())
+	p := newPipeline(s, "n", "1.2.3.4", discardLogger())
+	rNet, rTr, sNet, sTr := flows(40001, 80)
+	key := connKey(rNet, rTr)
+	p.addPairingStream(key, true)
+	defer p.removePairingStream(key, true)
+	p.consumeHTTP(rNet, rTr, strings.NewReader("GET /slow HTTP/1.1\r\nHost: x\r\n\r\n"+
+		"GET /next HTTP/1.1\r\nHost: x\r\n\r\n"))
+	p.mu.Lock()
+	p.conns[key].reqs[0].ts = time.Now().Add(-time.Minute) // past the 30s dead-stream cutoff
+	p.mu.Unlock()
+	p.gc()
+	p.consumeHTTP(sNet, sTr, strings.NewReader("HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 0\r\n\r\n"+
+		"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"))
+
+	want := map[string]int{"/slow": 504, "/next": 200}
+	for _, e := range drain(s) {
+		if e.Pairing != "" || want[e.Request.Path] != e.Response.StatusCode {
+			t.Errorf("entry %s -> %d (pairing %q %q), want %v", e.Request.Path, e.Response.StatusCode, e.Pairing, e.PairingReason, want)
+		}
+		delete(want, e.Request.Path)
+	}
+	if len(want) != 0 {
+		t.Errorf("missing paired entries %v", want)
 	}
 }
 
