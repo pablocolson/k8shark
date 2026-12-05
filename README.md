@@ -240,7 +240,8 @@ helm upgrade k8shark helm/k8shark --reuse-values \
 ```
 
 The hub (not the workers) opens one gRPC stream to hubble-relay, filtered to
-PolicyVerdict and Drop events, only while someone is viewing. It needs read
+PolicyVerdict and Drop events, by default only while someone is viewing.
+Set `cilium.hubble.alwaysOn=true` to keep streaming without viewers. It needs read
 access to `ciliumnetworkpolicies`, `ciliumclusterwidenetworkpolicies` and
 `networkpolicies` (added to its ClusterRole by the chart) for the inventory.
 Filter fields: `policy.verdict`, `policy.name` (`namespace/name`, bare name
@@ -254,6 +255,13 @@ The optional hub mirror sends selected reconstructed HTTP requests to CrowdSec
 AppSec during capture and annotates entries with `appsec.action`. It never
 blocks traffic. See the [AppSec setup guide](docs/crowdsec-appsec.md) for Helm
 settings and the notification-only profile needed to protect internal IPs.
+
+### Namespace isolation
+
+Enable `isolation.enabled` for the **Namespaces** dashboard, cross-namespace
+counters and suspected ingress hairpin detection. See the [namespace isolation
+guide](docs/namespace-isolation.md) for audit-first rollout, alerting and
+coverage limits.
 
 ## Protocols dissected
 

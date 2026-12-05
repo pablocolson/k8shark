@@ -64,6 +64,16 @@ rules:
     resources: ["networkpolicies"]
     verbs: ["get", "list"]
   {{- end }}
+  {{- if and .Values.isolation.enabled .Values.isolation.ingress.hostsFromIngress }}
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["ingresses"]
+    verbs: ["get", "list"]
+  {{- end }}
+  {{- if and .Values.isolation.enabled .Values.isolation.ingress.hostsFromIngressRoute }}
+  - apiGroups: ["traefik.io", "traefik.containo.us"]
+    resources: ["ingressroutes", "ingressroutetcps"]
+    verbs: ["get", "list"]
+  {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -192,6 +202,9 @@ spec:
             {{- end }}
             {{- if .Values.cilium.hubble.enabled }}
             - --hubble-relay={{ .Values.cilium.hubble.relayAddress }}
+            {{- if .Values.cilium.hubble.alwaysOn }}
+            - --hubble-always-on
+            {{- end }}
             {{- with .Values.cilium.hubble.tls }}
             {{- if .enabled }}
             - --hubble-tls
@@ -204,6 +217,19 @@ spec:
             - --hubble-tls-server-name={{ . }}
             {{- end }}
             {{- end }}
+            {{- end }}
+            {{- end }}
+            {{- if .Values.isolation.enabled }}
+            - --isolation
+            - {{ printf "--isolation-ingress-namespace=%s" .Values.isolation.ingress.namespace | quote }}
+            - {{ printf "--isolation-ingress-selector=%s" (.Values.isolation.ingress.selector | replace "$" "$$") | quote }}
+            - --isolation-hosts-from-ingress={{ .Values.isolation.ingress.hostsFromIngress }}
+            - --isolation-hosts-from-ingressroute={{ .Values.isolation.ingress.hostsFromIngressRoute }}
+            {{- range .Values.isolation.allowedNamespaces }}
+            - {{ printf "--isolation-allowed-namespace=%s" . | quote }}
+            {{- end }}
+            {{- range .Values.isolation.allowedPairs }}
+            - {{ printf "--isolation-allowed-pair=%s" . | quote }}
             {{- end }}
             {{- end }}
             {{- if .Values.hub.bufferSize }}

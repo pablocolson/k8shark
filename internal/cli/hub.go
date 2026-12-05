@@ -30,6 +30,7 @@ func hubCmd() *cobra.Command {
 	var captureDefaultDuration, captureMaxDuration, captureIdleTimeout time.Duration
 	var hubble hub.HubbleOptions
 	var appSec hub.AppSecOptions
+	var isolation hub.IsolationOptions
 	cmd := &cobra.Command{
 		Use:   "hub",
 		Short: "Run the hub server (aggregates worker traffic, serves the API)",
@@ -54,6 +55,12 @@ func hubCmd() *cobra.Command {
 			if (tlsCert == "") != (tlsKey == "") {
 				return fmt.Errorf("--tls-cert and --tls-key must be set together")
 			}
+			if hubble.AlwaysOn && hubble.Relay == "" {
+				return fmt.Errorf("--hubble-always-on requires --hubble-relay")
+			}
+			if err := isolation.Validate(); err != nil {
+				return err
+			}
 			s := hub.New(log, hub.Options{
 				UIDir:                  uiDir,
 				APIToken:               apiToken,
@@ -76,6 +83,7 @@ func hubCmd() *cobra.Command {
 				CaptureIdleTimeout:     captureIdleTimeout,
 				Hubble:                 hubble,
 				AppSec:                 appSec,
+				Isolation:              isolation,
 			})
 			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
@@ -102,6 +110,7 @@ func hubCmd() *cobra.Command {
 	cmd.Flags().DurationVar(&captureDefaultDuration, "capture-default-duration", 15*time.Minute, "default on-demand capture session duration")
 	cmd.Flags().DurationVar(&captureMaxDuration, "capture-max-duration", time.Hour, "maximum on-demand capture session duration")
 	cmd.Flags().StringVar(&hubble.Relay, "hubble-relay", "", "stream Cilium policy verdicts from this hubble-relay host:port (e.g. hubble-relay.kube-system.svc:80); empty disables")
+	cmd.Flags().BoolVar(&hubble.AlwaysOn, "hubble-always-on", false, "stream policy verdicts even when there are no viewers")
 	cmd.Flags().BoolVar(&hubble.TLS, "hubble-tls", false, "connect to hubble-relay over TLS (plaintext h2c otherwise)")
 	cmd.Flags().StringVar(&hubble.CAFile, "hubble-tls-ca", "", "CA bundle verifying hubble-relay's certificate (default: system roots)")
 	cmd.Flags().StringVar(&hubble.CertFile, "hubble-tls-cert", "", "client certificate for hubble-relay mTLS")
@@ -115,5 +124,13 @@ func hubCmd() *cobra.Command {
 	cmd.Flags().IntVar(&appSec.MaxBodyBytes, "appsec-max-body-bytes", 4096, "maximum captured body bytes to send to AppSec (0 = headers only)")
 	cmd.Flags().DurationVar(&appSec.Timeout, "appsec-timeout", 2*time.Second, "timeout for each AppSec check")
 	cmd.Flags().DurationVar(&captureIdleTimeout, "capture-idle-timeout", 10*time.Minute, "stop a running on-demand session after this long with no dashboard/API/MCP activity (0 = only at expiry)")
+	cmd.Flags().BoolVar(&isolation.Enabled, "isolation", false, "detect and aggregate namespace crossings")
+	cmd.Flags().StringArrayVar(&isolation.AllowedNamespaces, "isolation-allowed-namespace", nil, "expected namespace (name, src:name, or dst:name); repeatable")
+	cmd.Flags().StringArrayVar(&isolation.AllowedPairs, "isolation-allowed-pair", nil, "expected directional crossing (source->destination); repeatable")
+	cmd.Flags().StringVar(&isolation.IngressNamespace, "isolation-ingress-namespace", "", "namespace containing the ingress controller (default: all namespaces)")
+	cmd.Flags().StringVar(&isolation.IngressSelector, "isolation-ingress-selector", hub.DefaultIngressSelector, "Kubernetes label selector matching the ingress controller pods and Services")
+	cmd.Flags().BoolVar(&isolation.HostsFromIngress, "isolation-hosts-from-ingress", true, "inventory host rules from Kubernetes Ingress")
+	cmd.Flags().BoolVar(&isolation.HostsFromIngressRoute, "isolation-hosts-from-ingressroute", true, "inventory host rules from Traefik IngressRoute and IngressRouteTCP")
+	cmd.Flags().BoolVar(&isolation.Demo, "isolation-demo", false, "use the local demo worker's synthetic ingress inventory (off-cluster only)")
 	return cmd
 }

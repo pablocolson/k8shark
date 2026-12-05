@@ -187,12 +187,13 @@ front:
 # needed) into the traffic table as protocol=cilium entries, filterable with
 # policy.verdict / policy.name / policy.direction / policy.dropReason, and
 # the Policies tab lists every CNP / CCNP / NetworkPolicy with live
-# allowed/denied counters. The stream only runs while someone has the
-# dashboard (or API/MCP) open. Requires Hubble with hubble-relay enabled in
+# allowed/denied counters. By default the stream only runs while someone has
+# the dashboard (or API/MCP) open. Requires Hubble with hubble-relay enabled in
 # Cilium; "allowed by"/"denied by" policy names need Cilium >= 1.15.
 cilium:
   hubble:
     enabled: false
+    alwaysOn: false
     relayAddress: hubble-relay.kube-system.svc.cluster.local:80
     tls:
       # enabled: relay serves TLS (Cilium hubble.relay.tls.server.enabled).
@@ -216,6 +217,21 @@ crowdsec:
     maxConcurrency: 4
     maxBodyBytes: 4096
     timeout: 2s
+
+isolation:
+  enabled: false
+  # Names apply to either side. Use src:name or dst:name for one side only.
+  allowedNamespaces: []
+  # Directional pairs, e.g. ["shop->payments"].
+  allowedPairs: []
+  ingress:
+    namespace: "" # all namespaces
+    selector: app.kubernetes.io/name=traefik # matches controller Pods and Services
+    hostsFromIngress: true
+    hostsFromIngressRoute: true
+  alerts:
+    enabled: false # requires the PrometheusRule CRD and a hub scrape
+    additionalLabels: {}
 
 capture:
   onDemand:

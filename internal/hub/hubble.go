@@ -17,8 +17,8 @@ package hub
 // Only two event types are requested: PolicyVerdict (one per new flow on an
 // endpoint with policy enforcement) and Drop. That is the policy story at a
 // rate far below Hubble's per-packet trace events. The stream only runs while
-// someone is looking (see Server.viewerActive): it needs no worker pod, and
-// it costs nothing while the dashboard is closed.
+// someone is looking (see Server.viewerActive) unless AlwaysOn is enabled.
+// It needs no worker pod.
 
 import (
 	"bufio"
@@ -44,8 +44,9 @@ import (
 
 // HubbleOptions configures the hubble-relay connection. Relay "" disables it.
 type HubbleOptions struct {
-	Relay string // host:port of hubble-relay, e.g. hubble-relay.kube-system.svc:80
-	TLS   bool   // dial with TLS (relay's tls.enabled); plaintext h2c otherwise
+	Relay    string // host:port of hubble-relay, e.g. hubble-relay.kube-system.svc:80
+	TLS      bool   // dial with TLS (relay's tls.enabled); plaintext h2c otherwise
+	AlwaysOn bool   // stream without viewers, for continuous detection
 	// CAFile / CertFile / KeyFile / ServerName configure TLS (mTLS when a
 	// client cert is given, as hubble-relay requires by default with TLS on).
 	CAFile, CertFile, KeyFile, ServerName string

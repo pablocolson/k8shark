@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -48,26 +49,41 @@ const (
 // containment rather than string equality. An empty expression matches
 // everything.
 func CompileFilter(expr string) (Predicate, error) {
+	pred, scoped, err := compileFilter(expr)
+	if !scoped || err != nil {
+		return pred, err
+	}
+	return func(e *api.Entry) bool {
+		for _, c := range e.Crossings {
+			if crossingMatches(e, c, pred) {
+				return true
+			}
+		}
+		return len(e.Crossings) == 0 && pred(e)
+	}, nil
+}
+
+func compileFilter(expr string) (Predicate, bool, error) {
 	expr = strings.TrimSpace(expr)
 	if expr == "" {
-		return func(*api.Entry) bool { return true }, nil
+		return func(*api.Entry) bool { return true }, false, nil
 	}
 	if len(expr) > maxFilterLen {
-		return nil, fmt.Errorf("filter too long (%d bytes, max %d)", len(expr), maxFilterLen)
+		return nil, false, fmt.Errorf("filter too long (%d bytes, max %d)", len(expr), maxFilterLen)
 	}
 	toks, err := lex(expr)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	p := &parser{toks: toks}
 	pred, err := p.parseOr()
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if p.pos != len(p.toks) {
-		return nil, fmt.Errorf("unexpected token %q", p.cur().val)
+		return nil, false, fmt.Errorf("unexpected token %q", p.cur().val)
 	}
-	return pred, nil
+	return pred, p.crossing, nil
 }
 
 // --- lexer -----------------------------------------------------------------
@@ -167,9 +183,10 @@ func lex(s string) ([]token, error) {
 // --- parser (recursive descent) --------------------------------------------
 
 type parser struct {
-	toks  []token
-	pos   int
-	depth int // recursion depth guard (nested parens / chained "not")
+	crossing bool // evaluate the whole expression against one crossing at a time
+	toks     []token
+	pos      int
+	depth    int // recursion depth guard (nested parens / chained "not")
 }
 
 func (p *parser) cur() token {
@@ -269,6 +286,7 @@ func (p *parser) parsePrimary() (Predicate, error) {
 
 func (p *parser) parseComparison() (Predicate, error) {
 	field := p.cur().val
+	p.crossing = p.crossing || strings.HasPrefix(strings.ToLower(field), "crossing.")
 	p.pos++
 	op := p.cur().val
 	p.pos++
@@ -334,6 +352,21 @@ func (p *parser) parseComparison() (Predicate, error) {
 	// nearly every entry). != is therefore built from the "==" matcher and
 	// negated as a whole.
 	fieldLower := strings.ToLower(field)
+	if fieldLower == "crossing.signal" {
+		matchOp := op
+		if op == "!=" {
+			matchOp = "=="
+		}
+		match, err := valueMatcher(field, matchOp, val)
+		if err != nil {
+			return nil, err
+		}
+		pred, err := buildFieldPredicate(field, match)
+		if op == "!=" && err == nil {
+			return func(e *api.Entry) bool { return !pred(e) }, nil
+		}
+		return pred, err
+	}
 	if fieldLower == "namespace" || fieldLower == "ns" {
 		matchOp := op
 		if op == "!=" {
@@ -443,6 +476,11 @@ func (p *parser) parseInList() ([]string, error) {
 // contains already use above), any other field its single resolved value.
 func buildFieldPredicate(field string, match func(actual string) bool) (Predicate, error) {
 	fieldLower := strings.ToLower(field)
+	if fieldLower == "crossing.signal" {
+		return func(e *api.Entry) bool {
+			return len(e.Crossings) > 0 && slices.ContainsFunc(e.Crossings[0].Signals, match)
+		}, nil
+	}
 	if fieldLower == "namespace" || fieldLower == "ns" {
 		return func(e *api.Entry) bool {
 			return match(e.Source.Namespace) || match(e.Destination.Namespace)
@@ -803,6 +841,21 @@ func fieldGetter(field string) func(*api.Entry) string {
 			}
 			return ""
 		}
+	case "crossing.src":
+		return crossingGetter(func(c api.NamespaceCrossing) string { return c.Src })
+	case "crossing.dst":
+		return crossingGetter(func(c api.NamespaceCrossing) string { return c.Dst })
+	case "crossing.via":
+		return crossingGetter(func(c api.NamespaceCrossing) string { return c.Via })
+	case "crossing.expected":
+		return crossingGetter(func(c api.NamespaceCrossing) string { return strconv.FormatBool(c.Expected) })
+	case "crossing.signal":
+		return crossingGetter(func(c api.NamespaceCrossing) string {
+			if len(c.Signals) != 0 {
+				return c.Signals[0]
+			}
+			return ""
+		})
 	case "policy.verdict", "verdict":
 		return func(e *api.Entry) string {
 			if e.Policy != nil {

@@ -91,6 +91,40 @@ it("opens the slowest requests in List with the same window and filter", async (
   expect(screen.queryByRole("button", { name: "load older" })).not.toBeInTheDocument();
 });
 
+it("pivots a namespace edge to List without losing the shared range or existing filter", async () => {
+  const request = vi.mocked(fetch);
+  const fallback = request.getMockImplementation()!;
+  request.mockImplementation((input, init) => String(input).startsWith("/api/namespaces/flows?") ? Promise.resolve(Response.json({
+    edges: [{
+      src: "shop", dst: "payments", via: "ingress", expected: false, signals: ["http-host"],
+      count: 1, lastSeen: entry.timestamp, ciliumVerdicts: { forwarded: 0, dropped: 0, audit: 0 },
+    }],
+    namespaces: ["payments", "shop"], inventory: { ready: true, hosts: 1, errors: [] },
+    coverage: {
+      enabled: true, captureActive: true, capturedEntries: 1, hubbleEntries: 0, hubble: { enabled: false },
+      totalEdges: 1, unexpectedForwarded: 0, unexpectedAudit: 0, ingressObservations: 1,
+      retainedSince: entry.timestamp, retainedUntil: entry.timestamp,
+    },
+  })) : fallback(input, init));
+  const base = "protocol == http or protocol == dns";
+  history.replaceState(null, "", `?${new URLSearchParams({ ...range, filter: base, view: "namespaces" })}`);
+  render(<App />);
+  fireEvent.click(await screen.findByRole("button", { name: "Show Via ingress entries from shop to payments" }));
+
+  const clause = 'crossing.src == "shop" and crossing.dst == "payments" and crossing.via == ingress and crossing.expected == false';
+  await waitFor(() => {
+    const calls = request.mock.calls.map(([url]) => new URL(String(url), location.origin));
+    const flows = calls.find((url) => url.pathname === "/api/namespaces/flows");
+    const entries = calls.find((url) => url.pathname === "/api/entries" && url.searchParams.get("filter") === `(${base}) and (${clause})`);
+    for (const call of [flows, entries]) {
+      expect(call?.searchParams.get("since")).toBe(range.since);
+      expect(call?.searchParams.get("until")).toBe(range.until);
+    }
+  });
+  expect(new URLSearchParams(location.search).has("view")).toBe(false);
+  expect(screen.getByRole("button", { name: `Remove filter ${clause}` })).toBeVisible();
+});
+
 const captureSession = {
   enabled: true,
   defaultDuration: "15m",

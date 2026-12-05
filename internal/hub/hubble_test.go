@@ -240,6 +240,36 @@ func TestHubbleIdleWithoutViewer(t *testing.T) {
 	}
 }
 
+func TestHubbleAlwaysOnCountsCrossingsWithoutViewer(t *testing.T) {
+	flow := testFlow(1, ciliumMsgPolicyVerdict, 0, nil, nil)
+	flow = pbAppendBytes(flow, 9, testEndpoint("platform", "api-5c4", "api"))
+	frame := pbAppendBytes(nil, 1, flow)
+	addr := fakeRelay(t, [][]byte{frame}, make(chan []byte, 1))
+	s := New(discardLogger(), Options{Hubble: HubbleOptions{Relay: addr, AlwaysOn: true}, Isolation: IsolationOptions{Enabled: true}})
+	s.lastViewer.Store(time.Now().Add(-time.Hour).UnixNano())
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go s.hubble.run(ctx)
+	k := crossingKey{src: "shop", dst: "platform", via: crossingDirect}
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	for {
+		s.isolation.mu.Lock()
+		n := s.isolation.series[k]
+		s.isolation.mu.Unlock()
+		if n > 0 && !s.viewerActive() {
+			return
+		}
+		select {
+		case <-ticker.C:
+		case <-timer.C:
+			t.Fatalf("no crossing counted without a viewer; Hubble status: %+v", s.hubble.status())
+		}
+	}
+}
+
 func TestPolicyFilterFields(t *testing.T) {
 	e := &api.Entry{Protocol: api.ProtocolCilium, Policy: &api.PolicyVerdict{
 		Verdict: "FORWARDED", Direction: "ingress", MatchType: "l3-l4",

@@ -99,6 +99,12 @@ var fieldCatalog = []FieldSpec{
 		EnumValues: []string{"ingress", "egress"}},
 	{Name: "policy.dropReason", Type: FieldTypeEnum, Operators: opsEnum, TrackValues: true},
 	{Name: "policy.matchType", Type: FieldTypeEnum, Operators: opsEnum, TrackValues: true},
+	{Name: "crossing.src", Type: FieldTypeString, Operators: opsString},
+	{Name: "crossing.dst", Type: FieldTypeString, Operators: opsString},
+	{Name: "crossing.via", Type: FieldTypeEnum, Operators: opsEnum, EnumValues: []string{crossingDirect, crossingIngress}},
+	{Name: "crossing.expected", Type: FieldTypeEnum, Operators: opsEnum, EnumValues: []string{"true", "false"}},
+	{Name: "crossing.signal", Type: FieldTypeEnum, Operators: opsEnum,
+		EnumValues: []string{signalNamespaces, signalDNS, signalHTTPHost, signalTLSSNI, signalIngressIP, signalForwarded}},
 
 	// Richer sub-object fields (WS3). Enum/low-cardinality fields are tracked;
 	// freetext and high-cardinality numerics are not (see performance bounds).

@@ -59,8 +59,8 @@ interface Props {
   pausedCount: number;
   onTogglePause: () => void;
   onClear: () => void;
-  view: "list" | "map" | "top" | "policies";
-  onViewChange: (v: "list" | "map" | "top" | "policies") => void;
+  view: "list" | "map" | "top" | "policies" | "namespaces";
+  onViewChange: (v: "list" | "map" | "top" | "policies" | "namespaces") => void;
   count: number;
   truncated: boolean;
   filterError: string | null;
@@ -348,6 +348,13 @@ export function FilterBar({
             title="Cilium network policies with live allowed/denied counts (Hubble)"
           >
             Policies
+          </button>
+          <button
+            className={view === "namespaces" ? "active" : ""}
+            onClick={() => onViewChange("namespaces")}
+            title="Namespace crossings and suspected ingress hairpins"
+          >
+            Namespaces
           </button>
         </div>
         <ExportMenu entries={entries} filter={effectiveFilter} historicalRange={historicalRange} />

@@ -341,6 +341,10 @@ type Entry struct {
 	// streamed from Hubble by the hub (nil on every captured entry).
 	Policy *PolicyVerdict `json:"policy,omitempty"`
 	AppSec *AppSecVerdict `json:"appsec,omitempty"`
+	// Crossings are hub-classified observations: the direct leg and, if
+	// inferred, a separate logical ingress path.
+	Crossings        []NamespaceCrossing `json:"crossings,omitempty"`
+	IngressAmbiguous bool                `json:"ingressAmbiguous,omitempty"`
 }
 
 // AppSecVerdict is a detection-only annotation, not an applied remediation.
@@ -348,6 +352,14 @@ type AppSecVerdict struct {
 	Action     string    `json:"action"`
 	HTTPStatus int       `json:"httpStatus,omitempty"` // status received from AppSec, not the original response
 	CheckedAt  time.Time `json:"checkedAt"`
+}
+
+type NamespaceCrossing struct {
+	Src      string   `json:"src"`
+	Dst      string   `json:"dst"`
+	Via      string   `json:"via"`
+	Signals  []string `json:"signals"`
+	Expected bool     `json:"expected"`
 }
 
 // PolicyVerdict is one Cilium policy decision (a PolicyVerdict or Drop event

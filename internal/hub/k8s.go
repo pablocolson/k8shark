@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
@@ -46,6 +47,7 @@ type pendingResolve struct {
 type ref struct {
 	name      string
 	namespace string
+	pod       bool
 	// workload is the owning controller (Deployment/StatefulSet/...): a stable
 	// label where name churns with every pod restart. For services it is the
 	// service name itself.
@@ -216,9 +218,17 @@ func (r *resolver) refresh(ctx context.Context) {
 // get performs an authenticated GET and decodes the JSON body into out. accept
 // overrides the Accept header when non-empty (see metadataOnlyAccept).
 func (r *resolver) get(ctx context.Context, path, accept string, out any) bool {
+	if _, err := r.getJSON(ctx, path, accept, out); err != nil {
+		r.log.Warn("k8s enrichment GET failed", "path", path, "err", err)
+		return false
+	}
+	return true
+}
+
+func (r *resolver) getJSON(ctx context.Context, path, accept string, out any) (int, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, r.api+path, nil)
 	if err != nil {
-		return false
+		return 0, err
 	}
 	if accept == "" {
 		accept = "application/json"
@@ -227,19 +237,13 @@ func (r *resolver) get(ctx context.Context, path, accept string, out any) bool {
 	req.Header.Set("Accept", accept)
 	resp, err := r.client.Do(req)
 	if err != nil {
-		r.log.Warn("k8s enrichment request failed", "path", path, "err", err)
-		return false
+		return 0, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		r.log.Warn("k8s enrichment non-200", "path", path, "status", resp.StatusCode)
-		return false
+		return resp.StatusCode, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
-	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
-		r.log.Warn("k8s enrichment decode failed", "path", path, "err", err)
-		return false
-	}
-	return true
+	return resp.StatusCode, json.NewDecoder(resp.Body).Decode(out)
 }
 
 // listPageSize bounds each list request so a big cluster is fetched in pages
@@ -272,6 +276,14 @@ const metadataOnlyAccept = "application/json;as=PartialObjectMetadataList;g=meta
 // is false when any page failed (callers then keep their previous state rather
 // than working from a partial list).
 func listAll[T any](ctx context.Context, r *resolver, path, accept string) (items []T, ok bool) {
+	items, _, err := listSelected[T](ctx, r, path, accept, "")
+	if err != nil {
+		r.log.Warn("k8s enrichment list failed", "path", path, "err", err)
+	}
+	return items, err == nil
+}
+
+func listSelected[T any](ctx context.Context, r *resolver, path, accept, selector string) (items []T, status int, err error) {
 	var page struct {
 		Metadata struct {
 			Continue string `json:"continue"`
@@ -281,6 +293,9 @@ func listAll[T any](ctx context.Context, r *resolver, path, accept string) (item
 	cont := ""
 	for {
 		u := path + "?limit=" + strconv.Itoa(listPageSize)
+		if selector != "" {
+			u += "&labelSelector=" + url.QueryEscape(selector)
+		}
 		if cont == "" {
 			// resourceVersion=0 means "any version you already have": the
 			// apiserver serves the first page straight from its watch cache
@@ -296,12 +311,12 @@ func listAll[T any](ctx context.Context, r *resolver, path, accept string) (item
 		}
 		page.Metadata.Continue = ""
 		page.Items = nil
-		if !r.get(ctx, u, accept, &page) {
-			return nil, false
+		if status, err := r.getJSON(ctx, u, accept, &page); err != nil {
+			return nil, status, err
 		}
 		items = append(items, page.Items...)
 		if page.Metadata.Continue == "" {
-			return items, true
+			return items, http.StatusOK, nil
 		}
 		cont = page.Metadata.Continue
 	}
@@ -378,6 +393,7 @@ func (r *resolver) listPods(ctx context.Context, rsOwners map[string]string) map
 			name:      p.Metadata.Name,
 			namespace: p.Metadata.Namespace,
 			workload:  workloadOf(p.Metadata, rsOwners),
+			pod:       true,
 		}
 		if p.Status.PodIP != "" {
 			m[p.Status.PodIP] = rf
@@ -420,12 +436,18 @@ func (r *resolver) listServices(ctx context.Context) map[string]ref {
 // registers the entry for catch-up re-enrichment when an endpoint IP is still
 // unresolved (see trackPending), so a pod that appears later still gets a name.
 func (r *resolver) enrich(e *api.Entry) {
+	r.enrichEndpoints(e)
+	if e != nil && r.enabled() {
+		r.trackPending(e)
+	}
+}
+
+func (r *resolver) enrichEndpoints(e *api.Entry) {
 	if e == nil || !r.enabled() {
 		return
 	}
 	r.enrichEndpoint(&e.Source)
 	r.enrichEndpoint(&e.Destination)
-	r.trackPending(e)
 }
 
 // setByIP publishes a freshly built IP map. The previous snapshot stays valid
@@ -451,7 +473,10 @@ func (r *resolver) enrichEndpoint(ep *api.Endpoint) {
 		return
 	}
 	if ep.Name == "" {
-		ep.Name, ep.Namespace = rf.name, rf.namespace
+		ep.Name = rf.name
+	}
+	if ep.Namespace == "" {
+		ep.Namespace = rf.namespace
 	}
 	if ep.Workload == "" {
 		ep.Workload = rf.workload
