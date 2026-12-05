@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -60,6 +62,91 @@ func TestToolDefsReadOnlyHintExceptStartPcap(t *testing.T) {
 	}
 	if !seenStartPcap {
 		t.Fatal("start_pcap not registered with allowCapture=true")
+	}
+}
+
+func TestReadToolsRelayHubQueries(t *testing.T) {
+	const filter = `protocol == "http" and dst.namespace == "shop"`
+	const fields = `{"fields":[{"name":"dst.namespace","type":"string","operators":["==","in"],"values":[` +
+		`{"value":"a","count":10},{"value":"b","count":9},{"value":"c","count":8},{"value":"d","count":7},` +
+		`{"value":"e","count":6},{"value":"f","count":5},{"value":"g","count":4},{"value":"h","count":3},` +
+		`{"value":"i","count":2},{"value":"j","count":1}]},` +
+		`{"name":"http.method","type":"enum","operators":["=="],"values":[{"value":"GET","count":1}]},` +
+		`{"name":"request.path","type":"freetext","operators":["contains"]}]}`
+	for _, tc := range []struct {
+		name, tool, path string
+		args             map[string]any
+		query            url.Values
+		hubBody, want    string
+	}{
+		{
+			name: "summary with arguments", tool: "get_traffic_summary", path: "/api/summary",
+			args:    map[string]any{"group_by": "namespace", "filter": filter, "since": "15m", "until": "5m", "limit": 4},
+			query:   url.Values{"groupBy": {"namespace"}, "filter": {filter}, "since": {"15m"}, "until": {"5m"}, "limit": {"4"}},
+			hubBody: `{"groupBy":"namespace","total":1,"totalContributions":2,"groupCountMode":"distinctEndpoints","groups":[{"key":"shop","count":1}]}`,
+		},
+		{
+			name: "summary defaults", tool: "get_traffic_summary", path: "/api/summary",
+			query: url.Values{"limit": {"25"}}, hubBody: `{"groupBy":"workload","groups":[]}`,
+		},
+		{
+			name: "timeline with arguments", tool: "get_timeline", path: "/api/timeline",
+			args:    map[string]any{"filter": filter, "since": "15m", "until": "1m", "bucket_seconds": 30},
+			query:   url.Values{"filter": {filter}, "since": {"15m"}, "until": {"1m"}, "bucket": {"30"}},
+			hubBody: `{"bucketSeconds":30,"buckets":[{"start":"2026-03-10T12:00:00Z","entries":12,"errors":2}]}`,
+		},
+		{
+			name: "timeline defaults", tool: "get_timeline", path: "/api/timeline",
+			query: url.Values{}, hubBody: `{"bucketSeconds":60,"buckets":[]}`,
+		},
+		{
+			name: "workers", tool: "get_workers", path: "/api/workers",
+			query: url.Values{}, hubBody: `[{"node":"node-a","connected":true,"capturePaused":false}]`,
+		},
+		{
+			name: "fields", tool: "list_filter_fields", path: "/api/fields",
+			query: url.Values{}, hubBody: fields,
+			want: `[{"name":"dst.namespace","type":"string","operators":["==","in"],"values":["a","b","c","d","e","f","g","h"]},` +
+				`{"name":"http.method","type":"enum","operators":["=="],"values":["GET"]},` +
+				`{"name":"request.path","type":"freetext","operators":["contains"]}]`,
+		},
+		{
+			name: "namespaces", tool: "list_namespaces", path: "/api/summary",
+			query:   url.Values{"groupBy": {"namespace"}, "limit": {"200"}},
+			hubBody: `{"groupBy":"namespace","groups":[{"key":"shop","count":1}]}`,
+		},
+		{
+			name: "workloads", tool: "list_workloads", path: "/api/summary",
+			query:   url.Values{"groupBy": {"workload"}, "limit": {"200"}},
+			hubBody: `{"groupBy":"workload","groups":[{"key":"shop/api","count":1}]}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, ts := fakeHub(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet || r.URL.Path != tc.path || !reflect.DeepEqual(r.URL.Query(), tc.query) {
+					t.Errorf("hub request = %s %s, want GET %s query %v", r.Method, r.URL, tc.path, tc.query)
+				}
+				_, _ = w.Write([]byte(tc.hubBody))
+			}, "")
+			defer ts.Close()
+
+			m, isErr := callToolResult(t, s, tc.tool, tc.args)
+			text := resultText(t, m)
+			if isErr {
+				t.Fatalf("tool returned an error: %s", text)
+			}
+			expected := tc.want
+			if expected == "" {
+				expected = tc.hubBody
+			}
+			var got, want any
+			if err := json.Unmarshal([]byte(expected), &want); err != nil {
+				t.Fatalf("invalid expected JSON: %v", err)
+			}
+			if err := json.Unmarshal([]byte(text), &got); err != nil || !reflect.DeepEqual(got, want) {
+				t.Errorf("tool result = %s, decode=%v; want %s", text, err, expected)
+			}
+		})
 	}
 }
 
