@@ -1,6 +1,7 @@
 # AGENTS.md
 
-Guidance for AI agents working in this repository.
+Guidance for AI coding agents (Codex, Claude Code, Copilot…) working in this repository. This is the
+only agent instruction file — do not add a CLAUDE.md; keep everything here.
 
 ## What this is
 

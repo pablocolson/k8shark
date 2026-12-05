@@ -2,7 +2,7 @@
 
 Thanks for your interest. k8shark is a single Go binary (worker / hub / MCP /
 CLI) plus a Vite + React front-end, deployed by an embedded Helm chart.
-`CLAUDE.md` is the authoritative guide to the architecture and conventions —
+`AGENTS.md` is the authoritative guide to the architecture and conventions —
 read it before extending a dissector, the filter language, or the wire
 contract.
 
@@ -41,10 +41,10 @@ cd ui && npm ci && npm test && npm run build
   `fieldGetter` (`internal/hub/filter.go`) *and* the catalog
   (`internal/hub/facets.go`) — `TestFieldCatalogMatchesGetter` enforces it.
 - **Adding a protocol dissector:** see the "Protocols & dispatch" section of
-  `CLAUDE.md`. Add real-bytes unit tests in `internal/worker/dissect_test.go`.
+  `AGENTS.md`. Add real-bytes unit tests in `internal/worker/dissect_test.go`.
 - **Live capture is Linux-only + cgo.** Build the worker image via
   `build/k8shark.Dockerfile`; on macOS the worker only produces demo traffic
-  (with `--demo`). See the gotchas section of `CLAUDE.md`.
+  (with `--demo`). See the gotchas section of `AGENTS.md`.
 - **Commits/PRs** branch off `main`. Keep the subject imperative and under
   ~50 chars; explain the *why* in the body when it isn't obvious.
 
