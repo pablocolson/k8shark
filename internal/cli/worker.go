@@ -40,6 +40,7 @@ func workerCmd() *cobra.Command {
 	cmd.Flags().IntSliceVar(&opts.RedisPorts, "redis-ports", nil, "extra RESP ports labelled redis")
 	cmd.Flags().IntSliceVar(&opts.ValkeyPorts, "valkey-ports", nil, "RESP ports labelled valkey")
 	cmd.Flags().IntSliceVar(&opts.AMQPPorts, "amqp-ports", nil, "extra AMQP 0-9-1 ports (in addition to 5672)")
+	cmd.Flags().IntSliceVar(&opts.MemcachedPorts, "memcached-ports", nil, "extra Memcached text ports (in addition to 11211)")
 	cmd.Flags().IntSliceVar(&opts.HTTPPorts, "http-ports", nil, "extra TCP ports to admit through the kernel capture filter for HTTP traffic (in addition to 80/8080); userspace already dissects HTTP on any unclaimed port, this only unblocks the kernel filter")
 	cmd.Flags().BoolVar(&opts.CaptureBodies, "capture-bodies", true, "capture and store request/response bodies")
 	cmd.Flags().BoolVar(&opts.RedactHeaders, "redact-headers", true, "scrub credential-bearing HTTP header values (authorization, cookie, ...), sensitive query params (token, api_key, ...) and RESP auth command args (AUTH, HELLO, CONFIG SET requirepass); also masks those plus Postgres/MySQL/AMQP/Kafka/Mongo auth credentials in the raw view — use --raw-bytes=-1 to drop raw capture entirely")

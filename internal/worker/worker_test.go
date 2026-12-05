@@ -89,7 +89,7 @@ func TestRouteDispatchesICMPv4Echo(t *testing.T) {
 // dispatch after the kernel has already let the packet through.
 func TestCapturePortsDefaults(t *testing.T) {
 	got := capturePorts(Options{})
-	wantTCP := map[int]bool{80: true, 8080: true, redisPort: true, pgPort: true, amqpPort: true, dnsPort: true, mysqlPort: true, mongoPort: true, kafkaPort: true}
+	wantTCP := map[int]bool{80: true, 8080: true, redisPort: true, pgPort: true, amqpPort: true, dnsPort: true, mysqlPort: true, mongoPort: true, kafkaPort: true, memcachedPort: true}
 	if len(got.TCP) != len(wantTCP) {
 		t.Fatalf("TCP ports = %v, want the %d defaults", got.TCP, len(wantTCP))
 	}
@@ -105,15 +105,16 @@ func TestCapturePortsDefaults(t *testing.T) {
 
 func TestCapturePortsMergesOperatorOverrides(t *testing.T) {
 	got := capturePorts(Options{
-		RedisPorts:  []int{7000},
-		ValkeyPorts: []int{7001},
-		AMQPPorts:   []int{5673},
-		HTTPPorts:   []int{3000, 8080}, // 8080 duplicates a default on purpose
+		RedisPorts:     []int{7000},
+		ValkeyPorts:    []int{7001},
+		AMQPPorts:      []int{5673},
+		MemcachedPorts: []int{11212},
+		HTTPPorts:      []int{3000, 8080}, // 8080 duplicates a default on purpose
 	})
 	want := map[int]bool{
 		80: true, 8080: true, redisPort: true, pgPort: true, amqpPort: true, dnsPort: true,
-		mysqlPort: true, mongoPort: true, kafkaPort: true,
-		7000: true, 7001: true, 5673: true, 3000: true,
+		mysqlPort: true, mongoPort: true, kafkaPort: true, memcachedPort: true,
+		7000: true, 7001: true, 5673: true, 3000: true, 11212: true,
 	}
 	if len(got.TCP) != len(want) {
 		t.Fatalf("TCP ports = %v, want exactly %v (duplicates must not double up)", got.TCP, want)

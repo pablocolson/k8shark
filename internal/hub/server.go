@@ -5,7 +5,9 @@
 package hub
 
 import (
+	"cmp"
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
 	"fmt"
@@ -45,9 +47,7 @@ type Options struct {
 	WorkerToken string
 	// AdminToken, when non-empty, is required on mutating /api calls (e.g.
 	// POST /api/workers/capture, which pauses capture cluster-wide) instead
-	// of APIToken; it also grants read access. The front's nginx proxy only
-	// injects APIToken, so setting this withholds control from dashboard
-	// users. Empty falls back to APIToken.
+	// of APIToken; it also grants read access. Empty falls back to APIToken.
 	AdminToken string
 	// BufferSize overrides the in-memory entry ring size (0 = default).
 	BufferSize  int
@@ -101,6 +101,7 @@ type Server struct {
 	apiToken      string
 	workerToken   string
 	adminToken    string
+	captureToken  string
 	allowOrigins  []string
 	tlsCert       string
 	tlsKey        string
@@ -275,6 +276,10 @@ func New(log *slog.Logger, opts Options) *Server {
 			WriteBufferSize: 4096,
 		},
 	}
+	if token := cmp.Or(opts.AdminToken, opts.APIToken); token != "" {
+		// Keep in sync with the scoped credential rendered by the Helm chart.
+		s.captureToken = fmt.Sprintf("%x", sha256.Sum256([]byte("k8shark-dashboard-capture:v1:"+token)))
+	}
 	s.exporter = newExporter(log, ExportOptions{
 		File:            opts.ExportFile,
 		FileMaxBytes:    opts.ExportFileMaxBytes,
@@ -324,6 +329,10 @@ func New(log *slog.Logger, opts Options) *Server {
 // hub serves. Split out of Run so tests can mount the real route tree — WS
 // endpoints included — on an httptest.Server without binding a port.
 func (s *Server) handler() http.Handler {
+	return s.handlerWithContext(context.Background())
+}
+
+func (s *Server) handlerWithContext(ctx context.Context) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/ws/worker", s.handleWorker)
 	mux.HandleFunc("/ws", s.handleFront)
@@ -343,7 +352,9 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("/api/capture/session", s.handleCaptureSession)
 	mux.HandleFunc("/api/capture/session/start", s.handleCaptureStart)
 	mux.HandleFunc("/api/capture/session/stop", s.handleCaptureStop)
-	mux.HandleFunc("/api/policies", s.handlePolicies)
+	mux.HandleFunc("/api/policies", func(w http.ResponseWriter, r *http.Request) {
+		s.handlePolicies(ctx, w, r)
+	})
 	mux.HandleFunc("GET /api/policy-verdicts", s.handlePolicyVerdicts)
 	mux.HandleFunc("/api/appsec", s.handleAppSec)
 	mux.HandleFunc("GET /api/namespaces/flows", s.handleNamespaceFlows)
@@ -418,7 +429,7 @@ func (s *Server) Run(ctx context.Context, addr string) error {
 	s.warnIfUnauthenticated()
 	srv := &http.Server{
 		Addr:              addr,
-		Handler:           s.handler(),
+		Handler:           s.handlerWithContext(ctx),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
@@ -530,7 +541,8 @@ func (we *workerEntry) lastSeenTime() time.Time {
 // Shared by the MsgEntry and MsgEntryBatch branches so a batched entry can
 // never take a different path from an unbatched one.
 func (s *Server) ingest(e *api.Entry) {
-	e.AppSec = nil // only the hub can annotate a verdict
+	e.AppSec = nil               // only the hub can annotate a verdict
+	e.HTTPStreamRevision = false // only the hub can replace a retained row
 	s.resolver.enrichEndpoints(e)
 	s.isolation.annotate(e)
 	raw := s.store.add(e)
@@ -538,8 +550,47 @@ func (s *Server) ingest(e *api.Entry) {
 		s.resolver.trackPending(e)
 	}
 	s.broadcast(e, raw)
-	s.exporter.export(raw) // nil-safe; no-op when export unconfigured
-	s.appSec.enqueue(e)
+	if !e.HTTPResponseOpen() {
+		s.exporter.export(raw) // nil-safe; no-op when export unconfigured
+		s.appSec.enqueue(e)
+	}
+}
+
+func (s *Server) completeHTTPStream(final *api.Entry) {
+	if final == nil || final.Protocol != api.ProtocolHTTP || final.Response.HTTP == nil {
+		return
+	}
+	switch final.Response.HTTP.BodyState {
+	case api.HTTPBodyComplete, api.HTTPBodyTruncatedPreview, api.HTTPBodyIncomplete:
+	default:
+		return
+	}
+	for {
+		old := s.store.get(final.ID)
+		if old == nil || !old.HTTPResponseOpen() || old.Node != final.Node ||
+			!old.Timestamp.Equal(final.Timestamp) || old.StatusCode != final.StatusCode {
+			return // expired, duplicate or unmatched update
+		}
+		updated := *old // preserve endpoints, isolation, sequence and hub annotations
+		updated.Response, updated.ElapsedMs = final.Response, final.ElapsedMs
+		updated.HTTPStreamRevision = true
+		raw, err := s.store.replace(old, &updated)
+		if err != nil {
+			s.log.Error("cache HTTP stream completion", "err", err)
+			return
+		}
+		if raw == nil {
+			if latest := s.store.get(final.ID); latest != nil && latest != old && latest.Seq == old.Seq {
+				continue // raced with late endpoint enrichment
+			}
+			return
+		}
+		s.store.facets.observeHTTPBodyState(updated.Response.HTTP.BodyState)
+		s.broadcastChange(&updated, raw, old)
+		s.exporter.export(raw)
+		s.appSec.enqueue(&updated)
+		return
+	}
 }
 
 // recordWorkerEntries credits n entries to a worker's registry row. Lock-free:
@@ -569,9 +620,10 @@ func (s *Server) handleWorker(w http.ResponseWriter, r *http.Request) {
 	// drains it concurrently with the read loop below so a command can go
 	// out at any time without waiting on (or blocking) message reads.
 	send := make(chan []byte, 8)
-	go s.workerWriter(conn, send)
+	done := make(chan struct{})
+	go s.workerWriter(conn, send, done)
 
-	node := "unknown"
+	node := ""
 	// row is this connection's registry row, resolved once at hello so the
 	// per-entry bookkeeping below is two atomic stores rather than a map
 	// lookup under a global mutex. nil until hello arrives (a pre-hello
@@ -580,14 +632,12 @@ func (s *Server) handleWorker(w http.ResponseWriter, r *http.Request) {
 	defer func() {
 		s.wmu.Lock()
 		// A reconnect may already own the channel and registry status.
-		if s.workerConns[node] == send {
+		if row != nil && s.workerConns[node] == send {
 			delete(s.workerConns, node)
-			if row != nil {
-				row.info.Connected = false
-			}
+			row.info.Connected = false
 		}
 		s.wmu.Unlock()
-		close(send)
+		close(done)
 	}()
 	for {
 		_, data, err := conn.ReadMessage()
@@ -599,25 +649,28 @@ func (s *Server) handleWorker(w http.ResponseWriter, r *http.Request) {
 		if err := json.Unmarshal(data, &env); err != nil {
 			continue
 		}
+		if row == nil && (env.Type != api.MsgHello || env.Hello == nil || !validWorkerNode(env.Hello.Node)) ||
+			row != nil && env.Type == api.MsgHello {
+			_ = conn.WriteControl(websocket.CloseMessage,
+				websocket.FormatCloseMessage(websocket.ClosePolicyViolation, "expected exactly one valid worker hello first"),
+				time.Now().Add(time.Second))
+			return
+		}
 		switch env.Type {
 		case api.MsgHello:
-			if env.Hello != nil {
-				node = env.Hello.Node
-				version := env.Hello.Version
-				s.log.Info("worker connected", "node", node, "version", version)
-				now := time.Now()
-				s.wmu.Lock()
-				row = s.workerRowLocked(node)
-				if row != nil {
-					row.info.Version = version
-					row.info.Connected = true
-					row.info.CaptureLive = false // wait for this connection's first report
-					row.info.ConnectedAt = now
-					row.info.LastSeen = now
-				}
-				s.workerConns[node] = send
-				s.wmu.Unlock()
-			}
+			node = env.Hello.Node
+			version := env.Hello.Version
+			s.log.Info("worker connected", "node", node, "version", version)
+			now := time.Now()
+			s.wmu.Lock()
+			row = s.workerRowLocked(node)
+			row.info.Version = version
+			row.info.Connected = true
+			row.info.CaptureLive = false // wait for this connection's first report
+			row.info.ConnectedAt = now
+			row.info.LastSeen = now
+			s.workerConns[node] = send
+			s.wmu.Unlock()
 		case api.MsgEntry:
 			if env.Entry != nil {
 				s.ingest(env.Entry)
@@ -638,9 +691,14 @@ func (s *Server) handleWorker(w http.ResponseWriter, r *http.Request) {
 				n++
 			}
 			recordWorkerEntries(row, n)
+			for _, e := range env.HTTPUpdates {
+				s.completeHTTPStream(e)
+			}
 		case api.MsgWorkerStats:
 			if ws := env.WorkerStats; ws != nil {
-				s.workerUpdate(node, func(wi *workerInfo) {
+				s.wmu.Lock()
+				if s.workerConns[node] == send {
+					wi := &row.info
 					wi.Dropped = ws.Dropped
 					wi.CaptureLive = ws.CaptureLive
 					wi.CaptureTLS = ws.CaptureTLS
@@ -652,19 +710,37 @@ func (s *Server) handleWorker(w http.ResponseWriter, r *http.Request) {
 					wi.TLSBudgetDrops = ws.TLSBudgetDrops
 					wi.TCPLossEvents = ws.TCPLossEvents
 					wi.LastSeen = time.Now()
-				})
+				}
+				s.wmu.Unlock()
 			}
 		}
 	}
 }
 
-// workerWriter drains send to conn until the channel closes (worker
-// disconnected) or a write fails (dead connection — the read loop's next
-// ReadMessage will notice and tear things down).
-func (s *Server) workerWriter(conn *websocket.Conn, send chan []byte) {
-	for b := range send {
-		if err := conn.WriteMessage(websocket.TextMessage, b); err != nil {
+func validWorkerNode(node string) bool {
+	if node == "" || node == "unknown" || len(node) > 253 {
+		return false
+	}
+	for _, c := range node {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '.' || c == '-' || c == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+// Only done is closed: dispatch can never send on a closed command channel.
+func (s *Server) workerWriter(conn *websocket.Conn, send <-chan []byte, done <-chan struct{}) {
+	for {
+		select {
+		case <-done:
 			return
+		case b := <-send:
+			_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+			if err := conn.WriteMessage(websocket.TextMessage, b); err != nil {
+				_ = conn.Close()
+				return
+			}
 		}
 	}
 }
@@ -1164,6 +1240,7 @@ func (c *frontClient) snapshotFilter() (Predicate, string) {
 type pendingEntry struct {
 	entry *api.Entry
 	raw   []byte
+	old   *api.Entry // HTTP completion may cause an open-only filter to stop matching
 }
 
 // broadcastFlushInterval is how long live entries coalesce before fan-out.
@@ -1177,6 +1254,10 @@ const broadcastFlushInterval = 30 * time.Millisecond
 // first entry of a window arms a one-shot flush timer, so an idle hub runs no
 // ticker and tests exercising the handler need no background loop.
 func (s *Server) broadcast(e *api.Entry, raw []byte) {
+	s.broadcastChange(e, raw, nil)
+}
+
+func (s *Server) broadcastChange(e *api.Entry, raw []byte, old *api.Entry) {
 	if raw == nil {
 		return
 	}
@@ -1200,7 +1281,7 @@ func (s *Server) broadcast(e *api.Entry, raw []byte) {
 		}
 	}
 	s.bmu.Lock()
-	s.pending = append(s.pending, pendingEntry{entry: e, raw: raw})
+	s.pending = append(s.pending, pendingEntry{entry: e, raw: raw, old: old})
 	first := len(s.pending) == 1
 	s.bmu.Unlock()
 	if first {
@@ -1264,20 +1345,33 @@ func (s *Server) flushBroadcast() {
 	}
 
 	raws := make([][]byte, 0, len(batch))
+	var removed []string
 	for _, g := range groups {
 		raws = raws[:0]
+		removed = removed[:0]
 		for _, p := range batch {
 			if g.pred == nil || g.pred(p.entry) {
 				raws = append(raws, p.raw)
+			} else if p.old != nil && g.pred(p.old) {
+				removed = append(removed, p.old.ID)
 			}
 		}
-		if len(raws) == 0 {
+		if len(raws) == 0 && len(removed) == 0 {
 			continue
 		}
 		frame := assembleBatch(raws)
+		if len(removed) > 0 {
+			ids, err := json.Marshal(removed)
+			if err != nil {
+				s.log.Error("marshal removed stream IDs", "err", err)
+				continue
+			}
+			frame = append(frame[:len(frame)-1], `,"removedIds":`...)
+			frame = append(append(frame, ids...), '}')
+		}
 		for _, c := range g.clients {
 			if !c.trySend(frame) {
-				atomic.AddInt64(&s.broadcastDropped, int64(len(raws)))
+				atomic.AddInt64(&s.broadcastDropped, int64(len(raws)+len(removed)))
 			}
 		}
 	}
@@ -1503,7 +1597,12 @@ func parseTimeParamAt(v string, now time.Time) (time.Time, error) {
 		return t, nil
 	}
 	if secs, err := strconv.ParseInt(v, 10, 64); err == nil {
-		return time.Unix(secs, 0), nil
+		const minUnixSecond = -62167219200 // 0000-01-01 UTC
+		const maxUnixSecond = 253402300799 // 9999-12-31 UTC
+		if secs < minUnixSecond || secs > maxUnixSecond {
+			return time.Time{}, fmt.Errorf("unix timestamp out of range (years 0000–9999)")
+		}
+		return time.Unix(secs, 0).UTC(), nil
 	}
 	if d, err := time.ParseDuration(v); err == nil && d > 0 {
 		return now.Add(-d), nil
@@ -2066,8 +2165,7 @@ func (s *Server) warnIfUnauthenticated() {
 //     token must not let anyone forge entries, and a compromised worker
 //     credential must not read captured traffic.
 //   - mutating /api calls (non-GET/HEAD, e.g. POST /api/workers/capture): the
-//     admin token alone when set — the front proxy only injects the API token,
-//     so dashboard users lose cluster-wide control once an admin token exists.
+//     admin token when set, plus a scoped proxy credential for capture POSTs.
 //   - reads (/api GETs, the front /ws): the API token, plus the admin token
 //     (an admin can read; a worker cannot). No API token = reads stay open.
 func (s *Server) acceptedTokens(path, method string) []string {
@@ -2077,8 +2175,14 @@ func (s *Server) acceptedTokens(path, method string) []string {
 			return []string{s.workerToken}
 		}
 	case method != http.MethodGet && method != http.MethodHead && strings.HasPrefix(path, "/api"):
-		if s.adminToken != "" {
-			return []string{s.adminToken}
+		if admin := cmp.Or(s.adminToken, s.apiToken); admin != "" {
+			if method == http.MethodPost && s.captureToken != "" {
+				switch path {
+				case "/api/workers/capture", "/api/capture/session/start", "/api/capture/session/stop":
+					return []string{admin, s.captureToken}
+				}
+			}
+			return []string{admin}
 		}
 	default:
 		if s.apiToken == "" {

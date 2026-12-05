@@ -15,7 +15,6 @@ import (
 	"testing"
 
 	"github.com/google/gopacket/layers"
-	"github.com/pablocolson/k8shark/pkg/api"
 )
 
 // fuzzPipeline builds a throwaway sink+pipeline for one fuzz iteration.
@@ -25,29 +24,45 @@ func fuzzPipeline() (*pipeline, *sink) {
 }
 
 func FuzzConsumeRedis(f *testing.F) {
-	f.Add([]byte("*1\r\n$4\r\nPING\r\n"))
-	f.Add([]byte("*3\r\n$3\r\nSET\r\n$3\r\nfoo\r\n$3\r\nbar\r\n"))
-	f.Add([]byte("$5\r\nvalue\r\n"))
-	f.Add([]byte("-ERR nope\r\n"))
-	f.Add([]byte("*-1\r\n"))
-	f.Fuzz(func(t *testing.T, data []byte) {
-		p, s := fuzzPipeline()
-		rNet, rTr, _, _ := flows(40000, redisPort)
-		p.consumeRedis(rNet, rTr, bytes.NewReader(data), true, api.ProtocolRedis)
-		drain(s)
+	f.Add([]byte("*1\r\n$4\r\nPING\r\n"), []byte("+PONG\r\n"))
+	f.Add([]byte("*3\r\n$3\r\nSET\r\n$3\r\nfoo\r\n$3\r\nbar\r\n"), []byte("+OK\r\n"))
+	f.Add([]byte("GET x\r\nGET y\r\nGET z\r\n"), []byte("$5\r\nvalue\r\n-MOVED 0 :6380\r\n*-1\r\n"))
+	f.Add([]byte("SUBSCRIBE a b\r\n"), []byte(">3\r\n$9\r\nsubscribe\r\n$1\r\na\r\n:1\r\n>3\r\n$9\r\nsubscribe\r\n$1\r\nb\r\n:2\r\n"))
+	f.Fuzz(func(t *testing.T, request, response []byte) {
+		fuzzTCPExchange(redisPort, request, response)
 	})
 }
 
 func FuzzConsumePostgres(f *testing.F) {
-	f.Add(append(pgStartup(), pgMsg('Q', []byte("SELECT 1\x00"))...))
-	f.Add(pgMsg('P', []byte("s1\x00UPDATE t\x00\x00\x00")))
-	f.Add(pgMsg('E', []byte("SERROR\x00C42P01\x00Mboom\x00\x00")))
-	f.Add(pgMsg('D', []byte{0, 1}))
-	f.Fuzz(func(t *testing.T, data []byte) {
+	query := pgMsg('Q', []byte("SELECT 1\x00"))
+	f.Add(append(pgStartup(), query...), append(pgMsg('C', []byte("SELECT 1\x00")), pgMsg('Z', []byte("I"))...))
+	f.Add(bytes.Join([][]byte{
+		pgMsg('P', []byte("s\x00SELECT $1::int\x00\x00\x00")),
+		pgMsg('B', pgBindPayload("p", "s", []string{"1"})), pgMsg('E', []byte("p\x00\x00\x00\x00\x00")),
+		pgMsg('S', nil),
+	}, nil), bytes.Join([][]byte{
+		pgMsg('1', nil), pgMsg('2', nil), pgMsg('D', []byte{0, 1, 0, 0, 0, 1, '1'}),
+		pgMsg('C', []byte("SELECT 1\x00")), pgMsg('Z', []byte("T")),
+	}, nil))
+	f.Add(query, pgMsg('E', []byte("SERROR\x00C42P01\x00Mboom\x00\x00")))
+	f.Fuzz(func(t *testing.T, request, response []byte) {
 		p, s := fuzzPipeline()
-		rNet, rTr, _, _ := flows(40001, pgPort)
-		p.consumePostgres(rNet, rTr, bytes.NewReader(data), true)
+		rNet, rTr, sNet, sTr := flows(40001, pgPort)
+		key := connIDFromFlows(rNet, rTr).key()
+		p.addPairingStream(key, true)
+		p.consumePostgres(rNet, rTr, bytes.NewReader(request), true)
+		p.consumePostgres(sNet, sTr, bytes.NewReader(response), false)
 		drain(s)
+	})
+}
+
+func FuzzConsumeMemcached(f *testing.F) {
+	f.Add([]byte("gets a b\r\n"), []byte("VALUE a 0 5 10\r\nvalue\r\nEND\r\n"))
+	f.Add([]byte("set a 0 0 5 noreply\r\nvalue\r\nget b\r\n"), []byte("END\r\n"))
+	f.Add([]byte("cas a 0 0 1 4\r\nx\r\ndelete b\r\n"), []byte("EXISTS\r\nSERVER_ERROR failure\r\n"))
+	f.Add([]byte("\x80\x00"), []byte("\x81\x00"))
+	f.Fuzz(func(t *testing.T, request, response []byte) {
+		fuzzTCPExchange(memcachedPort, request, response)
 	})
 }
 
@@ -78,6 +93,12 @@ func FuzzConsumeMySQL(f *testing.F) {
 	f.Add(comQueryPacket("UPDATE t SET x=1"), mysqlPacket(1, []byte{0x00, 0x03, 0x00, 0x02, 0x00, 0x00, 0x00}))
 	errPayload := append([]byte{0xff, 0x7a, 0x04, '#'}, "42S02Table 'shop.nope' doesn't exist"...)
 	f.Add(comQueryPacket("SELECT * FROM nope"), mysqlPacket(1, errPayload))
+	f.Add(comQueryPacket("CALL report()"), mysqlReplies(
+		[]byte{1}, mysqlIDColumn, []byte{1, '7'}, []byte{0xfe, 0, 0, 0x0a, 0, 0, 0}, errPayload,
+	))
+	f.Add(mysqlPacket(0, []byte{comStmtExecute, 1, 0, 0, 0, 0, 1, 0, 0, 0}), mysqlReplies(
+		[]byte{1}, mysqlIDColumn, []byte{0xfe, 0, 0, 2, 0}, []byte{0, 0, 42, 0, 0, 0}, []byte{0xfe, 0, 0, 2, 0},
+	))
 	f.Fuzz(func(t *testing.T, request, response []byte) {
 		fuzzTCPExchange(mysqlPort, request, response)
 	})

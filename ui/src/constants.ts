@@ -3,6 +3,7 @@ export const PROTO_COLORS: Record<string, string> = {
   dns: "#b07cff",
   redis: "#ff6b6b",
   valkey: "#5a9e6f",
+  memcached: "#b47d32",
   postgres: "#22c3dd",
   mysql: "#d6608a",
   mongodb: "#2ecc71",

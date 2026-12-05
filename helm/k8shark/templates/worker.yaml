@@ -33,7 +33,7 @@ spec:
         {{- with .Values.worker.extraLabels }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
-      {{- with .Values.worker.podAnnotations }}
+      {{- with (mergeOverwrite (deepCopy .Values.worker.podAnnotations) (include "k8shark.tokenAnnotations" . | fromYaml)) }}
       annotations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
@@ -77,6 +77,9 @@ spec:
             {{- end }}
             {{- if .Values.worker.amqpPorts }}
             - --amqp-ports={{ join "," .Values.worker.amqpPorts }}
+            {{- end }}
+            {{- if .Values.worker.memcachedPorts }}
+            - --memcached-ports={{ join "," .Values.worker.memcachedPorts }}
             {{- end }}
             {{- if .Values.worker.httpPorts }}
             - --http-ports={{ join "," .Values.worker.httpPorts }}

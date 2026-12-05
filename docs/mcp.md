@@ -12,8 +12,10 @@ The MCP server is a thin relay — it needs the hub's REST API reachable from
 the machine the agent runs on:
 
 - **In-cluster install**: `k8shark tap` (deploys and port-forwards) or
-  `k8shark proxy` (port-forwards an existing install). Both leave the hub on
-  `http://localhost:8898`, the MCP default.
+  `k8shark proxy` (port-forwards an existing install) open the dashboard.
+  For MCP, port-forward the **hub** separately (`kubectl -n k8shark port-forward
+  svc/k8shark-hub 8898:8898`) and use its read token. The frontend is not a
+  general-purpose API proxy. NetworkPolicy does not restrict port-forward access.
 - **Local dev, no cluster**: `make dev` runs a hub plus a demo worker on the
   same address.
 
@@ -96,6 +98,10 @@ arguments, mistyped values and invalid enum values return a tool error. The
 text payload is capped at 100 KB, and JSON results that cannot fit return a
 tool error. Sessions negotiating MCP 2025-06-18 or 2025-11-25 also receive
 `outputSchema` in tool definitions and `structuredContent` on successful calls.
+Stdio request lines must be smaller than 1 MiB. Hub responses are capped at
+16 MiB (64 MiB for PCAP and 64 KiB for non-200 responses). Narrow the request
+if the cap is exceeded. An explicit PCAP `limit` must be a positive integer;
+omit it to export the matching buffer, subject to the response cap.
 
 `list_entries` defaults to 20 entries and accepts limits up to 200. Its result
 is an object with `entries`, `nextCursor`, and `truncated`. When more entries

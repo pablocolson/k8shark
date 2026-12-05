@@ -100,11 +100,13 @@ func runDemo(s *sink, node, nodeIP string, rps int, stop <-chan struct{}) {
 	t := time.NewTicker(interval)
 	defer t.Stop()
 	var seq int64
+	var openStream *api.Entry
+	var nextStream time.Time
 	for {
 		select {
 		case <-stop:
 			return
-		case <-t.C:
+		case now := <-t.C:
 			if s.paused() {
 				// A demo worker is still a worker: the hub's pause/resume
 				// control (see sink.reader) can't tell it apart from a real
@@ -112,9 +114,45 @@ func runDemo(s *sink, node, nodeIP string, rps int, stop <-chan struct{}) {
 				continue
 			}
 			seq++
+			if openStream != nil && now.Sub(openStream.Timestamp) >= 5*time.Second {
+				s.emit(finishDemoHTTPStream(openStream, now))
+				openStream = nil
+			}
+			if openStream == nil && !now.Before(nextStream) {
+				openStream = demoHTTPStream(node, nodeIP, now)
+				nextStream = now.Add(15 * time.Second)
+				s.emit(openStream)
+			}
 			s.emit(genEntry(rnd, node, nodeIP, seq))
 		}
 	}
+}
+
+func demoHTTPStream(node, nodeIP string, now time.Time) *api.Entry {
+	const path = "/api/events"
+	return &api.Entry{
+		ID: node + "-sse-" + strconv.FormatInt(now.UnixNano(), 36), Protocol: api.ProtocolHTTP,
+		Timestamp: now, Node: node, NodeIP: nodeIP, StatusCode: 200, Status: "success",
+		Source:      api.Endpoint{IP: "10.0.1.10", Port: 42424, Name: "frontend", Namespace: "shop"},
+		Destination: api.Endpoint{IP: "10.0.1.12", Port: 8080, Name: "cart", Namespace: "shop"},
+		Request: api.Payload{Method: "GET", Path: path, Summary: "GET " + path, HTTP: &api.HTTPDetail{
+			Version: "HTTP/1.1", TimingSource: "demo", UploadMs: new(int64(0)), BodyState: api.HTTPBodyComplete, ObservedBytes: new(int64(0)),
+		}},
+		Response: api.Payload{StatusCode: 200, Summary: "200 OK", ContentType: "text/event-stream", HTTP: &api.HTTPDetail{
+			Version: "HTTP/1.1", ContentType: "text/event-stream", TimingSource: "demo", FinalTTFBMs: new(int64(30)), TTFBMs: 30,
+			BodyState: api.HTTPBodyOpen, ObservedBytes: new(int64(0)), TransferEncoding: []string{"chunked"},
+		}},
+	}
+}
+
+func finishDemoHTTPStream(open *api.Entry, now time.Time) *api.Entry {
+	const event = "event: cart-updated\ndata: {\"items\":3}\n\n"
+	payload := open.Response
+	h := *payload.HTTP
+	h.DownloadMs = new(wireMilliseconds(open.Timestamp, now) - h.TTFBMs)
+	payload.HTTP = &h
+	httpBody{preview: event, state: api.HTTPBodyComplete, observed: int64(len(event))}.apply(&payload, nil)
+	return finalizeHTTPStream(open, pendingResp{payload: payload, finished: now})
 }
 
 func genEntry(rnd *rand.Rand, node, nodeIP string, seq int64) *api.Entry {
@@ -123,7 +161,7 @@ func genEntry(rnd *rand.Rand, node, nodeIP string, seq int64) *api.Entry {
 	for dst.name == src.name {
 		dst = demoServices[rnd.Intn(len(demoServices))]
 	}
-	kind := rnd.Intn(12)
+	kind := rnd.Intn(13)
 	hairpin := false
 	switch seq % 20 {
 	case 0:
@@ -199,13 +237,38 @@ func genEntry(rnd *rand.Rand, node, nodeIP string, seq int64) *api.Entry {
 			Raw:   demoRaw("+OK\r\n"),
 		}
 		e.Status, e.StatusCode = "success", 0
+		if rnd.Intn(5) == 0 {
+			kind := "MOVED"
+			if rnd.Intn(2) == 0 {
+				kind = "ASK"
+			}
+			slot, target := rnd.Intn(16384), "10.0.2.24:6379"
+			reply := fmt.Sprintf("%s %d %s", kind, slot, target)
+			e.Response = api.Payload{
+				Summary: reply, Body: "-" + reply, Raw: demoRaw("-" + reply + "\r\n"),
+				Redis: &api.RedisDetail{
+					Reply: "-" + reply, ReplyType: "error", ErrorKind: strings.ToLower(kind),
+					Slot: &slot, RedirectTarget: target,
+				},
+			}
+			e.Status = "error"
+		}
 	case 3: // Postgres
 		q := pgQueries[rnd.Intn(len(pgQueries))]
 		e.Protocol = api.ProtocolPostgres
 		e.Destination = api.Endpoint{IP: "10.0.2.22", Port: 5432, Name: "postgres", Namespace: "platform"}
+		if rnd.Intn(5) == 0 {
+			e.Request = api.Payload{Query: "BEGIN; UPDATE users SET active = true WHERE id = 42", Summary: "BEGIN; UPDATE users SET active = true WHERE id = 42"}
+			e.Response = api.Payload{Summary: "BEGIN; UPDATE 1", Postgres: &api.PGDetail{
+				Tag: "BEGIN; UPDATE 1", TxStatus: "T", RowsAffected: 1, ResultCount: 2,
+				Results: []api.PGResult{{Tag: "BEGIN"}, {Tag: "UPDATE 1", RowsAffected: 1}},
+			}}
+			e.Status = "success"
+			break
+		}
 		e.Request = api.Payload{
 			Query: q, Summary: q,
-			Postgres: &api.PGDetail{StatementName: "s" + strconv.Itoa(rnd.Intn(5)), Params: demoPGParams(q)},
+			Postgres: &api.PGDetail{Operation: pgExecute, StatementName: "s" + strconv.Itoa(rnd.Intn(5)), Params: demoPGParams(q)},
 			Raw:      demoRaw("Q\x00\x00\x00" + string(rune(len(q)+5)) + q + "\x00"),
 		}
 		if rnd.Intn(20) == 0 {
@@ -220,9 +283,13 @@ func genEntry(rnd *rand.Rand, node, nodeIP string, seq int64) *api.Entry {
 		} else {
 			rows := rnd.Intn(50)
 			tag := pgDemoTag(q, rows)
+			affected := pgAffectedRows(tag)
+			if affected > 0 {
+				rows = 0
+			}
 			e.Response = api.Payload{
 				Summary: tag, RowCount: rows,
-				Postgres: &api.PGDetail{Tag: tag, TxStatus: "I", Columns: demoPGColumns(q)},
+				Postgres: &api.PGDetail{Tag: tag, TxStatus: "I", Columns: demoPGColumns(q), RowsAffected: affected},
 			}
 			e.Status, e.StatusCode = "success", 0
 		}
@@ -234,6 +301,20 @@ func genEntry(rnd *rand.Rand, node, nodeIP string, seq int64) *api.Entry {
 		genMongo(rnd, e)
 	case 8: // Kafka
 		genKafka(rnd, e)
+	case 12: // Memcached
+		e.Protocol = api.ProtocolMemcached
+		e.Destination = api.Endpoint{IP: "10.0.2.26", Port: memcachedPort, Name: "memcached", Namespace: "platform"}
+		keys := rnd.Intn(4) + 1
+		hits := rnd.Intn(keys + 1)
+		outcome := "miss"
+		if hits > 0 {
+			outcome = "hit"
+		}
+		e.Request = api.Payload{Command: "gets", Summary: fmt.Sprintf("gets (%d keys)", keys),
+			Memcached: &api.MemcachedDetail{Command: "gets", Keys: keys}}
+		e.Response = api.Payload{Summary: fmt.Sprintf("%s (%d hits)", outcome, hits),
+			Memcached: &api.MemcachedDetail{Outcome: outcome, Hits: &hits, ValueBytes: new(int64(hits * 64))}}
+		e.Status = "success"
 	case 5: // AMQP (RabbitMQ 0-9-1)
 		op := amqpOps[rnd.Intn(len(amqpOps))]
 		e.Protocol = api.ProtocolAMQP
@@ -285,6 +366,10 @@ func genEntry(rnd *rand.Rand, node, nodeIP string, seq int64) *api.Entry {
 		if hairpin {
 			e.Destination.Port, host = 80, "auth.demo.example"
 		}
+		upload := int64(0)
+		if reqCT != "" {
+			upload = elapsed / 5
+		}
 		e.Request = api.Payload{
 			Method:      method,
 			Path:        path,
@@ -292,14 +377,14 @@ func genEntry(rnd *rand.Rand, node, nodeIP string, seq int64) *api.Entry {
 			Summary:     method + " " + path,
 			ContentType: reqCT,
 			Headers:     map[string]string{"user-agent": "k8shark-demo/1.0", "accept": "application/json"},
-			HTTP:        &api.HTTPDetail{Version: "HTTP/1.1", ContentType: reqCT, Query: demoQuery(rnd)},
-			Raw:         demoRaw(method + " " + path + " HTTP/1.1\r\nHost: " + host + "\r\nUser-Agent: k8shark-demo/1.0\r\nAccept: application/json\r\n\r\n"),
+			HTTP: &api.HTTPDetail{
+				Version: "HTTP/1.1", ContentType: reqCT, Query: demoQuery(rnd), TimingSource: "demo", UploadMs: new(upload),
+				BodyState: api.HTTPBodyComplete, ObservedBytes: new(int64(0)),
+			},
+			Raw: demoRaw(method + " " + path + " HTTP/1.1\r\nHost: " + host + "\r\nUser-Agent: k8shark-demo/1.0\r\nAccept: application/json\r\n\r\n"),
 		}
 		body := demoJSONBody(code)
-		// TTFB is modeled as the bulk of the total latency (headers/status-line
-		// dominate for these small JSON bodies), leaving a smaller random tail
-		// for body transfer — there's no real request/response gap to measure
-		// in synthetic traffic, unlike the real dissectors.
+		// The phase split models a small upload and a longer wait for headers.
 		ttfb := elapsed/2 + int64(rnd.Intn(int(elapsed/2)+1))
 		e.Response = api.Payload{
 			StatusCode:  code,
@@ -308,8 +393,12 @@ func genEntry(rnd *rand.Rand, node, nodeIP string, seq int64) *api.Entry {
 			ContentType: "application/json",
 			Body:        body,
 			Size:        len(body),
-			HTTP:        &api.HTTPDetail{Version: "HTTP/1.1", ContentType: "application/json", TTFBMs: ttfb},
-			Raw:         demoRaw("HTTP/1.1 " + strconv.Itoa(code) + " " + statusText(code) + "\r\nContent-Type: application/json\r\nContent-Length: " + strconv.Itoa(len(body)) + "\r\n\r\n" + body),
+			HTTP: &api.HTTPDetail{
+				Version: "HTTP/1.1", ContentType: "application/json", TimingSource: "demo", TTFBMs: ttfb,
+				FinalTTFBMs: new(ttfb - upload), DownloadMs: new(elapsed - ttfb),
+				BodyState: api.HTTPBodyComplete, ObservedBytes: new(int64(len(body))),
+			},
+			Raw: demoRaw("HTTP/1.1 " + strconv.Itoa(code) + " " + statusText(code) + "\r\nContent-Type: application/json\r\nContent-Length: " + strconv.Itoa(len(body)) + "\r\n\r\n" + body),
 		}
 		e.StatusCode = code
 		e.Status = classifyHTTP(code)
@@ -515,16 +604,32 @@ func genMySQL(rnd *rand.Rand, e *api.Entry) {
 		Query: q, Summary: q,
 		MySQL: &api.MySQLDetail{Command: "COM_QUERY"},
 	}
+	if rnd.Intn(5) == 0 {
+		e.Request.Query, e.Request.Summary = "CALL report()", "CALL report()"
+		e.Response = api.Payload{Summary: "2 results (3 rows returned, 1 affected)", RowCount: 3, MySQL: &api.MySQLDetail{
+			ResultState: mysqlResultComplete, ResultCount: 2, RowsReturned: 3, RowsAffected: 1,
+			Results: []api.MySQLResult{
+				{Kind: "rows", RowsReturned: 3, ColumnCount: 1, Columns: []api.MySQLColumn{{Name: "id", Type: "LONG"}}},
+				{Kind: "ok", RowsAffected: 1},
+			},
+		}}
+		e.Status = "success"
+		return
+	}
 	if rnd.Intn(20) == 0 {
 		e.Response = api.Payload{
 			Summary: "ERROR 1146: Table 'shop.nope' doesn't exist",
-			MySQL:   &api.MySQLDetail{ErrorCode: 1146, ErrorMessage: "Table 'shop.nope' doesn't exist"},
+			MySQL: &api.MySQLDetail{
+				ErrorCode: 1146, ErrorMessage: "Table 'shop.nope' doesn't exist",
+				SQLState: "42S02", ResultState: mysqlResultError,
+			},
 		}
 		e.Status, e.StatusCode = "error", 0
 		return
 	}
 	rows := rnd.Intn(50)
-	e.Response = api.Payload{Summary: strconv.Itoa(rows) + " rows", RowCount: rows}
+	e.Response = api.Payload{Summary: strconv.Itoa(rows) + " rows", RowCount: rows,
+		MySQL: &api.MySQLDetail{ResultState: mysqlResultComplete, ResultCount: 1, RowsReturned: rows}}
 	e.Status, e.StatusCode = "success", 0
 }
 

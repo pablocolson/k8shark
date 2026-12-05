@@ -3,7 +3,9 @@ package worker
 import (
 	"bufio"
 	"encoding/binary"
+	"errors"
 	"io"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -28,8 +30,7 @@ import (
 //     skipped; OK / ERR / result-set replies are then paired FIFO with the
 //     pending requests, exactly like the Postgres dissector.
 //
-// A TLS-wrapped connection can't be dissected by AF_PACKET; the decrypted
-// stream reaches here via eBPF (tls_pipeline.go), same as HTTP/Postgres.
+// TLS-wrapped MySQL and LOCAL INFILE transfers are not decoded here.
 
 const (
 	// mysqlMaxPayload bounds how much of one packet payload is materialized in
@@ -40,12 +41,21 @@ const (
 	mysqlMaxPayload = 4 << 20
 	// mysqlHandshakePeek is how many bytes of a handshake-phase (seq != 0)
 	// client packet we materialize to test for the CLIENT_SSL capability.
-	mysqlHandshakePeek = 36
-	// mysqlMaxColumns / mysqlMaxRows bound result-set walking so a garbled
-	// column count or an endless row stream can't spin unbounded.
-	mysqlMaxColumns = 4096
-	mysqlMaxRows    = 1 << 24
+	mysqlHandshakePeek   = 36
+	mysqlMaxColumns      = 4096
+	mysqlMaxShownColumns = 64
+	mysqlMaxShownResults = 32
+	mysqlMaxPacket       = 0xffffff
+	mysqlMoreResults     = 0x0008 // SERVER_MORE_RESULTS_EXISTS
+	mysqlColumnPreview   = 4096
+	mysqlErrorPreview    = 1024
+	mysqlOKPreview       = 32
+	mysqlResultComplete  = "complete"
+	mysqlResultPartial   = "partial"
+	mysqlResultError     = "error"
 )
+
+var errMySQLPacket = errors.New("invalid or out-of-sequence MySQL packet")
 
 // MySQL client command bytes (first payload byte of a command-phase packet).
 const (
@@ -187,14 +197,19 @@ func (p *pipeline) mysqlRequests(br *bufio.Reader, cr *capReader, key string, sr
 }
 
 func (p *pipeline) mysqlResponses(br *bufio.Reader, cr *capReader, flow responseFlow) {
-	firstPacket, inHandshake := true, false
+	firstPacket, inHandshake, prepareEOF := true, false, false
 	for {
 		length, seq, err := readMySQLHeader(br)
 		if err != nil {
 			return
 		}
-		payload, err := readMySQLPayload(br, length, mysqlMaxPayload)
+		payload, err := readMySQLPayload(br, length, mysqlErrorPreview)
 		if err != nil {
+			if !inHandshake && seq != 0 {
+				if pr, _ := p.mysqlPending(flow.key); pr != nil {
+					p.mysqlFinish(flow, pr, &mysqlReply{}, rawOf(cr), err)
+				}
+			}
 			return
 		}
 		if firstPacket {
@@ -216,190 +231,404 @@ func (p *pipeline) mysqlResponses(br *bufio.Reader, cr *capReader, flow response
 			continue
 		}
 		if len(payload) == 0 {
-			continue
+			return
 		}
-		switch payload[0] {
-		case mysqlERR:
-			code, msg := parseMySQLErr(payload)
-			p.completeResponse(flow, api.Payload{
-				Summary: mysqlErrSummary(code, msg),
-				Raw:     rawOf(cr),
-				MySQL:   &api.MySQLDetail{ErrorCode: code, ErrorMessage: msg},
-			}, 0, "error", time.Time{})
-		case mysqlOK:
-			if nparams, ncols, ok := p.mysqlPrepareOK(flow.key, payload); ok {
-				// COM_STMT_PREPARE_OK is followed by param and column definition
-				// blocks the FIFO must not read as fresh responses (DIS-13).
-				// Complete first so the entry doesn't wait on the next packet.
-				p.completeResponse(flow, api.Payload{
-					Summary: "PREPARED (" + strconv.Itoa(nparams) + " params, " + strconv.Itoa(ncols) + " columns)",
-					Raw:     rawOf(cr),
-				}, 0, "success", time.Time{})
-				if err := skipMySQLDefinitions(br, nparams); err != nil {
-					return
-				}
-				if err := skipMySQLDefinitions(br, ncols); err != nil {
-					return
-				}
+		if prepareEOF {
+			prepareEOF = false
+			if len(payload) == 5 && payload[0] == mysqlEOF {
 				continue
 			}
-			rows := mysqlOKRows(payload)
-			summary := "OK"
-			if rows > 0 {
-				summary = "OK (" + strconv.Itoa(rows) + " rows affected)"
-			}
-			p.completeResponse(flow, api.Payload{
-				Summary:  summary,
-				RowCount: rows,
-				Raw:      rawOf(cr),
-			}, 0, "success", time.Time{})
-		default:
-			// Result set: the first packet is a length-encoded column count,
-			// followed by column definitions, an optional EOF, then the rows.
-			rows, err := readMySQLResultSet(br, payload)
-			p.completeResponse(flow, api.Payload{
-				Summary:  strconv.Itoa(rows) + " rows",
-				RowCount: rows,
-				Raw:      rawOf(cr),
-			}, 0, "success", time.Time{})
-			if err != nil {
-				return // stream ended mid-result-set
-			}
 		}
-	}
-}
-
-// mysqlPrepareOK recognizes a COM_STMT_PREPARE_OK reply: 0x00, stmt id (4),
-// num_columns (2), num_params (2), a 0x00 filler and warnings (2), plus an
-// optional metadata_follows byte — 12 or 13 bytes. A plain OK can take that
-// shape too, so the pending request decides when it's known; the layout alone
-// only decides when the request hasn't been enqueued yet.
-func (p *pipeline) mysqlPrepareOK(key string, payload []byte) (nparams, ncols int, ok bool) {
-	if len(payload) < 12 || len(payload) > 13 || payload[9] != 0 {
-		return 0, 0, false
-	}
-	if req, found := p.peekPendingRequest(key); found && (req.MySQL == nil || req.MySQL.Command != "COM_STMT_PREPARE") {
-		return 0, 0, false
-	}
-	ncols = int(binary.LittleEndian.Uint16(payload[5:7]))
-	nparams = int(binary.LittleEndian.Uint16(payload[7:9]))
-	if ncols > mysqlMaxColumns || nparams > mysqlMaxColumns {
-		return 0, 0, false
-	}
-	return nparams, ncols, true
-}
-
-// skipMySQLDefinitions discards n column/param definition packets and, on a
-// legacy (pre-CLIENT_DEPRECATE_EOF) server, the EOF packet closing the block.
-// The EOF is detected by peeking so a modern server's next reply isn't eaten.
-func skipMySQLDefinitions(br *bufio.Reader, n int) error {
-	if n == 0 {
-		return nil
-	}
-	for i := 0; i < n; i++ {
-		length, _, err := readMySQLHeader(br)
+		pr, cmd := p.mysqlPending(flow.key)
+		packets := mysqlPackets{br: br, seq: seq}
+		var reply mysqlReply
+		if cmd == "COM_STMT_PREPARE" && payload[0] == mysqlOK {
+			reply.summary, prepareEOF, err = packets.prepare(payload)
+		} else {
+			err = packets.results(payload, cmd == "COM_STMT_EXECUTE", &reply)
+		}
+		p.mysqlFinish(flow, pr, &reply, rawOf(cr), err)
 		if err != nil {
-			return err
-		}
-		if err := discardN(br, length); err != nil {
-			return err
+			// Without a valid response boundary we can't interpret the next
+			// packet as a new command reply.
+			return
 		}
 	}
-	hdr, err := br.Peek(5)
+}
+
+func (p *pipeline) mysqlPending(key string) (*pendingReq, string) {
+	for attempt := 0; ; attempt++ {
+		p.mu.Lock()
+		if cs := p.conns[key]; cs != nil && len(cs.reqs) > 0 {
+			pr := cs.reqs[0]
+			req := pr.req.MySQL
+			p.mu.Unlock()
+			if req != nil {
+				return pr, req.Command
+			}
+			return pr, ""
+		}
+		stream := p.pairingStreams[key]
+		wait := (stream == nil || stream.afPacket == 0) && p.unsyncedLocked(key) == ""
+		p.mu.Unlock()
+		if !wait || attempt >= completeResponsePairRetries {
+			return nil, ""
+		}
+		time.Sleep(completeResponsePairDelay)
+	}
+}
+
+// Only consume the slot that was visible when this command's reply began.
+// In particular, a request arriving while an orphan reply was drained is
+// not evidence that the reply belongs to it.
+func (p *pipeline) mysqlFinish(flow responseFlow, pr *pendingReq, reply *mysqlReply, raw *api.RawView, err error) {
+	pl, status := reply.payload(raw, err)
+	key := flow.key
+	p.mu.Lock()
+	reason := p.unsyncedLocked(key)
+	if cs := p.conns[key]; reason == "" && pr != nil && cs != nil && len(cs.reqs) > 0 && cs.reqs[0] == pr {
+		cs.reqs[0] = nil
+		cs.reqs = cs.reqs[1:]
+		p.mu.Unlock()
+		p.emitPair(key, pr, pendingResp{payload: pl, status: status})
+		return
+	}
+	p.mu.Unlock()
+	if reason == "" {
+		reason = pairingNoRequest
+	}
+	p.emitUnpairedResponse(flow, pendingResp{payload: pl, status: status}, reason)
+}
+
+type mysqlPackets struct {
+	br  *bufio.Reader
+	seq byte // last packet of this command; sequence wraps at 255
+}
+
+func (r *mysqlPackets) next() (int, error) {
+	length, seq, err := readMySQLHeader(r.br)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	if length := int(hdr[0]) | int(hdr[1])<<8 | int(hdr[2])<<16; hdr[4] == mysqlEOF && length == 5 {
-		return discardN(br, 4+length)
+	if seq != r.seq+1 {
+		return 0, errMySQLPacket
 	}
+	r.seq = seq
+	return length, nil
+}
+
+func (r *mysqlPackets) packet(preview int) ([]byte, error) {
+	length, err := r.next()
+	if err != nil {
+		return nil, err
+	}
+	if length == 0 || length == mysqlMaxPacket {
+		return nil, errMySQLPacket
+	}
+	return readMySQLPayload(r.br, length, preview)
+}
+
+// PREPARE_OK has two definition blocks, each followed by an EOF only in the
+// legacy dialect. Defer checking for the final EOF until the next packet
+// arrives so a modern server need not send another reply to emit this one.
+func (r *mysqlPackets) prepare(b []byte) (summary string, trailingEOF bool, err error) {
+	if len(b) < 12 || len(b) > 13 || b[9] != 0 {
+		return "", false, errMySQLPacket
+	}
+	ncols := int(binary.LittleEndian.Uint16(b[5:7]))
+	nparams := int(binary.LittleEndian.Uint16(b[7:9]))
+	if ncols > mysqlMaxColumns || nparams > mysqlMaxColumns {
+		return "", false, errMySQLPacket
+	}
+	summary = "PREPARED (" + strconv.Itoa(nparams) + " params, " + strconv.Itoa(ncols) + " columns)"
+	if len(b) == 13 && b[12] == 0 { // CLIENT_OPTIONAL_RESULTSET_METADATA
+		return summary, false, nil
+	}
+	for _, count := range []int{nparams, ncols} {
+		if count == 0 {
+			continue
+		}
+		if trailingEOF {
+			hdr, err := r.br.Peek(5)
+			if err != nil {
+				return "", false, err
+			}
+			if hdr[0] == 5 && hdr[1] == 0 && hdr[2] == 0 && hdr[4] == mysqlEOF {
+				if _, err := r.packet(0); err != nil {
+					return "", false, err
+				}
+			}
+		}
+		for range count {
+			if _, err := r.packet(0); err != nil {
+				return "", false, err
+			}
+		}
+		trailingEOF = true
+	}
+	return summary, trailingEOF, nil
+}
+
+type mysqlReply struct {
+	detail  api.MySQLDetail
+	summary string
+	hasRows bool
+}
+
+func (o *mysqlReply) add(result api.MySQLResult) {
+	o.detail.ResultCount++
+	o.detail.RowsReturned += result.RowsReturned
+	if math.MaxUint64-o.detail.RowsAffected < result.RowsAffected {
+		o.detail.RowsAffected = math.MaxUint64
+	} else {
+		o.detail.RowsAffected += result.RowsAffected
+	}
+	o.hasRows = o.hasRows || result.Kind == "rows"
+	if len(o.detail.Results) < mysqlMaxShownResults {
+		o.detail.Results = append(o.detail.Results, result)
+	}
+}
+
+func (o *mysqlReply) serverError(b []byte) error {
+	if len(b) < 3 {
+		return errMySQLPacket
+	}
+	o.detail.ErrorCode, o.detail.SQLState, o.detail.ErrorMessage = parseMySQLErr(b)
+	o.detail.ResultState = mysqlResultError
+	o.summary = mysqlErrSummary(o.detail.ErrorCode, o.detail.ErrorMessage)
 	return nil
 }
 
-// readMySQLResultSet consumes a text-protocol result set given its already-read
-// first packet (the column-count packet). It discards the column-definition
-// packets, then counts row packets up to the terminating EOF/OK. It never
-// materializes a row payload and never panics on a short/garbled stream.
-//
-// It handles both wire dialects: pre-CLIENT_DEPRECATE_EOF servers send a 5-byte
-// EOF packet after the column definitions and another after the rows, whereas
-// modern (DEPRECATE_EOF) servers omit both and terminate the rows with an
-// OK-shaped packet that (for backward compatibility) also starts with 0xfe but
-// is >=7 bytes. The 5-byte column-section EOF is recognized and consumed once so
-// it isn't mistaken for an empty (zero-row) result.
-func readMySQLResultSet(br *bufio.Reader, first []byte) (int, error) {
-	ncols, ok := mysqlLenEncInt(first)
-	if !ok || ncols == 0 || ncols > mysqlMaxColumns {
-		return 0, nil // not a result set we can walk — nothing counted
+func (o *mysqlReply) payload(raw *api.RawView, err error) (api.Payload, string) {
+	d := &o.detail
+	status := "success"
+	switch {
+	case err != nil:
+		d.ResultState, status = mysqlResultPartial, "warning"
+		o.summary = "Partial capture: " + err.Error()
+	case d.ResultState == mysqlResultError:
+		status = "error"
+	default:
+		d.ResultState = mysqlResultComplete
+		if o.summary == "" {
+			switch {
+			case d.ResultCount > 1:
+				o.summary = strconv.Itoa(d.ResultCount) + " results (" +
+					strconv.Itoa(d.RowsReturned) + " rows returned, " + strconv.FormatUint(d.RowsAffected, 10) + " affected)"
+			case o.hasRows:
+				o.summary = strconv.Itoa(d.RowsReturned) + " rows"
+			case d.RowsAffected > 0:
+				o.summary = "OK (" + strconv.FormatUint(d.RowsAffected, 10) + " rows affected)"
+			default:
+				o.summary = "OK"
+			}
+		}
 	}
-	for i := uint64(0); i < ncols; i++ {
-		length, _, err := readMySQLHeader(br)
+	rows := d.RowsReturned
+	if !o.hasRows {
+		// Preserve RowCount for older clients on affected-only responses.
+		rows = int(min(d.RowsAffected, math.MaxInt))
+	}
+	return api.Payload{Summary: o.summary, RowCount: rows, Raw: raw, MySQL: d}, status
+}
+
+func (r *mysqlPackets) results(first []byte, binaryRows bool, out *mysqlReply) error {
+	for {
+		var flags uint16
+		switch first[0] {
+		case mysqlERR:
+			out.add(api.MySQLResult{Kind: "error"})
+			return out.serverError(first)
+		case mysqlOK:
+			affected, status, ok := mysqlOKFields(first[1:])
+			if !ok {
+				return errMySQLPacket
+			}
+			flags = status
+			out.add(api.MySQLResult{Kind: "ok", RowsAffected: affected})
+		default:
+			ncols, n := mysqlLenEncInt(first)
+			if n == 0 || ncols == 0 || ncols > mysqlMaxColumns {
+				return errMySQLPacket
+			}
+			result := api.MySQLResult{Kind: "rows", ColumnCount: int(ncols)}
+			gatherColumns := len(out.detail.Results) < mysqlMaxShownResults
+			// An optional extra metadata_follows byte of zero means the
+			// client already has the definitions for this result.
+			metadata := len(first) != n+1 || first[n] != 0
+			status, err := r.resultSet(&result, binaryRows, metadata, gatherColumns, out)
+			out.add(result)
+			if err != nil || out.detail.ResultState == mysqlResultError {
+				return err
+			}
+			flags = status
+		}
+		if flags&mysqlMoreResults == 0 {
+			return nil
+		}
+		var err error
+		first, err = r.packet(mysqlErrorPreview)
+		if err != nil {
+			return err
+		}
+	}
+}
+
+func (r *mysqlPackets) resultSet(result *api.MySQLResult, binaryRows, metadata, gatherColumns bool, out *mysqlReply) (uint16, error) {
+	if metadata {
+		for i := range result.ColumnCount {
+			preview := 1
+			if gatherColumns && i < mysqlMaxShownColumns {
+				preview = mysqlColumnPreview
+			}
+			length, err := r.next()
+			if err != nil {
+				return 0, err
+			}
+			if length == 0 || length == mysqlMaxPacket {
+				return 0, errMySQLPacket
+			}
+			marker, err := r.br.Peek(1)
+			if err != nil {
+				return 0, err
+			}
+			if marker[0] == mysqlERR {
+				b, err := readMySQLPayload(r.br, length, mysqlErrorPreview)
+				if err != nil {
+					return 0, err
+				}
+				return 0, out.serverError(b)
+			}
+			b, err := readMySQLPayload(r.br, length, preview)
+			if err != nil {
+				return 0, err
+			}
+			if col, ok := mysqlParseColumn(b); ok {
+				result.Columns = append(result.Columns, col)
+			}
+		}
+	}
+	seenLegacyEOF := false
+	for {
+		length, err := r.next()
 		if err != nil {
 			return 0, err
-		}
-		if err := discardN(br, length); err != nil {
-			return 0, err
-		}
-	}
-	rows, consumedColEOF := 0, false
-	for rows <= mysqlMaxRows {
-		length, _, err := readMySQLHeader(br)
-		if err != nil {
-			return rows, err
-		}
-		var b [1]byte
-		if length > 0 {
-			if _, err := io.ReadFull(br, b[:]); err != nil {
-				return rows, err
-			}
-			if err := discardN(br, length-1); err != nil {
-				return rows, err
-			}
-		}
-		// Terminator: 0xfe with a short packet (a real row starting with 0xfe
-		// carries an 8-byte length and is far larger). A 5-byte EOF before any
-		// rows is the column-section terminator (old protocol) — consume it and
-		// keep reading rows; anything else terminates the result set.
-		if length > 0 && b[0] == mysqlEOF && length < 9 {
-			if !consumedColEOF && length == 5 {
-				consumedColEOF = true
-				continue
-			}
-			return rows, nil
 		}
 		if length == 0 {
-			continue
+			return 0, errMySQLPacket
 		}
-		rows++
+		marker, err := r.br.ReadByte()
+		if err != nil {
+			return 0, err
+		}
+		switch {
+		case marker == mysqlERR:
+			b, err := readMySQLPayload(r.br, length-1, mysqlErrorPreview)
+			if err != nil {
+				return 0, err
+			}
+			return 0, out.serverError(append([]byte{marker}, b...))
+		case marker == mysqlEOF && length < mysqlMaxPacket:
+			// A length-encoded text field starting with 0xfe is >=16 MiB,
+			// so it must start in a maximum-length physical packet.
+			b, err := readMySQLPayload(r.br, length-1, mysqlOKPreview)
+			if err != nil {
+				return 0, err
+			}
+			if length == 5 {
+				if !seenLegacyEOF && metadata && result.RowsReturned == 0 {
+					seenLegacyEOF = true // column-section EOF, not the result terminator
+					continue
+				}
+				return binary.LittleEndian.Uint16(b[2:4]), nil
+			}
+			_, flags, ok := mysqlOKFields(b)
+			if !ok {
+				return 0, errMySQLPacket
+			}
+			return flags, nil
+		case binaryRows && (marker != mysqlOK || length < 1+(result.ColumnCount+9)/8),
+			!binaryRows && length < result.ColumnCount:
+			return 0, errMySQLPacket
+		}
+		if err := discardN(r.br, length-1); err != nil {
+			return 0, err
+		}
+		// A maximum-length physical packet continues the same logical row,
+		// including the empty final packet for an exact multiple.
+		for length == mysqlMaxPacket {
+			length, err = r.next()
+			if err != nil {
+				return 0, err
+			}
+			if err := discardN(r.br, length); err != nil {
+				return 0, err
+			}
+		}
+		result.RowsReturned++
 	}
-	return rows, nil
+}
+
+func mysqlParseColumn(b []byte) (api.MySQLColumn, bool) {
+	var name string
+	// catalog, schema, table, original table, column name, original name
+	for i := range 6 {
+		length, n := mysqlLenEncInt(b)
+		if n == 0 || length > uint64(len(b)-n) {
+			return api.MySQLColumn{}, false
+		}
+		b = b[n:]
+		if i == 4 {
+			name = string(b[:min(int(length), 256)])
+		}
+		b = b[length:]
+	}
+	if len(b) < 13 || b[0] != 0x0c {
+		return api.MySQLColumn{}, false
+	}
+	return api.MySQLColumn{Name: name, Type: mysqlColumnType(b[7])}, true
+}
+
+func mysqlColumnType(code byte) string {
+	types := [...]string{
+		0: "DECIMAL", 1: "TINY", 2: "SHORT", 3: "LONG", 4: "FLOAT", 5: "DOUBLE", 6: "NULL", 7: "TIMESTAMP",
+		8: "LONGLONG", 9: "INT24", 10: "DATE", 11: "TIME", 12: "DATETIME", 13: "YEAR",
+		14: "NEWDATE", 15: "VARCHAR", 16: "BIT", 17: "TIMESTAMP2", 18: "DATETIME2", 19: "TIME2",
+		245: "JSON", 246: "NEWDECIMAL", 247: "ENUM", 248: "SET", 249: "TINY_BLOB", 250: "MEDIUM_BLOB",
+		251: "LONG_BLOB", 252: "BLOB", 253: "VAR_STRING", 254: "STRING", 255: "GEOMETRY",
+	}
+	if name := types[code]; name != "" {
+		return name
+	}
+	return "0x" + strconv.FormatUint(uint64(code), 16)
 }
 
 // mysqlLenEncInt decodes a MySQL length-encoded integer from the front of b,
-// bounds-checked. Used for the result-set column count.
-func mysqlLenEncInt(b []byte) (uint64, bool) {
+// returning the bytes consumed (zero when malformed).
+func mysqlLenEncInt(b []byte) (uint64, int) {
 	if len(b) == 0 {
-		return 0, false
+		return 0, 0
 	}
 	switch c := b[0]; {
 	case c < 0xfb:
-		return uint64(c), true
+		return uint64(c), 1
 	case c == 0xfc:
 		if len(b) < 3 {
-			return 0, false
+			return 0, 0
 		}
-		return uint64(binary.LittleEndian.Uint16(b[1:3])), true
+		return uint64(binary.LittleEndian.Uint16(b[1:3])), 3
 	case c == 0xfd:
 		if len(b) < 4 {
-			return 0, false
+			return 0, 0
 		}
-		return uint64(b[1]) | uint64(b[2])<<8 | uint64(b[3])<<16, true
+		return uint64(b[1]) | uint64(b[2])<<8 | uint64(b[3])<<16, 4
 	case c == 0xfe:
 		if len(b) < 9 {
-			return 0, false
+			return 0, 0
 		}
-		return binary.LittleEndian.Uint64(b[1:9]), true
+		return binary.LittleEndian.Uint64(b[1:9]), 9
 	default: // 0xfb (NULL) / 0xff — not a valid length here
-		return 0, false
+		return 0, 0
 	}
 }
 
@@ -416,29 +645,30 @@ func isMySQLSSLRequest(payload []byte, length int) bool {
 
 // parseMySQLErr decodes an ERR packet: 0xff + error-code(2 LE) + optional
 // '#' + 5-char SQL state + message.
-func parseMySQLErr(b []byte) (int, string) {
-	if len(b) < 3 {
-		return 0, ""
-	}
+func parseMySQLErr(b []byte) (int, string, string) {
 	code := int(binary.LittleEndian.Uint16(b[1:3]))
 	rest := b[3:]
+	var sqlstate string
 	if len(rest) >= 6 && rest[0] == '#' {
+		sqlstate = string(rest[1:6])
 		rest = rest[6:]
 	}
-	return code, string(rest)
+	return code, sqlstate, string(rest[:min(len(rest), mysqlErrorPreview)])
 }
 
-// mysqlOKRows extracts the affected-row count (a length-encoded int) from an OK
-// packet, or 0 if it can't be read.
-func mysqlOKRows(b []byte) int {
-	if len(b) < 2 {
-		return 0
+// mysqlOKFields reads affected rows, skips last_insert_id, and reads status.
+// The caller passes the payload after the 0x00 or 0xfe marker.
+func mysqlOKFields(b []byte) (uint64, uint16, bool) {
+	affected, n := mysqlLenEncInt(b)
+	if n == 0 {
+		return 0, 0, false
 	}
-	n, ok := mysqlLenEncInt(b[1:])
-	if !ok {
-		return 0
+	b = b[n:]
+	_, n = mysqlLenEncInt(b)
+	if n == 0 || len(b)-n < 4 { // protocol 4.1: status flags + warnings
+		return 0, 0, false
 	}
-	return int(n)
+	return affected, binary.LittleEndian.Uint16(b[n:]), true
 }
 
 func mysqlErrSummary(code int, msg string) string {

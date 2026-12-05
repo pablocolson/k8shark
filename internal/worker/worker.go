@@ -38,9 +38,10 @@ type Options struct {
 	// RESP (Redis wire protocol) port labelling. Valkey and Redis are wire
 	// identical, so the label is operator-supplied config, not wire-detected.
 	// Default (both empty) is port 6379 -> redis, matching prior behavior.
-	RedisPorts  []int // extra RESP ports labelled "redis" (in addition to the 6379 default)
-	ValkeyPorts []int // RESP ports labelled "valkey"
-	AMQPPorts   []int // extra AMQP 0-9-1 ports (in addition to the 5672 default)
+	RedisPorts     []int // extra RESP ports labelled "redis" (in addition to the 6379 default)
+	ValkeyPorts    []int // RESP ports labelled "valkey"
+	AMQPPorts      []int // extra AMQP 0-9-1 ports (in addition to the 5672 default)
+	MemcachedPorts []int // extra Memcached text ports (in addition to 11211)
 
 	// HTTPPorts lists extra TCP ports to admit through the kernel-level
 	// capture filter for HTTP traffic (in addition to the 80/8080 defaults).
@@ -118,6 +119,12 @@ func Run(ctx context.Context, log *slog.Logger, opts Options) error {
 	}
 	if len(opts.AMQPPorts) > 0 {
 		p.amqpPorts = buildAMQPPorts(opts.AMQPPorts)
+	}
+	if len(opts.MemcachedPorts) > 0 {
+		p.memcachedPorts = make(map[int]bool, len(opts.MemcachedPorts))
+		for _, port := range opts.MemcachedPorts {
+			p.memcachedPorts[port] = true
+		}
 	}
 	p.applyCaptureOpts(opts)
 
@@ -352,11 +359,11 @@ var defaultHTTPPorts = []int{80, 8080}
 // protocol defaults plus every operator override. A port missing from this
 // list never reaches userspace at all — the kernel drops it before route()
 // or any dissector sees it — so this must stay a superset of every port
-// buildRespPorts/buildAMQPPorts/consumeStream's HTTP fallback can dispatch.
+// consumeStream can dispatch by port.
 func capturePorts(opts Options) capture.Ports {
 	tcp := map[int]bool{
 		redisPort: true, pgPort: true, amqpPort: true, dnsPort: true,
-		mysqlPort: true, mongoPort: true, kafkaPort: true,
+		mysqlPort: true, mongoPort: true, kafkaPort: true, memcachedPort: true,
 	}
 	for _, p := range defaultHTTPPorts {
 		tcp[p] = true
@@ -368,6 +375,9 @@ func capturePorts(opts Options) capture.Ports {
 		tcp[p] = true
 	}
 	for _, p := range opts.AMQPPorts {
+		tcp[p] = true
+	}
+	for _, p := range opts.MemcachedPorts {
 		tcp[p] = true
 	}
 	for _, p := range opts.HTTPPorts {

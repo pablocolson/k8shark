@@ -131,7 +131,7 @@ function cellContent(key: string, e: Entry): ReactNode {
     case "destination":
       return endpoint(e.dst);
     case "latency":
-      return e.pairing ? "—" : `${e.elapsedMs}ms`;
+      return e.pairing || e.response.http?.bodyState === "open" ? "—" : `${e.elapsedMs}ms`;
     case "time":
       return time(e.timestamp);
     case "node":
@@ -640,6 +640,9 @@ const Row = memo(function Row({
 function StatusBadge({ entry }: { entry: Entry }) {
   if (entry.protocol === "http") {
     return <span className={`code st-${entry.status}`}>{entry.statusCode || "—"}</span>;
+  }
+  if (entry.protocol === "memcached" && entry.request.memcached?.outcome === "noreply") {
+    return <span className="code">no reply requested</span>;
   }
   return <span className={`code st-${entry.status}`}>{entry.status || (entry.protocol === "kafka" ? "unknown" : "ok")}</span>;
 }

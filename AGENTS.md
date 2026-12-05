@@ -1,6 +1,7 @@
 # AGENTS.md
 
-Guidance for AI agents working in this repository.
+Guidance for AI coding agents (Codex, Claude Code, Copilot…) working in this repository. This is the
+only agent instruction file — do not add a CLAUDE.md; keep everything here.
 
 ## What this is
 
@@ -66,11 +67,13 @@ user-visible capability.
   optional Postgres bind params (`--redact-pg-params`); the **raw hex view is scrubbed too** (HTTP, RESP,
   Postgres password/bind, MySQL auth, AMQP SASL, Kafka SASL, Mongo SASL), length-preserving.
 - Capture tuning: `--body-bytes`, `--raw-bytes` (<0 disables raw), `--capture-bodies`, `--iface`, custom ports
-  (`--http-ports`, `--redis-ports`, `--valkey-ports`, `--amqp-ports`).
+  (`--http-ports`, `--redis-ports`, `--valkey-ports`, `--amqp-ports`, `--memcached-ports`).
 
 ### Protocols dissected (`pkg/api` `Protocol*`)
 - **HTTP/1.x** (methods, status, headers, bodies with bounded gzip/deflate decoding, HEAD and 1xx handling,
-  TTFB, W3C `traceparent` / `x-request-id` correlation → `trace.id`, WebSocket upgrade → `ws` frames).
+  capture-time upload/final response wait/download and overlap (parser-time estimate for decrypted TLS),
+  body framing state and observed bytes, open SSE/slow chunked response snapshots completed on the same row,
+  W3C `traceparent` / `x-request-id` correlation → `trace.id`, WebSocket upgrade → `ws` frames).
 - **DNS** over UDP and TCP (question/answers, rcode, flags), keyed by both endpoints + transport + ID with the
   echoed question checked; `dns.outcome` (answer/nxdomain/servfail/refused/nodata/no-reply/other),
   `dns.transport`, `dns.truncated`; unanswered queries reported as "no reply observed" (not "timeout").
@@ -78,10 +81,16 @@ user-visible capability.
   within 30 s on a closed stream / 10 min on a live one), the connection stops pairing and entries are emitted
   as `unpaired-request` / `unpaired-response` with a reason (`pairing` filter field, UI badge) — never attached
   to the wrong request.
-- **Redis / Valkey** (RESP2/RESP3, pipelines, pub/sub pushes, `SELECT` db tracking; Valkey by port).
-- **PostgreSQL** (simple + extended query, portals, bind params, row counts, SQLSTATE errors, tx status,
-  multi-statement simple queries coalesced at ReadyForQuery, PortalSuspended).
-- **MySQL/MariaDB** (COM_QUERY, prepared statements incl. PREPARE_OK definition blocks, result sets, errors).
+- **Redis / Valkey** (RESP2/RESP3, pipelined subscription confirmations and standalone pub/sub messages,
+  DB tracking from successful `SELECT`, filterable errors and `MOVED`/`ASK` targets; Valkey by port).
+- **Memcached** (text commands, FIFO replies, one-way `noreply`; metadata only: no keys, values,
+  error text or raw payloads; binary and meta skipped).
+- **PostgreSQL** (simple + extended query, named portals and bind params, Sync error recovery, returned vs
+  affected rows, SQLSTATE errors, current-cycle tx status, bounded per-statement simple-query results,
+  PortalSuspended).
+- **MySQL/MariaDB** (COM_QUERY, prepared statements incl. PREPARE_OK definition blocks, text and binary rows,
+  chained results with bounded column metadata, returned vs affected rows, SQLSTATE and partial-capture
+  status).
 - **MongoDB** (OP_MSG / OP_QUERY / OP_REPLY, command, collection, database, ok/errmsg).
 - **Kafka** (correlation-id pairing, API key/version, topic, client id; Produce errors per partition,
   consumer-group RPC outcomes and group ids; `decodeState` decoded/partial/unknown — undecoded outcomes get a
@@ -182,12 +191,13 @@ user-visible capability.
   stderr only. Guide: `docs/mcp.md`.
 
 ### CLI
-- `tap` (Helm install from the embedded chart + port-forward + browser, auto-generates an API token unless
+- `tap` (Helm install from the embedded chart + port-forward + browser, auto-generates separate read, worker and admin tokens unless
   `--no-auth`), `clean`, `proxy`, `console`, `hub`, `worker`, `mcp`, `version`; global `--log-level`,
   `--log-format=text|json`.
 
 ### Deployment & operations
-- **Helm chart** (`helm/k8shark`, embedded in the binary): tokens, TLS, NetworkPolicy, PDB, ServiceMonitor,
+- **Helm chart** (`helm/k8shark`, embedded in the binary): distinct read, worker and admin tokens for authenticated installs,
+  scoped dashboard capture credential, TLS, default-on ingress NetworkPolicies, PDB, ServiceMonitor,
   priority classes, worker grace period, GOMEMLIMIT derived from limits, on-demand capture
   (`capture.onDemand.*` incl. `idleTimeout`), Hubble (`cilium.hubble.*` incl. `alwaysOn`), CrowdSec AppSec
   (`crowdsec.appsec.*`), namespace isolation + alerts (`isolation.*`), export, `logFormat`, images from
@@ -252,13 +262,14 @@ make ui         # React build → ui/dist
 
 ## Protocols & dispatch
 
-Dissected today: **HTTP/1.x (+ WebSocket), DNS (UDP/TCP), Redis/Valkey (RESP2/RESP3, incl. pub/sub), Postgres,
+Dissected today: **HTTP/1.x (+ WebSocket), DNS (UDP/TCP), Redis/Valkey (RESP2/RESP3, incl. pub/sub), Memcached (text), Postgres,
 MySQL, MongoDB, Kafka, AMQP 0-9-1, generic L4 (tcp/udp flows + icmp)** — see "Features" above. `route()` in
 `worker.go`: TCP → `tcpassembly` → `consumeStream()` dispatches by **server port** (6379 Redis, 5432 Postgres,
-3306 MySQL, 27017 MongoDB, 9092 Kafka, 5672 AMQP, 53 DNS-over-TCP, configurable extra ports, else content
+3306 MySQL, 27017 MongoDB, 9092 Kafka, 5672 AMQP, 53 DNS-over-TCP, 11211 Memcached, configurable extra ports, else content
 sniff / HTTP); UDP → DNS handler or generic UDP flow; ICMP →
 per-packet entry. Any TCP conn that produced an L7 entry is flagged (`markL7`) so it isn't also emitted as a
-generic L4 flow. eBPF-decrypted TLS streams dispatch by content-sniff instead of port (see
+generic L4 flow. Redis/Valkey groups subscription confirmations and applies `SELECT` in reply order.
+eBPF-decrypted TLS streams dispatch by content-sniff instead of port (see
 `internal/worker/tls_pipeline.go`), since there's no port to key on once the traffic is already decrypted.
 
 Adding a protocol: write `internal/worker/dissect_<proto>.go` with a `consume<Proto>` that calls

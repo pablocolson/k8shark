@@ -54,7 +54,7 @@ Which operators a given field accepts depends on its **type**:
 
 | Field | Type |
 |-------|------|
-| `protocol` | enum (`http` `dns` `redis` `valkey` `postgres` `amqp` `ws` `tcp` `udp` `icmp`) |
+| `protocol` | enum (`http` `dns` `redis` `valkey` `postgres` `mysql` `amqp` `ws` `tcp` `udp` `icmp`) |
 | `status` | enum (`success` `warning` `error`) |
 | `pairing` | enum (`unpaired-request` `unpaired-response`; absent for normal entries) |
 | `node` | string |
@@ -88,7 +88,37 @@ Which operators a given field accepts depends on its **type**:
 | `request.size` `response.size` | number |
 | `response.contenttype` | string |
 | `http.ttfbms` | number |
+| `http.uploadMs` | number |
+| `http.finalTtfbMs` | number |
+| `http.downloadMs` | number |
+| `http.response.bodyState` | enum (`complete` `truncated-preview` `incomplete` `open`) |
 | `request.header.<name>` `response.header.<name>` | freetext (any captured header, resolved by prefix) |
+
+`http.ttfbms` is from request start to first final response byte. The capture-only
+phases are upload (first to last request byte), final TTFB (last request byte to
+first final response byte), and download (first to last observed final response
+byte, including framing). Final TTFB is zero if the response starts before the
+upload ends; the detail shows the overlap. Incomplete uploads have no upload
+duration or final TTFB. Decrypted TLS has no packet phases and is marked
+`timingSource: parser`. Missing phases are not recorded zeroes.
+
+`observedBytes` counts body octets after transfer framing is removed and before
+content decompression, even when previews are disabled. `truncated-preview`
+means the transfer finished but the preview was capped. `incomplete` means the
+capture could not confirm the end (e.g. short Content-Length, missing final
+chunk, malformed framing, or an unverified close-delimited response). Trailers
+are recorded only after complete framing; the allowlist is `Grpc-Status`,
+`Server-Timing`, `Digest`, and `Content-Digest`.
+
+SSE emits an open header snapshot immediately; other chunked responses emit one
+if the parser is still reading the body after 750 ms. If the matching upload
+is still being read, the pair waits for it; if both sides finish first, only
+the final snapshot is emitted. A completion replaces the retained open row
+with the same ID/sequence, re-evaluates live filters, and does not increment
+traffic counts. Open rows do not contribute a latency sample. Completion of
+an evicted or missing row is ignored; export and AppSec process only the final
+snapshot. A best-effort capture or transport loss may leave only the open
+snapshot available.
 
 ### DNS
 
@@ -114,6 +144,14 @@ timeout. A truncated `NOERROR` reply has outcome `other`, not `nodata`.
 | `redis.reply` | freetext |
 | `redis.db` | number |
 | `redis.pipelinedepth` | number |
+| `redis.errorKind` | enum (`moved`, `ask`, `wrongtype`, `noauth`, `oom`, `loading`, `busy`, `other`) |
+| `redis.slot` | number (0–16383, only on parsed cluster redirects) |
+| `redis.redirectTarget` | string (the endpoint announced by the server, not an observed retry) |
+| `memcached.command` | enum (`get`, `gets`, `gat`, `gats`, `set`, `add`, `replace`, `append`, `prepend`, `cas`, `delete`, `incr`, `decr`, `touch`) |
+| `memcached.outcome` | enum (`hit`, `miss`, `stored`, `not_stored`, `exists`, `not_found`, `deleted`, `touched`, `updated`, `error`, `noreply`) |
+| `memcached.keys` | number (requested retrieval keys; names are not retained) |
+| `memcached.hits` | number (returned values, including zero on a miss) |
+| `memcached.valueBytes` | number (total bytes returned for retrieval, or bytes submitted for storage) |
 
 ### Postgres
 
@@ -125,6 +163,27 @@ timeout. A truncated `NOERROR` reply has outcome `other`, not `nodata`.
 | `postgres.portal` | string |
 | `postgres.txstatus` | enum |
 | `postgres.rowcount` | number |
+
+`postgres.error` is the server SQLSTATE. `postgres.portal` matches the portal
+named by Execute. `postgres.txstatus` comes from the operation's own
+ReadyForQuery (`I` idle, `T` in transaction, `E` failed transaction); it is unset
+if that boundary was not observed. `postgres.rowcount` counts returned DataRows,
+not mutations. The response detail separately shows affected rows, a capped
+list of simple-query statement results, and errors even beyond that display cap.
+
+### MySQL / MariaDB
+
+| Field | Type |
+|-------|------|
+| `mysql.command` | enum |
+| `mysql.error` | number (server error code) |
+| `mysql.sqlstate` | string |
+| `mysql.resultState` | enum (`complete`, `partial`, `error`) |
+
+Use the shared `query` field for SQL text. A multi-result command has one entry
+with separate returned and affected row totals, plus bounded result and column
+previews. `partial` means capture could not confirm the end of the command;
+`error` means the server sent an ERR packet, possibly after returning rows.
 
 ### AMQP
 
@@ -168,6 +227,8 @@ protocol == "dns" or dst.namespace == "kube-system"
 dst.namespace in ("prod", "staging") and elapsedMs > 500
 request.path matches "^/api/v[0-9]+/" and not (src.name contains "canary")
 redis.command == "SET" and redis.db == 3
+redis.errorKind in ("moved", "ask") and redis.slot == 0
+memcached.command == "gets" and memcached.keys >= 2 and memcached.hits == 0
 postgres.query contains "UPDATE" and postgres.rowcount > 100
 amqp.replyto startswith "amq." and amqp.correlationid contains "req-"
 ws.opcode in ("text", "binary")

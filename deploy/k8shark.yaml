@@ -260,7 +260,36 @@ spec:
   ports:
     - { name: http, port: 80, targetPort: 80 }
 ---
-# --- OPTIONAL INGRESS: uncomment and set host/class/TLS for your ingress controller ---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: k8shark-hub
+  namespace: k8shark
+spec:
+  podSelector:
+    matchLabels: { app.kubernetes.io/name: k8shark-hub }
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels: { app.kubernetes.io/name: k8shark-worker }
+        - podSelector:
+            matchLabels: { app.kubernetes.io/name: k8shark-front }
+      ports:
+        - { protocol: TCP, port: 8898 }
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: k8shark-front
+  namespace: k8shark
+spec:
+  podSelector:
+    matchLabels: { app.kubernetes.io/name: k8shark-front }
+  policyTypes: [Ingress]
+  ingress: []
+---
+# --- OPTIONAL INGRESS: set host/class/TLS/auth and allow the controller in the front policy above ---
 # apiVersion: networking.k8s.io/v1
 # kind: Ingress
 # metadata:
