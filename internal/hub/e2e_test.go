@@ -11,6 +11,7 @@ package hub
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -110,6 +111,46 @@ func TestWorkerReconnectKeepsReplacementConnected(t *testing.T) {
 	if rows := s.workerSnapshot(); len(rows) != 1 || rows[0].Connected {
 		t.Fatalf("worker registry after current disconnect = %+v, want worker disconnected", rows)
 	}
+}
+
+func TestE2EWorkerCaptureLiveMetric(t *testing.T) {
+	s := New(discardLogger(), Options{})
+	ts := httptest.NewServer(s.handler())
+	defer ts.Close()
+	worker := dialWS(t, wsURL(ts.URL, "/ws/worker"), nil)
+	defer worker.Close()
+	writeEnvelope(t, worker, api.Envelope{Type: api.MsgHello, Hello: &api.Hello{Node: "node-a"}})
+
+	wantMetrics := func(connected, captureLive int) {
+		t.Helper()
+		waitFor(t, func() bool {
+			res, err := ts.Client().Get(ts.URL + "/metrics")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer res.Body.Close()
+			data, err := io.ReadAll(res.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return res.StatusCode == http.StatusOK &&
+				strings.Contains(string(data), fmt.Sprintf("k8shark_worker_connected{node=%q} %d\n", "node-a", connected)) &&
+				strings.Contains(string(data), fmt.Sprintf("k8shark_worker_capture_live{node=%q} %d\n", "node-a", captureLive))
+		}, fmt.Sprintf("worker metrics connected=%d capture_live=%d", connected, captureLive))
+	}
+	report := func(live bool) {
+		writeEnvelope(t, worker, api.Envelope{Type: api.MsgWorkerStats, WorkerStats: &api.WorkerStats{
+			Node: "node-a", CaptureLive: live, CapturePaused: !live,
+		}})
+	}
+	report(true)
+	wantMetrics(1, 1)
+	report(false)
+	wantMetrics(1, 0)
+	report(true)
+	wantMetrics(1, 1)
+	_ = worker.Close()
+	wantMetrics(0, 0)
 }
 
 // TestE2EWorkerToFrontRoundTrip drives worker -> hub -> front over real

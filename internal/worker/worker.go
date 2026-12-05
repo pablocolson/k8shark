@@ -1,11 +1,11 @@
 // Package worker runs on every node. It captures packets (AF_PACKET on Linux),
 // reassembles TCP streams, dissects L7 protocols and ships paired entries to the
-// hub. When live capture is unavailable (non-Linux, or no privileges) it falls
-// back to a synthetic demo feed so the dashboard is always populated.
+// hub. A synthetic feed is available in demo mode.
 package worker
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sort"
@@ -78,7 +78,7 @@ type Options struct {
 	ProcRoot    string // "" => "/proc"; use "/host/proc" when hostPID mounts proc elsewhere
 }
 
-// Run starts the worker and blocks until ctx is cancelled.
+// Run starts the worker and blocks until ctx is cancelled or live capture fails.
 func Run(ctx context.Context, log *slog.Logger, opts Options) error {
 	if opts.DemoRPS <= 0 {
 		opts.DemoRPS = 25
@@ -89,7 +89,18 @@ func Run(ctx context.Context, log *slog.Logger, opts Options) error {
 			return fmt.Errorf("loading --hub-ca: %w", err)
 		}
 	}
-	go s.run(ctx)
+	ctx, stopCapture := context.WithCancel(ctx)
+	sinkCtx, stopSink := context.WithCancel(context.WithoutCancel(ctx))
+	sinkDone := make(chan struct{})
+	go func() {
+		defer close(sinkDone)
+		s.run(sinkCtx)
+	}()
+	defer func() {
+		stopCapture()
+		stopSink()
+		<-sinkDone
+	}()
 
 	stop := ctx.Done()
 
@@ -132,7 +143,7 @@ func Run(ctx context.Context, log *slog.Logger, opts Options) error {
 		defer src.Close()
 		s.captureLive.Store(true)
 		log.Info("pcap file ingest started", "node", opts.Node, "path", opts.PcapFile)
-	} else if live, err := capture.NewLive(opts.Iface, snaplen, capturePorts(opts)); err != nil {
+	} else if live, err := capture.NewLive(opts.Iface, snaplen, capturePorts(opts), log); err != nil {
 		// AF_PACKET (plaintext L3/L4/L7) — best effort. A failure here does NOT
 		// fall back to synthetic traffic: demo is opt-in (--demo) only, so a
 		// broken capture surfaces loudly instead of masquerading as realistic
@@ -149,7 +160,7 @@ func Run(ctx context.Context, log *slog.Logger, opts Options) error {
 		s.captureLive.Store(true)
 		log.Info("AF_PACKET capture started", "node", opts.Node, "iface", opts.Iface)
 		reopenLive = func() (capture.PacketSource, error) {
-			return capture.NewLive(opts.Iface, snaplen, capturePorts(opts))
+			return capture.NewLive(opts.Iface, snaplen, capturePorts(opts), log)
 		}
 	}
 
@@ -207,6 +218,13 @@ func captureLoop(ctx context.Context, log *slog.Logger, p *pipeline, src capture
 	if src != nil {
 		packets = src.Packets()
 	}
+	if reopen != nil {
+		defer func() {
+			if src != nil {
+				_ = src.Close()
+			}
+		}()
+	}
 
 	flush := time.NewTicker(30 * time.Second)
 	defer flush.Stop()
@@ -216,11 +234,6 @@ func captureLoop(ctx context.Context, log *slog.Logger, p *pipeline, src capture
 	for {
 		select {
 		case <-ctx.Done():
-			// Only close what this loop itself may have reopened — a pcap/demo
-			// source (reopen == nil) is still owned by Run's own defer.
-			if src != nil && reopen != nil {
-				_ = src.Close()
-			}
 			return nil
 		case <-p.sink.pauseChanged:
 			if reopen == nil {
@@ -273,14 +286,15 @@ func captureLoop(ctx context.Context, log *slog.Logger, p *pipeline, src capture
 			p.flushFlows(20 * time.Second)
 		case pkt, ok := <-packets:
 			if !ok {
-				// AF_PACKET stream ended on its own (not via pause above);
-				// stop selecting on it but keep the gc loop alive for any
-				// eBPF TLS capture still feeding the pipeline. A dead capture
-				// must be loud — and visible at /api/workers.
-				log.Error("AF_PACKET packet stream ended — live capture stopped",
-					"hint", "no further plaintext traffic will be reported by this worker")
 				p.sink.captureLive.Store(false)
-				src, packets = nil, nil
+				if reopen != nil {
+					if ctx.Err() != nil {
+						return nil
+					}
+					log.Error("AF_PACKET packet stream ended unexpectedly; exiting worker")
+					return errors.New("AF_PACKET packet stream ended unexpectedly")
+				}
+				packets = nil // normal pcap EOF: keep the connection and periodic flow flushes alive
 				continue
 			}
 			p.route(assembler, pkt)

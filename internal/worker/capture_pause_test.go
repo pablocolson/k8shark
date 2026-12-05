@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -19,6 +20,7 @@ import (
 type fakeSource struct {
 	ch     chan gopacket.Packet
 	closed atomic.Bool
+	end    sync.Once
 }
 
 func newFakeSource() *fakeSource {
@@ -31,9 +33,11 @@ func (f *fakeSource) Close() error {
 	if !f.closed.CompareAndSwap(false, true) {
 		return errors.New("fakeSource: double close")
 	}
-	close(f.ch)
+	f.endStream()
 	return nil
 }
+
+func (f *fakeSource) endStream() { f.end.Do(func() { close(f.ch) }) }
 
 // setPaused mirrors exactly what sink.reader() does on a MsgWorkerCommand
 // frame — used here to drive captureLoop without a real WebSocket, since
@@ -148,6 +152,62 @@ func TestCaptureLoopIgnoresPauseWithoutReopen(t *testing.T) {
 	// Ownership stays with the caller (Run's own defer) in this mode.
 	if src.closed.Load() {
 		t.Fatal("captureLoop must not close a source it doesn't own (reopen == nil)")
+	}
+}
+
+func TestCaptureLoopPacketSourceEnds(t *testing.T) {
+	for _, live := range []bool{true, false} {
+		name := "pcap EOF"
+		if live {
+			name = "live capture failure"
+		}
+		t.Run(name, func(t *testing.T) {
+			var reopen func() (capture.PacketSource, error)
+			if live {
+				reopen = func() (capture.PacketSource, error) {
+					t.Error("reopened instead of exiting for restart")
+					return nil, errors.New("unexpected reopen")
+				}
+			}
+			s := newSink("", "", "n", discardLogger())
+			s.captureLive.Store(true)
+			p := newPipeline(s, "n", "1.2.3.4", discardLogger())
+			src := newFakeSource()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { done <- captureLoop(ctx, discardLogger(), p, src, reopen) }()
+
+			pkt := mkICMPv6Packet(t, "2001:db8::1", "2001:db8::2",
+				layers.CreateICMPv6TypeCode(layers.ICMPv6TypeDestinationUnreachable, layers.ICMPv6CodeNoRouteToDst))
+			select {
+			case src.ch <- pkt:
+			case <-time.After(2 * time.Second):
+				t.Fatal("capture loop did not read the packet")
+			}
+			src.endStream()
+			waitForBool(t, s.captureLive.Load, false, "captureLive after packet stream ended")
+
+			if !live {
+				select {
+				case err := <-done:
+					t.Fatalf("capture loop exited on pcap EOF: %v", err)
+				default:
+				}
+				cancel()
+			}
+			select {
+			case err := <-done:
+				if (err != nil) != live || src.closed.Load() != live {
+					t.Fatalf("captureLoop error = %v, source closed = %v, live = %v", err, src.closed.Load(), live)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("capture loop did not return")
+			}
+			if len(s.ch) != 1 {
+				t.Fatal("expected the packet to reach the sink before the source ended")
+			}
+		})
 	}
 }
 

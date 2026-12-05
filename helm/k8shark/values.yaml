@@ -218,11 +218,16 @@ worker:
   # Empty uses the cluster default. Set to system-node-critical to match
   # deploy/k8shark.yaml, or choose another existing PriorityClass.
   priorityClassName: ""
+  # Must leave room for the worker's bounded shutdown drain: an open hub
+  # connection gets up to two seconds to send queued entries and a
+  # WebSocket close frame.
   terminationGracePeriodSeconds: 10
   # demo: generate synthetic traffic instead of capturing real packets.
   # Handy for a first look on clusters where privileged capture is disallowed.
   demo: false
-  # capture interface ("" = any)
+  # Capture interface ("" = any). If the running packet source fails, the
+  # worker exits so Kubernetes can restart it. Startup without NET_RAW
+  # can still run eBPF TLS capture when enabled.
   iface: ""
   # valkeyPorts: RESP ports to relabel as "valkey" instead of "redis" in the
   # dashboard. Valkey and Redis speak the identical wire protocol, so this is

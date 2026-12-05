@@ -48,6 +48,12 @@ A single Go binary provides three roles, selected by sub-command:
 - **Live service map** — service-to-service graph built from live flows.
 - **Live stats** — total entries, entries/sec, worker count, per-protocol breakdown; click a protocol pill to filter by it.
 - **Self-observable** — `/metrics` (Prometheus text) and `/healthz` on the hub.
+  The hub exposes `k8shark_worker_capture_live{node="…"}` as 1 when a connected worker
+  last reported an active packet source (reports arrive every 10 seconds). Paused
+  AF_PACKET capture, demo mode, and TLS-only capture all report 0. If an active
+  AF_PACKET source fails, the worker exits so Kubernetes can restart the pod.
+- **Worker shutdown** — If the hub connection is open, the worker has up to two
+  seconds to send queued entries and a normal WebSocket close frame.
 - **Demo mode** — synthetic traffic generator (`--demo`, opt-in only) so the dashboard is populated for a first look, without privileged capture. A broken real capture never silently falls back to demo traffic — it logs an error and stays idle instead.
 
 ## Quick start
