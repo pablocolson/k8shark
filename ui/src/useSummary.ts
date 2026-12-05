@@ -4,53 +4,54 @@ import type { GroupSummary } from "./types";
 
 const POLL_MS = 5_000;
 
-// The Top view's group-by selector: the hub's two endpoint-union
-// pseudo-fields (see summary.go groupKeys). /api/summary also accepts any
-// IFL field, but these are the two that answer "who are the top talkers".
-export type SummaryGroupBy = "workload" | "namespace";
+export type SummaryGroupBy = "workload" | "namespace" | "src.workload" | "dst.workload";
+export type SummarySort = "count" | "errors" | "errorRate" | "p50" | "p95";
+export type SummaryOrder = "desc" | "asc";
 
 interface SummaryResponse {
   groupBy: string;
   total: number;
   groups: GroupSummary[] | null;
+  totalGroups?: number;
+  truncated?: boolean;
 }
 
-// useSummary polls GET /api/summary (per-group counts, error totals and
-// latency percentiles over the hub's buffered entries) so the Top view
-// tracks the current filter and group-by key without managing fetches
-// itself — same polling shape as useWorkers/useTimeline.
 export function useSummary(
   filter: string,
   groupBy: SummaryGroupBy,
-  range: HistoricalRange | null
-): { groups: GroupSummary[]; total: number } {
-  const [groups, setGroups] = useState<GroupSummary[]>([]);
-  const [total, setTotal] = useState(0);
+  range: HistoricalRange | null,
+  sort: SummarySort,
+  order: SummaryOrder,
+  minCount: number
+): SummaryResponse | null {
+  const params = trafficParams(filter, range, { groupBy, sort, order, minCount: String(minCount) });
+  const url = `/api/summary?${params}`;
+  const [result, setResult] = useState<{ url: string; data: SummaryResponse } | null>(null);
 
   useEffect(() => {
-    let cancelled = false;
-
-    const load = () => {
-      const q = trafficParams(filter, range, { groupBy });
-      fetch(`/api/summary?${q.toString()}`)
-        .then((r) => (r.ok ? r.json() : null))
-        .then((data: SummaryResponse | null) => {
-          if (cancelled || !data) return;
-          setGroups(data.groups ?? []);
-          setTotal(data.total ?? 0);
-        })
-        .catch(() => {
-          // fail-soft: keep the last-known groups on a transient error
-        });
+    const controller = new AbortController();
+    let pending = false;
+    const load = async () => {
+      if (pending) return;
+      pending = true;
+      try {
+        const response = await fetch(url, { signal: controller.signal });
+        if (!response.ok) return;
+        const data: SummaryResponse = await response.json();
+        if (!controller.signal.aborted) setResult({ url, data });
+      } catch {
+        // Keep the last response for this query on a transient error.
+      } finally {
+        pending = false;
+      }
     };
-
-    load();
+    void load();
     const id = setInterval(load, POLL_MS);
     return () => {
-      cancelled = true;
+      controller.abort();
       clearInterval(id);
     };
-  }, [filter, groupBy, range]);
+  }, [url]);
 
-  return { groups, total };
+  return result?.url === url ? result.data : null;
 }

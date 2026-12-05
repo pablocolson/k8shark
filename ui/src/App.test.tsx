@@ -76,3 +76,17 @@ it("opens a trace across the retained history and restores the previous scope", 
   const restored = new URLSearchParams(location.search);
   for (const key of ["since", "until", "filter", "status"]) expect(restored.get(key)).toBe(params.get(key));
 });
+
+it("opens the slowest requests in List with the same window and filter", async () => {
+  const params = new URLSearchParams({ ...range, filter: "protocol == http", view: "top" });
+  history.replaceState(null, "", `?${params}`);
+  render(<App />);
+  fireEvent.click(screen.getByRole("button", { name: "Slowest requests" }));
+
+  await screen.findByRole("button", { name: "Return to recent entries" });
+  const calls = vi.mocked(fetch).mock.calls.map(([url]) => new URL(String(url), location.origin));
+  const sorted = calls.find((url) => url.pathname === "/api/entries" && url.searchParams.get("sort") === "elapsedMs");
+  expect(sorted?.searchParams.get("order")).toBe("desc");
+  for (const key of ["since", "until", "filter"]) expect(sorted?.searchParams.get(key)).toBe(params.get(key));
+  expect(screen.queryByRole("button", { name: "load older" })).not.toBeInTheDocument();
+});

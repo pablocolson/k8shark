@@ -1,5 +1,5 @@
-import { describe, expect, it, vi, beforeEach } from "vitest";
-import { render, waitFor, fireEvent } from "@testing-library/react";
+import { describe, expect, it, vi, afterEach } from "vitest";
+import { render, waitFor, fireEvent, screen } from "@testing-library/react";
 import { TopView } from "./TopView";
 import type { GroupSummary } from "../types";
 
@@ -26,9 +26,7 @@ function stubSummary(groups: GroupSummary[]) {
   );
 }
 
-beforeEach(() => {
-  vi.clearAllMocks();
-});
+afterEach(() => vi.unstubAllGlobals());
 
 describe("TopView", () => {
   it("renders one row per group from /api/summary", async () => {
@@ -48,28 +46,71 @@ describe("TopView", () => {
     expect(url).toContain("filter=protocol");
   });
 
-  it("applies a workload group clause on row click", async () => {
+  it("uses a namespace-qualified workload pivot with the same fallback fields as the hub", async () => {
     const onApply = vi.fn();
     stubSummary([group("shop/checkout", 30)]);
-    const { container } = render(<TopView filter="" onApply={onApply} />);
-    const row = await waitFor(() => {
-      const r = container.querySelector(".top-row");
-      if (!r) throw new Error("no row yet");
-      return r;
-    });
-    fireEvent.click(row);
+    render(<TopView filter="" onApply={onApply} />);
+    fireEvent.click(await screen.findByRole("button", { name: "shop/checkout" }));
     expect(onApply).toHaveBeenCalledWith(
-      '(src.namespace == "shop" and src.workload == "checkout") or (dst.namespace == "shop" and dst.workload == "checkout")'
+      '(src.namespace == "shop" and (src.workload == "checkout" or (src.workload == "" and (src.name == "checkout" or (src.name == "" and src.ip == "checkout"))))) or ' +
+      '(dst.namespace == "shop" and (dst.workload == "checkout" or (dst.workload == "" and (dst.name == "checkout" or (dst.name == "" and dst.ip == "checkout")))))'
     );
   });
 
-  it("sorts by a column when its header is clicked", async () => {
+  it("sorts the busiest groups locally on an older hub", async () => {
     stubSummary([group("a", 5, 0, 100), group("b", 50, 0, 5)]);
     const { container, getByText } = render(<TopView filter="" onApply={vi.fn()} />);
     // default sort: calls desc -> b (50) first
     await waitFor(() => expect(container.querySelector(".top-row .top-key")?.textContent).toBe("b"));
+    expect(screen.getByText(/ranked among the busiest 2/)).toBeInTheDocument();
     // sort by p50 desc -> a (100ms) first
     fireEvent.click(getByText(/p50 ms/i));
     await waitFor(() => expect(container.querySelector(".top-row .top-key")?.textContent).toBe("a"));
   });
+});
+
+it("requests server ranking, directions, a time range and a sample minimum", async () => {
+  const range = { since: "2026-01-01T10:00:00Z", until: "2026-01-01T10:05:00Z" };
+  const fetchSummary = vi.fn((url: string) => {
+    const q = new URL(url, location.origin).searchParams;
+    const rows = q.get("sort") === "p95" && q.get("order") === "desc"
+      ? [group("slow", 7, 0, 100, 200), group("busy", 50, 0, 5, 10)]
+      : [group("busy", 50, 0, 5, 10), group("slow", 7, 0, 100, 200)];
+    return Promise.resolve(Response.json({ total: 70, totalGroups: 12, truncated: true, groups: rows }));
+  });
+  vi.stubGlobal("fetch", fetchSummary);
+  const onApply = vi.fn();
+  const { container } = render(<TopView filter="A or B" range={range} onApply={onApply} />);
+
+  const lastQuery = () => new URL(fetchSummary.mock.lastCall![0], location.origin).searchParams;
+  await screen.findByText(/2 of 12 groups/);
+  expect(lastQuery().get("sort")).toBe("count");
+  expect(lastQuery().get("minCount")).toBe("1");
+  expect(lastQuery().get("since")).toBe(range.since);
+  expect(lastQuery().get("until")).toBe(range.until);
+  expect(lastQuery().get("filter")).toBe("A or B");
+  expect(screen.queryByText(/ranked among the busiest/)).not.toBeInTheDocument();
+
+  fireEvent.click(screen.getByRole("button", { name: /p95 ms/i }));
+  await waitFor(() => expect(container.querySelector(".top-key")?.textContent).toBe("slow"));
+  expect(lastQuery().get("sort")).toBe("p95");
+  expect(lastQuery().get("order")).toBe("desc");
+  expect(lastQuery().get("minCount")).toBe("5");
+  expect(screen.getAllByText("n=7")).toHaveLength(3);
+
+  fireEvent.click(screen.getByRole("button", { name: /p95 ms/i }));
+  await waitFor(() => expect(container.querySelector(".top-key")?.textContent).toBe("busy"));
+  expect(lastQuery().get("order")).toBe("asc");
+
+  fireEvent.change(screen.getByRole("spinbutton", { name: /min samples/i }), { target: { value: "30" } });
+  expect(lastQuery().get("minCount")).toBe("30");
+  fireEvent.change(screen.getByRole("combobox", { name: /group by/i }), { target: { value: "dst.workload" } });
+  expect(lastQuery().get("groupBy")).toBe("dst.workload");
+  fireEvent.click(await screen.findByRole("button", { name: "busy" }));
+  expect(onApply).toHaveBeenLastCalledWith('dst.workload == "busy"');
+
+  fireEvent.change(screen.getByRole("combobox", { name: /group by/i }), { target: { value: "src.workload" } });
+  expect(lastQuery().get("groupBy")).toBe("src.workload");
+  fireEvent.click(screen.getByRole("button", { name: /^Errors/ }));
+  expect(lastQuery().get("sort")).toBe("errors");
 });

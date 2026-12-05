@@ -23,24 +23,20 @@ export function conversationClause(src: Locatable, dst: Locatable): string {
   return `${endpointSideClause("src", src)} and ${endpointSideClause("dst", dst)}`;
 }
 
-// groupClause pivots the Top view's aggregated rows back to matching traffic,
-// keyed on the group-by field. A namespace key is a plain name; a workload key
-// is the hub's "namespace/workload" node label (see nodeLabel in graph.go), so
-// it splits into a namespace-scoped workload match on either endpoint. When a
-// workload key has no namespace prefix (the label fell back to a bare
-// name/IP), it matches the workload field alone.
-export function groupClause(groupBy: "workload" | "namespace", key: string): string {
+// The workload union follows nodeLabel in graph.go: workload, then name, then IP.
+function workloadLabelClause(side: "src" | "dst", namespace: string, label: string): string {
+  const value = iflString(label);
+  return `${side}.namespace == ${iflString(namespace)} and (${side}.workload == ${value} or ` +
+    `(${side}.workload == "" and (${side}.name == ${value} or (${side}.name == "" and ${side}.ip == ${value}))))`;
+}
+
+export function groupClause(groupBy: "workload" | "namespace" | "src.workload" | "dst.workload", key: string): string {
   if (groupBy === "namespace") {
-    return `src.namespace == "${key}" or dst.namespace == "${key}"`;
+    return `src.namespace == ${iflString(key)} or dst.namespace == ${iflString(key)}`;
   }
+  if (groupBy !== "workload") return `${groupBy} == ${iflString(key)}`;
   const slash = key.indexOf("/");
-  if (slash < 0) {
-    return `src.workload == "${key}" or dst.workload == "${key}"`;
-  }
-  const ns = key.slice(0, slash);
-  const wl = key.slice(slash + 1);
-  return (
-    `(src.namespace == "${ns}" and src.workload == "${wl}") or ` +
-    `(dst.namespace == "${ns}" and dst.workload == "${wl}")`
-  );
+  const namespace = slash < 0 ? "" : key.slice(0, slash);
+  const label = key.slice(slash + 1);
+  return `(${workloadLabelClause("src", namespace, label)}) or (${workloadLabelClause("dst", namespace, label)})`;
 }

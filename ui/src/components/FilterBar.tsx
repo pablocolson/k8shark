@@ -66,6 +66,7 @@ interface Props {
   filterError: string | null;
   entries: Entry[];
   historicalRange: HistoricalRange | null;
+  ranked?: boolean;
 }
 
 export function FilterBar({
@@ -87,6 +88,7 @@ export function FilterBar({
   filterError,
   entries,
   historicalRange,
+  ranked = false,
 }: Props) {
   const [draft, setDraft] = useState(value);
   const [caret, setCaret] = useState(value.length);
@@ -322,7 +324,7 @@ export function FilterBar({
         <span className="count" aria-live="polite">
           {count} shown{truncated ? ` · showing latest ${MAX_ENTRIES}` : ""}
         </span>
-        {!historicalRange && (
+        {!historicalRange && !ranked && (
           <button className={`toggle ${paused ? "active" : ""}`} onClick={onTogglePause}>
             {paused ? `▶ Resume${pausedCount > 0 ? ` (${pausedCount} new)` : ""}` : "⏸ Pause"}
           </button>

@@ -600,3 +600,34 @@ table.kv.rec .kv-k { width: 68px; color: var(--accent); }
 .detail-pivots {
   margin: 0 16px 10px;
 }
+
+.top-controls {
+  flex-wrap: wrap;
+}
+
+.top-controls select,
+.top-controls input {
+  background: var(--bg-3);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 3px 4px;
+}
+
+.top-controls input {
+  width: 5em;
+}
+
+.top-samples {
+  font-size: 0.8em;
+  color: var(--text-dim);
+}
+
+.top-pivot {
+  background: transparent;
+  border: none;
+  color: inherit;
+  font: inherit;
+  padding: 0;
+  cursor: pointer;
+}

@@ -142,6 +142,8 @@ interface Props {
   pinnedIds: Set<string>;
   onTogglePin: (e: Entry) => void;
   onCompare: () => void;
+  onReturnToRecent?: () => void;
+  onRefreshRanking?: () => void;
 }
 
 export const TrafficTable = memo(function TrafficTable({
@@ -154,6 +156,8 @@ export const TrafficTable = memo(function TrafficTable({
   pinnedIds,
   onTogglePin,
   onCompare,
+  onReturnToRecent,
+  onRefreshRanking,
 }: Props) {
   const [visible, setVisible] = useState<Set<string>>(loadVisibleColumns);
   const [sort, setSort] = useState<SortState | null>(null);
@@ -378,6 +382,13 @@ export const TrafficTable = memo(function TrafficTable({
     <div className="table-wrap-outer">
       <div className="table-toolbar">
         <ColumnPicker visible={visible} onToggle={toggleColumn} />
+        {onReturnToRecent && (
+          <>
+            <span className="table-toolbar-hint">Slowest requests · highest latency first</span>
+            <button type="button" className="chip" onClick={onRefreshRanking}>Refresh ranking</button>
+            <button type="button" className="chip" onClick={onReturnToRecent}>Return to recent entries</button>
+          </>
+        )}
         {pinnedIds.size > 0 && (
           <button type="button" className="chip" onClick={onCompare} disabled={pinnedIds.size !== 2}>
             {pinnedIds.size === 2 ? "compare pinned (2)" : `pinned ${pinnedIds.size}/2 — pick one more`}
@@ -421,9 +432,9 @@ export const TrafficTable = memo(function TrafficTable({
                   <th
                     key={c.key}
                     className={c.className}
-                    onClick={c.sortKey ? () => onHeaderClick(c.sortKey!) : undefined}
-                    aria-sort={active ? (sort!.dir === "asc" ? "ascending" : "descending") : undefined}
-                    style={c.sortKey ? { cursor: "pointer" } : undefined}
+                    onClick={c.sortKey && !onReturnToRecent ? () => onHeaderClick(c.sortKey!) : undefined}
+                    aria-sort={onReturnToRecent && c.sortKey === "latency" ? "descending" : active ? (sort!.dir === "asc" ? "ascending" : "descending") : undefined}
+                    style={c.sortKey && !onReturnToRecent ? { cursor: "pointer" } : undefined}
                   >
                     {c.label}
                     {active && <span className="sort-arrow">{sort!.dir === "asc" ? " ▲" : " ▼"}</span>}
@@ -462,7 +473,7 @@ export const TrafficTable = memo(function TrafficTable({
                 <td colSpan={colSpan} style={{ height: paddingBottom, padding: 0, border: "none" }} />
               </tr>
             )}
-            {entries.length > 0 && (
+            {entries.length > 0 && !onReturnToRecent && (
               <tr className="load-older">
                 <td colSpan={colSpan}>
                   {noMoreHistory ? (

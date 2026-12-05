@@ -42,6 +42,7 @@ export interface HubState {
   noMoreHistory: boolean;
   statsHistory: StatsPoint[];
   loadingRange: boolean;
+  refreshSnapshot: () => void;
 }
 
 // flushUpdater builds the setEntries updater one flush uses: prepend this
@@ -62,8 +63,9 @@ export function flushUpdater(batch: Entry[], cap: number): (prev: Entry[]) => En
 // useHub owns the live connection: it streams entries, keeps a bounded rolling
 // buffer, tracks stats, and pushes filter changes to the server so filtering
 // happens hub-side (matching Kubeshark's model).
-export function useHub(filter: string, range: HistoricalRange | null = null): HubState {
-  const liveFilter = range ? "protocol == http and protocol != http" : filter;
+export function useHub(filter: string, range: HistoricalRange | null = null, ranked = false): HubState {
+  const useSnapshot = !!range || ranked;
+  const liveFilter = useSnapshot ? "protocol == http and protocol != http" : filter;
   const [entries, setEntries] = useState<Entry[]>([]);
   const [stats, setStats] = useState<Stats | null>(null);
   const [connected, setConnected] = useState(false);
@@ -80,6 +82,8 @@ export function useHub(filter: string, range: HistoricalRange | null = null): Hu
   const [noMoreHistory, setNoMoreHistory] = useState(false);
   const [statsHistory, setStatsHistory] = useState<StatsPoint[]>([]);
   const [loadingRange, setLoadingRange] = useState(false);
+  const [snapshotRequest, setSnapshotRequest] = useState(0);
+  const refreshSnapshot = useCallback(() => setSnapshotRequest((count) => count + 1), []);
   // The effective cap live flushes trim to. Starts at MAX_ENTRIES but is
   // raised by loadOlder() so a deliberate "load more history" click doesn't
   // get silently trimmed back away by the next live-traffic flush.
@@ -283,10 +287,12 @@ export function useHub(filter: string, range: HistoricalRange | null = null): Hu
     setNoMoreHistory(false);
     setLoadingOlder(false);
     capRef.current = MAX_ENTRIES;
-    setLoadingRange(!!range);
+    setLoadingRange(useSnapshot);
 
-    if (range) {
-      const q = trafficParams(filter, range, { limit: "1000" });
+    if (useSnapshot) {
+      const q = trafficParams(filter, range, ranked
+        ? { limit: "1000", sort: "elapsedMs", order: "desc" }
+        : { limit: "1000" });
       fetch(`/api/entries?${q}`, { signal: controller.signal })
         .then((r) => (r.ok ? r.json() : []))
         .then((snapshot: Entry[]) => {
@@ -299,7 +305,7 @@ export function useHub(filter: string, range: HistoricalRange | null = null): Hu
     }
 
     return () => restRef.current?.abort();
-  }, [filter, range, cancelScheduledFlush]);
+  }, [filter, range, ranked, snapshotRequest, useSnapshot, cancelScheduledFlush]);
 
   const clear = useCallback(() => {
     restRef.current?.abort();
@@ -330,7 +336,7 @@ export function useHub(filter: string, range: HistoricalRange | null = null): Hu
   const loadOlder = useCallback(() => {
     const oldest = entries[entries.length - 1];
     const controller = restRef.current;
-    if (!oldest || loadingOlder || !controller) return;
+    if (ranked || !oldest || loadingOlder || !controller) return;
     setLoadingOlder(true);
     const q = trafficParams(filter, range,
       oldest.seq ? { before_seq: String(oldest.seq), limit: "200" } : { before: oldest.id, limit: "200" }
@@ -352,7 +358,7 @@ export function useHub(filter: string, range: HistoricalRange | null = null): Hu
       .finally(() => {
         if (!controller.signal.aborted) setLoadingOlder(false);
       });
-  }, [entries, filter, loadingOlder, range]);
+  }, [entries, filter, loadingOlder, range, ranked]);
 
   const displayStats = useMemo(() => applyBaseline(stats, baseline), [stats, baseline]);
 
@@ -371,6 +377,7 @@ export function useHub(filter: string, range: HistoricalRange | null = null): Hu
     noMoreHistory,
     statsHistory,
     loadingRange,
+    refreshSnapshot,
   };
 }
 

@@ -32,11 +32,13 @@ export function App() {
   const { base, chips, range } = query;
   const [previousQuery, setPreviousQuery] = useState<IncidentQuery | null>(null);
   const filter = useMemo(() => effectiveFilter(base, chips), [base, chips]);
-  const hub = useHub(filter, range);
+  const [view, setView] = useState<View>(() => parseView(location.search));
+  const [slowest, setSlowest] = useState(() => new URLSearchParams(location.search).get("sort") === "elapsedMs");
+  const ranked = view === "list" && slowest;
+  const hub = useHub(filter, range, ranked);
   const { paused, setPaused } = hub;
   const [pendingEntry, setPendingEntry] = useState(() => new URLSearchParams(location.search).get("entry"));
   const [selected, setSelected] = useState<Entry | null>(null);
-  const [view, setView] = useState<View>(() => parseView(location.search));
   const [pinned, setPinned] = useState<Entry[]>([]);
   const [showCompare, setShowCompare] = useState(false);
 
@@ -53,14 +55,14 @@ export function App() {
   const selectEntry = useCallback(
     (e: Entry) => {
       if (document.activeElement instanceof HTMLElement) detailTriggerRef.current = document.activeElement;
-      if (!range && !paused) {
+      if (!range && !ranked && !paused) {
         autoPausedRef.current = true;
         setPaused(true);
       }
       setPendingEntry(null);
       setSelected(e);
     },
-    [paused, range, setPaused]
+    [paused, range, ranked, setPaused]
   );
 
   const closeSelection = useCallback(() => {
@@ -123,6 +125,7 @@ export function App() {
   const changeRange = useCallback((next: HistoricalRange | null) => {
     resetSelectionAndPause();
     setQuery((current) => ({ ...current, range: next }));
+    if (!next) setSlowest(false);
   }, [resetSelectionAndPause]);
   const selectRange = useCallback((since: string, until: string) => changeRange({ since, until }), [changeRange]);
 
@@ -150,11 +153,15 @@ export function App() {
   useEffect(() => {
     const params = incidentParams(query);
     if (view !== "list") params.set("view", view);
+    if (ranked) {
+      params.set("sort", "elapsedMs");
+      params.set("order", "desc");
+    }
     const id = selected?.id ?? pendingEntry;
     if (id) params.set("entry", id);
     const qs = params.toString();
     history.replaceState(null, "", qs ? `${location.pathname}?${qs}` : location.pathname);
-  }, [query, view, selected, pendingEntry]);
+  }, [query, view, ranked, selected, pendingEntry]);
 
   const activeProto = chips.find((chip) => chip.kind === "protocol")?.value;
   const activeStatus = chips.find((chip) => chip.kind === "status")?.value;
@@ -186,6 +193,7 @@ export function App() {
     setPreviousQuery((previous) => previous ?? query);
     resetSelectionAndPause();
     setQuery({ base: clause, chips: [], range: null });
+    setSlowest(false);
     focusFilter();
   }, [resetSelectionAndPause, query]);
 
@@ -206,7 +214,7 @@ export function App() {
       if (e.key === "/" && !isTypingTarget(e.target)) {
         e.preventDefault();
         focusFilter();
-      } else if (e.key === " " && !range && document.activeElement === document.body) {
+      } else if (e.key === " " && !range && !ranked && document.activeElement === document.body) {
         e.preventDefault();
         autoPausedRef.current = false;
         setPaused(!paused);
@@ -216,7 +224,7 @@ export function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [paused, range, setPaused, selected, closeDetail]);
+  }, [paused, range, ranked, setPaused, selected, closeDetail]);
 
   // Keep the selected entry object in sync with the freshest list reference.
   //
@@ -249,6 +257,19 @@ export function App() {
     [closeSelection]
   );
 
+  const openSlowest = useCallback(() => {
+    resetSelectionAndPause();
+    setSlowest(true);
+    setView("list");
+    focusFilter();
+  }, [resetSelectionAndPause]);
+
+  const returnToRecent = useCallback(() => {
+    closeSelection();
+    setSlowest(false);
+    focusFilter();
+  }, [closeSelection]);
+
   return (
     <div className="app">
       <KonamiShark />
@@ -280,6 +301,7 @@ export function App() {
         filterError={hub.filterError}
         entries={hub.entries}
         historicalRange={range}
+        ranked={ranked}
       />
       <RangeBar range={range} onChange={changeRange} />
       <Timeline filter={filter} onRangeSelect={selectRange} />
@@ -295,6 +317,8 @@ export function App() {
             pinnedIds={pinnedIds}
             onTogglePin={togglePin}
             onCompare={openCompare}
+            onReturnToRecent={ranked ? returnToRecent : undefined}
+            onRefreshRanking={ranked ? hub.refreshSnapshot : undefined}
           />
           {selectedLive && (
             <EntryDetail entry={selectedLive} onClose={closeDetail} onApply={applyClauseAndShowList} onOpenTrace={openTrace} />
@@ -313,7 +337,7 @@ export function App() {
         </div>
       ) : (
         <div className="main">
-          <TopView filter={filter} range={range} onApply={applyClauseAndShowList} />
+          <TopView filter={filter} range={range} onApply={applyClauseAndShowList} onSlowestRequests={openSlowest} />
         </div>
       )}
     </div>
