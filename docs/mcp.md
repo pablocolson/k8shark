@@ -84,7 +84,7 @@ generates one by default), pass it with `--hub-token` or the
 | `get_workers` | Per-node capture status: ring drops, TLS capture, paused state. |
 | `list_filter_fields` | The IFL field catalog (call before writing non-trivial filters). |
 | `list_namespaces`, `list_workloads` | Observed namespaces/workloads to scope filters. |
-| `start_pcap` | Placeholder, only registered with `--allow-capture`. |
+| `start_pcap` (`export_pcap`) | Exports buffered traffic as a synthesized PCAP. Available only with `--allow-capture`. Returns the path to `k8shark/captures/latest.pcap` in the user's cache; copy it elsewhere to keep it before another export replaces it. |
 
 All tools except `start_pcap` are annotated `readOnlyHint: true`, so clients
 that understand annotations can auto-approve them. Oversized JSON results

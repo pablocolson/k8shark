@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -569,7 +570,8 @@ func (s *Server) registerTools() {
 		s.tools = append(s.tools, &tool{
 			name: "start_pcap",
 			description: "Export the hub's buffered traffic to a local PCAP file and return its path, ready to " +
-				"open in Wireshark/tshark. Each captured L7 entry becomes a synthesized request/response pair " +
+				"open in Wireshark/tshark. The next export replaces that file; copy it to keep it. " +
+				"Each captured L7 entry becomes a synthesized request/response pair " +
 				"(real endpoints and, when known, real L4 metadata, but reconstructed headers — not a wire " +
 				"capture). Optionally scope with an IFL filter and/or a time window. Also callable as export_pcap.",
 			inputSchema: map[string]any{
@@ -785,7 +787,7 @@ func (s *Server) handleListWorkloads(ctx context.Context, _ map[string]any) (str
 
 // handleExportPcap fetches the hub's GET /api/pcap (which synthesizes a classic
 // .pcap from the buffered entries, honoring the same filter/since/until as the
-// other read tools), writes it to a temp file, and returns the path plus a
+// other read tools), replaces the last local export, and returns the path plus a
 // one-line Wireshark/tshark hint. This is the one tool with a local side effect
 // (the written file); the hub stays read-only.
 func (s *Server) handleExportPcap(ctx context.Context, args map[string]any) (string, error) {
@@ -809,20 +811,41 @@ func (s *Server) handleExportPcap(ctx context.Context, args map[string]any) (str
 		return "", fmt.Errorf("hub returned %d: %s", status, strings.TrimSpace(string(body)))
 	}
 
-	f, err := os.CreateTemp("", "k8shark-*.pcap")
+	cache, err := os.UserCacheDir()
 	if err != nil {
-		return "", fmt.Errorf("creating pcap file: %w", err)
+		return "", fmt.Errorf("locating pcap cache directory: %w", err)
 	}
-	name := f.Name()
+	dir := filepath.Join(cache, "k8shark", "captures")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", fmt.Errorf("creating pcap cache directory: %w", err)
+	}
+	f, err := os.CreateTemp(dir, ".pcap-*")
+	if err != nil {
+		return "", fmt.Errorf("staging pcap file: %w", err)
+	}
+	staged := f.Name()
+	defer func() {
+		if staged != "" {
+			if err := os.Remove(staged); err != nil {
+				s.log.Warn("removing staged pcap failed", "path", staged, "err", err)
+			}
+		}
+	}()
 	if _, err := f.Write(body); err != nil {
 		_ = f.Close()
-		return "", fmt.Errorf("writing pcap file %s: %w", name, err)
+		return "", fmt.Errorf("writing pcap file %s: %w", staged, err)
 	}
 	if err := f.Close(); err != nil {
-		return "", fmt.Errorf("closing pcap file %s: %w", name, err)
+		return "", fmt.Errorf("closing pcap file %s: %w", staged, err)
 	}
+	name := filepath.Join(dir, "latest.pcap")
+	if err := os.Rename(staged, name); err != nil {
+		return "", fmt.Errorf("publishing pcap file %s: %w", name, err)
+	}
+	staged = ""
+	s.log.Info("exported pcap", "path", name)
 	return fmt.Sprintf("Exported %d bytes of synthesized PCAP to %s\n"+
-		"Open it in Wireshark, or: tshark -r %s", len(body), name, name), nil
+		"Open it in Wireshark, or pass this path to tshark with -r.", len(body), name), nil
 }
 
 // --- hub HTTP helpers ------------------------------------------------------
