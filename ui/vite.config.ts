@@ -11,7 +11,9 @@ export default defineConfig({
   server: {
     port: 5173,
     proxy: {
-      "/api": { target: hub, changeOrigin: true },
+      // Keep the browser's Host (no changeOrigin): the hub only accepts a
+      // state-changing POST whose Origin matches Host (SEC-12), as with nginx.
+      "/api": { target: hub },
       "/ws": { target: hub.replace("http", "ws"), ws: true },
     },
   },

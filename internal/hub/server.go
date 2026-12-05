@@ -385,6 +385,7 @@ func (s *Server) Run(ctx context.Context, addr string) error {
 
 	useTLS := s.tlsCert != "" && s.tlsKey != ""
 	s.log.Info("hub listening", "addr", addr, "ui", s.uiDir != "", "auth", s.apiToken != "", "tls", useTLS, "export", s.exporter != nil)
+	s.warnIfUnauthenticated()
 	srv := &http.Server{
 		Addr:              addr,
 		Handler:           s.handler(),
@@ -1867,6 +1868,23 @@ func (s *Server) withAuth(h http.Handler) http.Handler {
 	})
 }
 
+// warnIfUnauthenticated makes an open hub loud at startup (SEC-11): a direct
+// `helm install` (unlike `k8shark tap`) sets no token, and an Info-level
+// auth=false is easy to miss. /metrics is never authenticated, so it isn't
+// covered by any token and is called out separately.
+func (s *Server) warnIfUnauthenticated() {
+	if s.apiToken == "" && s.workerToken == "" && s.adminToken == "" {
+		s.log.Warn("hub API is UNAUTHENTICATED: anyone who can reach this port can read all captured traffic " +
+			"(/api, /ws), inject entries (/ws/worker) and start/pause capture. Set --api-token " +
+			"(Helm: hub.apiToken, or install via `k8shark tap`, which generates one) and/or enable networkPolicy.")
+		return
+	}
+	if s.apiToken == "" {
+		s.log.Warn("hub reads are UNAUTHENTICATED: no --api-token, so /api GETs and the front /ws stay open " +
+			"even though a worker/admin token is set")
+	}
+}
+
 // acceptedTokens returns the token values granting access to this request, or
 // nil for open access. Classes:
 //   - /ws/worker (entry injection): the worker token alone when set — a read
@@ -1980,6 +1998,32 @@ func (s *Server) withCORS(h http.Handler) http.Handler {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
+		if crossSiteMutation(r, s.originAllowed) {
+			http.Error(w, "cross-origin request refused", http.StatusForbidden)
+			return
+		}
 		h.ServeHTTP(w, r)
 	})
+}
+
+// crossSiteMutation reports a state-changing /api call (anything but
+// GET/HEAD/OPTIONS) sent by a browser on behalf of another site (SEC-12).
+// CORS headers only stop a page from READING a response: a "simple"
+// cross-origin POST (text/plain, no preflight) still executes, so without a
+// token any page open in the operator's browser during a port-forward could
+// pause or start capture cluster-wide. Browsers always attach Origin to a
+// cross-origin POST; Sec-Fetch-Site covers the rare ones that send
+// "Origin: null" or none at all. Non-browser clients (curl, MCP) send
+// neither and pass.
+func crossSiteMutation(r *http.Request, originAllowed func(*http.Request) bool) bool {
+	if r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodOptions {
+		return false
+	}
+	if !strings.HasPrefix(r.URL.Path, "/api/") {
+		return false
+	}
+	if r.Header.Get("Origin") != "" {
+		return !originAllowed(r)
+	}
+	return r.Header.Get("Sec-Fetch-Site") == "cross-site"
 }

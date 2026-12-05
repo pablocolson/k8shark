@@ -9,6 +9,8 @@ package hub
 // `Sec-WebSocket-Protocol: bearer.<token>` auth path.
 
 import (
+	"bytes"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -135,5 +137,77 @@ func TestWSBearerProtocolParsing(t *testing.T) {
 	}
 	if !strings.HasPrefix("bearer.tok-123", wsBearerPrefix) {
 		t.Fatal("wsBearerPrefix drifted from the wire format")
+	}
+}
+
+// SEC-12: CORS only stops a page from reading a response; a "simple"
+// cross-origin POST still executes. Mutating /api calls from a foreign
+// Origin (or flagged cross-site by Sec-Fetch-Site) must be refused before
+// reaching the handler, while same-origin, allow-listed and non-browser
+// (no Origin) clients keep working.
+func TestCrossSiteMutationRefused(t *testing.T) {
+	s := New(discardLogger(), Options{AllowedOrigins: []string{"http://app.example"}})
+	ts := httptest.NewServer(s.handler())
+	defer ts.Close()
+
+	post := func(hdr map[string]string) int {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodPost, ts.URL+"/api/workers/capture", strings.NewReader(`{"paused":true}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "text/plain")
+		for k, v := range hdr {
+			req.Header.Set(k, v)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	for name, tc := range map[string]struct {
+		hdr  map[string]string
+		want int
+	}{
+		"foreign origin":          {map[string]string{"Origin": "http://evil.example"}, http.StatusForbidden},
+		"null origin":             {map[string]string{"Origin": "null"}, http.StatusForbidden},
+		"cross-site, no origin":   {map[string]string{"Sec-Fetch-Site": "cross-site"}, http.StatusForbidden},
+		"same origin":             {map[string]string{"Origin": ts.URL}, http.StatusOK},
+		"allow-listed origin":     {map[string]string{"Origin": "http://app.example"}, http.StatusOK},
+		"non-browser (no Origin)": {nil, http.StatusOK},
+	} {
+		if got := post(tc.hdr); got != tc.want {
+			t.Errorf("%s: status %d, want %d", name, got, tc.want)
+		}
+	}
+
+	// Reads are unaffected: a cross-origin GET still executes (the browser
+	// just can't read it without CORS headers).
+	if acao := corsGet(t, ts.URL, "http://evil.example"); acao != "" {
+		t.Errorf("cross-origin GET ACAO = %q, want none", acao)
+	}
+}
+
+// SEC-11: an unauthenticated hub must say so at WARN level, not only as an
+// Info-level auth=false buried in the startup line.
+func TestWarnIfUnauthenticated(t *testing.T) {
+	for name, tc := range map[string]struct {
+		opts Options
+		want string
+	}{
+		"no token":          {Options{}, "UNAUTHENTICATED: anyone"},
+		"worker token only": {Options{WorkerToken: "w"}, "reads are UNAUTHENTICATED"},
+		"api token":         {Options{APIToken: "a"}, ""},
+	} {
+		var buf bytes.Buffer
+		s := New(slog.New(slog.NewTextHandler(&buf, nil)), tc.opts)
+		s.warnIfUnauthenticated()
+		out := buf.String()
+		if tc.want == "" && out != "" || tc.want != "" && !(strings.Contains(out, "level=WARN") && strings.Contains(out, tc.want)) {
+			t.Errorf("%s: log = %q, want WARN containing %q", name, out, tc.want)
+		}
 	}
 }

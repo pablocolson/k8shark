@@ -64,7 +64,10 @@ hub:
   # Empty (default) keeps the API open — anyone who can reach the hub Service
   # can read all captured traffic. `k8shark tap` auto-generates a token unless
   # given --no-auth or an explicit `--set hub.apiToken=...`; installing
-  # straight from this chart (helm install, not tap) still defaults to open.
+  # straight from this chart (helm install, not tap) still defaults to open,
+  # and the hub logs a WARN at startup plus the install NOTES say so.
+  # /metrics is never authenticated by any token — restrict it with
+  # networkPolicy if the metrics themselves are sensitive.
   apiToken: ""
   # workerToken: when set, /ws/worker (the entry-ingest channel) requires this
   # distinct token instead of apiToken — a leaked read token can then no
