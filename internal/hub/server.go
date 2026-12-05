@@ -343,6 +343,7 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("/api/capture/session/start", s.handleCaptureStart)
 	mux.HandleFunc("/api/capture/session/stop", s.handleCaptureStop)
 	mux.HandleFunc("/api/policies", s.handlePolicies)
+	mux.HandleFunc("GET /api/policy-verdicts", s.handlePolicyVerdicts)
 	mux.HandleFunc("/api/appsec", s.handleAppSec)
 	mux.HandleFunc("GET /api/namespaces/flows", s.handleNamespaceFlows)
 	mux.HandleFunc("/api/fields", s.handleFields)

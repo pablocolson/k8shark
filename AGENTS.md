@@ -120,7 +120,10 @@ user-visible capability.
   batched webhook.
 - **Hubble integration** (`--hubble-relay`, h2c or TLS/mTLS, hand-rolled gRPC): streams Cilium PolicyVerdict +
   Drop events while someone is watching; `/api/policies` joins CNP/CCNP/NetworkPolicy inventory with live
-  allowed/denied/audit counters (incl. implicit default-deny).
+  allowed/denied/audit counters (incl. implicit default-deny); `/api/policy-verdicts` (`policy_verdicts.go`)
+  searches retained verdicts or correlates them with one entry (`entryId`, endpoints ± time, `matchedOn`),
+  attributes drops (`named-policy|default-deny|non-policy`) and reports `matched|no_observed_match|
+  coverage_unknown` from the current stream span (`hubble.connectedSince`).
 - **Self-observability**: `/metrics` (Prometheus text: ingest, buffer, fan-out drops, export, per-worker
   connected/capture_live/drops, enrichment failures), `/healthz`.
 - **CrowdSec AppSec mirror** (`crowdsec.appsec.*`, off by default): asynchronous, bounded, detection-only
@@ -162,7 +165,8 @@ user-visible capability.
 ### MCP server (`k8shark mcp`, stdio JSON-RPC, no SDK)
 - Tools: `get_stats`, `list_entries` (bounded JSON pages, `nextCursor`, `sort: newest|slowest`), `get_entry`
   (`detail: summary|full`), `get_traffic_summary` (ranked), `get_service_graph` (bounded, `totalEdges`),
-  `diff_traffic` (hub-side, coverage-aware), `find_error_clusters` (hub-side, baseline), `get_timeline`
+  `diff_traffic` (hub-side, coverage-aware), `find_error_clusters` (hub-side, baseline), `find_policy_verdicts`
+  (Cilium drop evidence, coverage-aware), `get_timeline`
   (auto-coarsened buckets), `get_workers`, `get_capture_status` (continuous vs on-demand session state + worker
   capturing/paused rollup, so "no traffic" is distinguishable from "capture off"), `list_filter_fields`, `list_namespaces`, `list_workloads`, gated
   `start_pcap`/`export_pcap` (`--allow-capture`, single rolling `latest.pcap`).

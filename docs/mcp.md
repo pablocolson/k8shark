@@ -79,6 +79,7 @@ generates one by default), pass it with `--hub-token` or the
 | `get_timeline` | Bucketed entries/errors/warnings over a time window, with the effective bucket width. |
 | `diff_traffic` | What changed between two time windows (volume, error-rate, p95 deltas per group). |
 | `find_error_clusters` | Error/warning entries grouped by signature, with example entry IDs. |
+| `find_policy_verdicts` | Cilium/Hubble verdicts (`GET /api/policy-verdicts`), optionally correlated with one captured entry. See below. |
 | `list_entries` | Filtered entries with newest or slowest ordering and cursor pagination. |
 | `get_entry` | One entry's summary, or captured headers, bodies and raw samples with `detail=full`. |
 | `get_workers` | Per-node capture status: ring drops, TLS capture, paused state. |
@@ -161,3 +162,37 @@ where the spans overlap, or `none` where they do not. It uses all retained
 traffic, independent of filters. `novelty` is `unknown` when either window has
 no coverage. A label of `appeared` or `disappeared` with partial coverage
 describes the retained data only.
+
+## Cilium drop evidence
+
+`find_policy_verdicts` calls `GET /api/policy-verdicts` (`entryId`, `filter`,
+`since`, `until`, `verdict`, `limit`). It searches the retained
+`protocol == cilium` entries that the hub streams from hubble-relay. With
+`entry_id`, it keeps only verdicts whose source and destination both agree
+with the entry by IP or namespace/workload, in either direction. The default
+time window is two minutes either side of the entry. Each match lists
+`matchedOn` (for example `src.port` when it is the same connection) and
+`timeDeltaMs`. Matches are ranked by agreement and then by time distance.
+An expired entry ID returns a tool error that says so.
+
+Each match has `verdict`, `direction`, `dropReason`, `policies` and
+`decidedBy`. `decidedBy` is one of:
+
+- `named-policy`: Cilium named a policy.
+- `default-deny`: a `POLICY_DENIED` drop with no rule allowing the flow.
+- `non-policy`: a drop for another reason, such as conntrack or routing.
+- `unknown`: Cilium gave no policy and no drop reason.
+
+A `DROPPED` verdict does not by itself mean a policy denied the flow.
+
+`coverage.result` classifies the answer:
+
+- `matched`
+- `no_observed_match`: Hubble is connected, and the window lies inside
+  `[collectedSince, now]`. `collectedSince` is the later of the current
+  stream's `hubble.connectedSince` and the oldest entry still in the ring.
+- `coverage_unknown`: Hubble is disabled, disconnected or idle, or the window
+  starts before verdicts were collected. `reason` gives the cause.
+
+Cilium emits verdicts for new flows and drops, so an allowed long-lived
+connection may have no verdict at all.

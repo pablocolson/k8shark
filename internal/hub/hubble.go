@@ -70,10 +70,13 @@ type hubbleClient struct {
 	onEntry func(*api.Entry)
 
 	connected atomic.Bool
-	flows     atomic.Int64
-	seq       atomic.Uint64
-	errMu     sync.Mutex
-	lastErr   string
+	// connectedSince is when the current stream connected (unix nanos, 0
+	// while disconnected): verdicts before it may be missing.
+	connectedSince atomic.Int64
+	flows          atomic.Int64
+	seq            atomic.Uint64
+	errMu          sync.Mutex
+	lastErr        string
 }
 
 func newHubbleClient(log *slog.Logger, opts HubbleOptions) (*hubbleClient, error) {
@@ -120,8 +123,11 @@ type hubbleStatus struct {
 	Relay     string `json:"relay,omitempty"`
 	Connected bool   `json:"connected"`
 	Streaming bool   `json:"streaming"` // false while idle (nobody watching)
-	Flows     int64  `json:"flows"`
-	Error     string `json:"error,omitempty"`
+	// ConnectedSince is when the current stream connected; verdicts before
+	// it (idle or disconnected periods) were not collected.
+	ConnectedSince *time.Time `json:"connectedSince,omitempty"`
+	Flows          int64      `json:"flows"`
+	Error          string     `json:"error,omitempty"`
 }
 
 func (h *hubbleClient) status() hubbleStatus {
@@ -130,7 +136,12 @@ func (h *hubbleClient) status() hubbleStatus {
 	}
 	h.errMu.Lock()
 	defer h.errMu.Unlock()
-	return hubbleStatus{Enabled: true, Relay: h.opts.Relay, Connected: h.connected.Load(), Streaming: h.active == nil || h.active(), Flows: h.flows.Load(), Error: h.lastErr}
+	st := hubbleStatus{Enabled: true, Relay: h.opts.Relay, Connected: h.connected.Load(), Streaming: h.active == nil || h.active(), Flows: h.flows.Load(), Error: h.lastErr}
+	if ns := h.connectedSince.Load(); ns != 0 && st.Connected {
+		t := time.Unix(0, ns).UTC()
+		st.ConnectedSince = &t
+	}
+	return st
 }
 
 func (h *hubbleClient) setErr(err error) {
@@ -176,6 +187,7 @@ func (h *hubbleClient) run(ctx context.Context) {
 		err := h.stream(streamCtx)
 		cancel()
 		h.connected.Store(false)
+		h.connectedSince.Store(0)
 		if ctx.Err() != nil {
 			return
 		}
@@ -239,6 +251,7 @@ func (h *hubbleClient) stream(ctx context.Context) error {
 	if err := grpcStatusErr(resp.Header); err != nil { // trailers-only response
 		return err
 	}
+	h.connectedSince.Store(time.Now().UnixNano())
 	h.connected.Store(true)
 	h.setErr(nil)
 	h.log.Info("hubble stream connected", "relay", h.opts.Relay)

@@ -558,6 +558,26 @@ func (s *Server) registerTools() {
 			handler: s.handleFindErrorClusters,
 		},
 		{
+			name: "find_policy_verdicts",
+			description: "Search retained Cilium/Hubble verdicts (FORWARDED, DROPPED, AUDIT), or pass entry_id to find " +
+				"verdicts whose endpoints and time match that entry (±2m unless since/until given; matchedOn lists the " +
+				"agreeing fields). decidedBy separates named-policy, default-deny and non-policy drops. " +
+				"coverage.result is matched, no_observed_match, or coverage_unknown (Hubble off, disconnected, idle or " +
+				"window not collected) — never read coverage_unknown as \"not dropped\".",
+			inputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"entry_id": map[string]any{"type": "string", "description": "Captured entry to correlate verdicts with."},
+					"filter":   map[string]any{"type": "string", "description": "Extra IFL filter on verdict entries (e.g. `policy.name == \"shop/deny\"`)."},
+					"since":    sinceProp,
+					"until":    untilProp,
+					"verdict":  map[string]any{"type": "string", "enum": []string{"FORWARDED", "DROPPED", "AUDIT", "ERROR"}, "description": "Only this verdict."},
+					"limit":    map[string]any{"type": "integer", "description": "Maximum matches (default 20, clamped to 1..200)."},
+				},
+			},
+			handler: s.handleFindPolicyVerdicts,
+		},
+		{
 			name: "get_timeline",
 			description: "Bucket matching traffic into a fixed-step time series (entries, errors, warnings per bucket, " +
 				"zero-filled). The hub increases the bucket width for long ranges and reports the effective bucketSeconds.",
@@ -907,6 +927,16 @@ func (s *Server) getJSON(ctx context.Context, path string, out any) error {
 		return fmt.Errorf("decoding hub response: %w", err)
 	}
 	return nil
+}
+
+// prettyJSON re-indents a hub JSON body for tools that check the status
+// code themselves before relaying.
+func prettyJSON(body []byte, what string) (string, error) {
+	var v any
+	if err := json.Unmarshal(body, &v); err != nil {
+		return "", fmt.Errorf("decoding hub response: %w", err)
+	}
+	return marshalPretty(v, what)
 }
 
 // getPretty GETs path and re-renders the JSON body indented, for tools that

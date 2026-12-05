@@ -114,6 +114,11 @@ func toolOutputSchema(tool string) map[string]any {
 		add("state", "string")
 		add("capturing", "boolean")
 		add("workers", "object")
+	case "find_policy_verdicts":
+		add("hubble", "object")
+		add("coverage", "object")
+		add("matches", "array")
+		add("truncated", "boolean")
 	case "get_workers", "list_filter_fields":
 		add(outputWrapper(tool), "array")
 	case "start_pcap":
