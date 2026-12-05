@@ -75,7 +75,7 @@ bench:
 	GOFLAGS=-mod=mod GOTOOLCHAIN=local go test -run='^$$' -bench=. -benchmem \
 		$(if $(filter darwin,$(GOOS)),-ldflags='-linkmode=external',) ./internal/hub/ ./internal/worker/
 
-## fuzz the dissectors and the IFL parser (FUZZTIME per target, default 30s).
+## fuzz the decoders, scrubbers and IFL parser (FUZZTIME per target, default 30s).
 ## `make test` already runs each fuzz target's seed corpus; this explores further.
 FUZZTIME ?= 30s
 fuzz:
@@ -84,6 +84,7 @@ fuzz:
 		internal/worker:FuzzConsumeAMQP internal/worker:FuzzConsumeStream \
 		internal/worker:FuzzConsumeMySQL internal/worker:FuzzConsumeMongo \
 		internal/worker:FuzzConsumeKafka internal/worker:FuzzConsumeDNSTCP \
+		internal/worker:FuzzRawScrubbers internal/hub:FuzzDecodeGetFlowsResponse \
 		internal/hub:FuzzCompileFilter; do \
 		pkg=$${pkg_tgt%%:*}; tgt=$${pkg_tgt##*:}; \
 		echo "=== fuzz $$tgt ($$pkg) ==="; \

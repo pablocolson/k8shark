@@ -20,7 +20,8 @@ import (
 
 const (
 	// maxPolicyCounters bounds the counter map (one row per policy seen).
-	maxPolicyCounters = 4096
+	maxPolicyCounters     = 4096
+	maxPolicyCounterBytes = 1 << 20
 	// defaultDenyKey collects POLICY_DENIED drops that no named policy owns:
 	// the endpoint is selected by some policy, and none of them allows this.
 	defaultDenyKey     = "(default deny)"
@@ -53,6 +54,7 @@ type policyStats struct {
 	mu       sync.Mutex
 	counters map[string]*policyCounter // keyed by kind|key
 	refs     map[string]api.PolicyRef
+	bytes    int
 
 	invMu   sync.Mutex
 	invAt   time.Time
@@ -78,12 +80,15 @@ func (p *policyStats) observe(pv *api.PolicyVerdict, at time.Time) {
 		k := policyCounterKey(r)
 		c := p.counters[k]
 		if c == nil {
-			if len(p.counters) >= maxPolicyCounters {
+			// Charge the retained key, ref text and a fixed per-row cost.
+			size := len(k) + len(r.Kind) + len(r.Namespace) + len(r.Name) + 128
+			if len(p.counters) >= maxPolicyCounters || size > maxPolicyCounterBytes-p.bytes {
 				return
 			}
 			c = &policyCounter{}
 			p.counters[k] = c
 			p.refs[k] = r
+			p.bytes += size
 		}
 		fn(c)
 		if at.After(c.LastSeen) {

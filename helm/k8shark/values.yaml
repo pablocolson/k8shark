@@ -197,12 +197,13 @@ cilium:
     alwaysOn: false
     relayAddress: hubble-relay.kube-system.svc.cluster.local:80
     tls:
-      # enabled: relay serves TLS (Cilium hubble.relay.tls.server.enabled).
+      # Enable authenticated TLS to the relay (Cilium hubble.relay.tls.server.enabled).
+      # Plaintext h2c offers no relay authentication; use it only on a trusted network.
       enabled: false
       # secretName: a Secret in this namespace with ca.crt, tls.crt, tls.key
       # (a client certificate trusted by hubble-relay, for mTLS).
       secretName: ""
-      serverName: ""
+      serverName: "" # optional certified relay hostname override
 
 # Mirror reconstructed HTTP to CrowdSec for detection, never inline blocking.
 # Read docs/crowdsec-appsec.md and configure notification-only profiles first.

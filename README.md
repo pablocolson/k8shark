@@ -295,13 +295,17 @@ access to `ciliumnetworkpolicies`, `ciliumclusterwidenetworkpolicies` and
 Filter fields: `policy.verdict`, `policy.name` (`namespace/name`, bare name
 for cluster-wide), `policy.direction`, `policy.dropReason`, `policy.matchType`.
 Policy names in verdicts need Cilium ≥ 1.15; a relay with TLS takes
-`cilium.hubble.tls.*` (a client cert Secret in the k8shark namespace).
+`cilium.hubble.tls.*` (a client cert Secret in the k8shark namespace). Prefer
+authenticated TLS/mTLS; use plaintext h2c only on a trusted network. Malformed
+or oversized flow records are rejected, and an inventory refresh failure
+keeps the last complete inventory.
 
 ### CrowdSec AppSec
 
 The optional hub mirror sends selected reconstructed HTTP requests to CrowdSec
 AppSec during capture and annotates entries with `appsec.action`. It never
-blocks traffic. See the [AppSec setup guide](docs/crowdsec-appsec.md) for Helm
+blocks traffic. It requires verified HTTPS by default and sends no body and
+only allowlisted headers unless configured otherwise. See the [AppSec setup guide](docs/crowdsec-appsec.md) for Helm
 settings and the notification-only profile needed to protect internal IPs.
 
 ### Namespace isolation

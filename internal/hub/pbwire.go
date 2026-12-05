@@ -38,6 +38,9 @@ func pbEach(b []byte, fn func(pbField) error) error {
 		if n <= 0 {
 			return errPBTruncated
 		}
+		if number := key >> 3; number == 0 || number >= 1<<29 {
+			return errors.New("protobuf: invalid field number")
+		}
 		b = b[n:]
 		f := pbField{num: int(key >> 3), typ: int(key & 7)}
 		switch f.typ {
