@@ -395,8 +395,8 @@ func TestHeaderHexDisabledByCap(t *testing.T) {
 func TestCompleteResponsePairWaitSwitch(t *testing.T) {
 	s := newSink("", "", "n", discardLogger())
 	p := newPipeline(s, "n", "1.2.3.4", discardLogger())
-	const key = "10.0.0.1:1234|10.0.0.2:80"
 	flow := connID{srcIP: "10.0.0.2", dstIP: "10.0.0.1", srcPort: 80, dstPort: 1234}.responseFlow(api.ProtocolHTTP)
+	key := flow.key
 	budget := time.Duration(completeResponsePairRetries) * completeResponsePairDelay
 
 	// Not registered as AF_PACKET-fed => the conservative default is kept.
@@ -619,21 +619,23 @@ func TestGCSweepsStaleAndKeepsFresh(t *testing.T) {
 	const n = 3 * gcDeleteBatch
 	p.mu.Lock()
 	for i := 0; i < n; i++ {
-		k := "stale-" + strconv.Itoa(i)
-		p.dns[dnsPairKey{clientIP: k}] = &dnsPending{ts: old}
+		name := "stale-" + strconv.Itoa(i)
+		k := connTuple{synthetic: name}
+		p.dns[dnsPairKey{clientIP: name}] = &dnsPending{ts: old}
 		p.conns[k] = &connState{reqs: []*pendingReq{{ts: old}}}
 		p.pairingStreams[k] = &pairingStream{refs: 1, afPacket: 1}
-		p.mongo[k] = &mongoPending{ts: old}
-		p.kafka[k] = &kafkaPending{ts: old}
+		p.mongo[reqKey{conn: k}] = &mongoPending{ts: old}
+		p.kafka[reqKey{conn: k}] = &kafkaPending{ts: old}
 	}
 	dnsFresh := dnsPairKey{clientIP: "fresh"}
 	p.dns[dnsFresh] = &dnsPending{ts: fresh}
-	p.conns["fresh"] = &connState{reqs: []*pendingReq{{ts: fresh}}}
-	p.mongo["fresh"] = &mongoPending{ts: fresh}
-	p.kafka["fresh"] = &kafkaPending{ts: fresh}
+	freshKey, mixedKey := connTuple{synthetic: "fresh"}, connTuple{synthetic: "mixed"}
+	p.conns[freshKey] = &connState{reqs: []*pendingReq{{ts: fresh}}}
+	p.mongo[reqKey{conn: freshKey}] = &mongoPending{ts: fresh}
+	p.kafka[reqKey{conn: freshKey}] = &kafkaPending{ts: fresh}
 	// A live mixed connection must retire its whole queue but stay unsynced.
-	p.conns["mixed"] = &connState{reqs: []*pendingReq{{ts: old}, {ts: fresh}}}
-	p.pairingStreams["mixed"] = &pairingStream{refs: 1, afPacket: 1}
+	p.conns[mixedKey] = &connState{reqs: []*pendingReq{{ts: old}, {ts: fresh}}}
+	p.pairingStreams[mixedKey] = &pairingStream{refs: 1, afPacket: 1}
 	p.mu.Unlock()
 
 	p.gc()
@@ -643,16 +645,16 @@ func TestGCSweepsStaleAndKeepsFresh(t *testing.T) {
 	if len(p.dns) != 1 || p.dns[dnsFresh] == nil {
 		t.Errorf("p.dns = %d entries, want just the fresh one", len(p.dns))
 	}
-	if len(p.mongo) != 1 || p.mongo["fresh"] == nil {
+	if len(p.mongo) != 1 || p.mongo[reqKey{conn: freshKey}] == nil {
 		t.Errorf("p.mongo = %d entries, want just the fresh one", len(p.mongo))
 	}
-	if len(p.kafka) != 1 || p.kafka["fresh"] == nil {
+	if len(p.kafka) != 1 || p.kafka[reqKey{conn: freshKey}] == nil {
 		t.Errorf("p.kafka = %d entries, want just the fresh one", len(p.kafka))
 	}
-	if len(p.conns) != 1 || p.conns["fresh"] == nil {
+	if len(p.conns) != 1 || p.conns[freshKey] == nil {
 		t.Errorf("p.conns = %d entries, want only the fresh connection", len(p.conns))
 	}
-	if reason := p.unsyncedLocked("mixed"); reason != pairingExpired {
+	if reason := p.unsyncedLocked(mixedKey); reason != pairingExpired {
 		t.Errorf("mixed conn pairing reason = %q, want %q", reason, pairingExpired)
 	}
 }
