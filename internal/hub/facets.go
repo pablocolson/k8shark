@@ -54,7 +54,7 @@ var (
 // duplicated accessors here.
 var fieldCatalog = []FieldSpec{
 	{Name: "protocol", Type: FieldTypeEnum, Operators: opsEnum, TrackValues: true,
-		EnumValues: []string{"http", "dns", "redis", "valkey", "postgres", "mysql", "mongodb", "kafka", "tcp", "udp", "icmp", "amqp", "ws"}},
+		EnumValues: []string{"http", "dns", "redis", "valkey", "postgres", "mysql", "mongodb", "kafka", "tcp", "udp", "icmp", "amqp", "ws", "cilium"}},
 	{Name: "status", Type: FieldTypeEnum, Operators: opsEnum, TrackValues: true,
 		EnumValues: []string{"success", "warning", "error"}},
 	{Name: "node", Type: FieldTypeString, Operators: opsString, TrackValues: true},
@@ -88,6 +88,14 @@ var fieldCatalog = []FieldSpec{
 	// x-correlation-id) extracted from HTTP request headers into Entry.TraceID.
 	// Per-request, unbounded cardinality, so freetext and not value-tracked.
 	{Name: "trace.id", Type: FieldTypeFreetext, Operators: opsText, TrackValues: false},
+	// Cilium policy verdicts streamed from Hubble (protocol == cilium).
+	{Name: "policy.verdict", Type: FieldTypeEnum, Operators: opsEnum, TrackValues: true,
+		EnumValues: []string{"FORWARDED", "DROPPED", "AUDIT", "ERROR"}},
+	{Name: "policy.name", Type: FieldTypeString, Operators: opsString, TrackValues: true},
+	{Name: "policy.direction", Type: FieldTypeEnum, Operators: opsEnum, TrackValues: true,
+		EnumValues: []string{"ingress", "egress"}},
+	{Name: "policy.dropReason", Type: FieldTypeEnum, Operators: opsEnum, TrackValues: true},
+	{Name: "policy.matchType", Type: FieldTypeEnum, Operators: opsEnum, TrackValues: true},
 
 	// Richer sub-object fields (WS3). Enum/low-cardinality fields are tracked;
 	// freetext and high-cardinality numerics are not (see performance bounds).

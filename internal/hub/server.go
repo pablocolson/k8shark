@@ -82,6 +82,9 @@ type Options struct {
 	// used the dashboard, REST API or MCP for this long (0 disables), so a
 	// forgotten session doesn't keep a privileged pod on every node.
 	CaptureIdleTimeout time.Duration
+	// Hubble, when Relay is set, streams Cilium policy verdicts from
+	// hubble-relay into the entry stream (see hubble.go).
+	Hubble HubbleOptions
 }
 
 // Server is the hub. Construct with New and start with Run.
@@ -136,6 +139,10 @@ type Server struct {
 
 	exporter *exporter // optional EXT-4 export sink (nil when unconfigured)
 	capture  *captureManager
+	// hubble streams Cilium policy verdicts (nil unless --hubble-relay);
+	// policies counts them per policy for /api/policies.
+	hubble   *hubbleClient
+	policies *policyStats
 
 	uiDir string // optional: serve a built front from here (local dev)
 
@@ -279,6 +286,20 @@ func New(log *slog.Logger, opts Options) *Server {
 		s.resolver.active = func() bool { return !s.captureStopped.Load() }
 	}
 	s.lastViewer.Store(time.Now().UnixNano())
+	s.policies = newPolicyStats(s.resolver)
+	if opts.Hubble.Relay != "" {
+		h, err := newHubbleClient(log, opts.Hubble)
+		if err != nil {
+			log.Error("hubble integration disabled", "err", err)
+		} else {
+			h.active = s.viewerActive
+			h.onEntry = func(e *api.Entry) {
+				s.policies.observe(e.Policy, e.Timestamp)
+				s.ingest(e)
+			}
+			s.hubble = h
+		}
+	}
 	// Same-origin by default (plus the --allow-origin list): during a
 	// port-forward without a token — the default — an allow-any policy would
 	// let any web page open in the operator's browser open the WS and exfiltrate
@@ -309,6 +330,7 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("/api/capture/session", s.handleCaptureSession)
 	mux.HandleFunc("/api/capture/session/start", s.handleCaptureStart)
 	mux.HandleFunc("/api/capture/session/stop", s.handleCaptureStop)
+	mux.HandleFunc("/api/policies", s.handlePolicies)
 	mux.HandleFunc("/api/fields", s.handleFields)
 	mux.HandleFunc("/api/fields/", s.handleFieldValues)
 	mux.HandleFunc("/metrics", s.handleMetrics)
@@ -320,6 +342,17 @@ func (s *Server) handler() http.Handler {
 		mux.Handle("/", http.FileServer(http.Dir(s.uiDir)))
 	}
 	return s.withCORS(s.withAuth(s.trackViewers(mux)))
+}
+
+// viewerWindow is how recently a viewer must have reached the hub for
+// viewer-gated work (the Hubble stream) to keep running. The dashboard polls
+// every few seconds while open, so this only has to cover a short gap.
+const viewerWindow = 2 * time.Minute
+
+// viewerActive reports whether someone is watching: an open dashboard
+// WebSocket, or API/MCP activity within viewerWindow.
+func (s *Server) viewerActive() bool {
+	return s.frontCount.Load() > 0 || time.Since(time.Unix(0, s.lastViewer.Load())) < viewerWindow
 }
 
 // trackViewers records viewer activity for the idle auto-stop: the dashboard
@@ -345,6 +378,9 @@ func (s *Server) Run(ctx context.Context, addr string) error {
 	}
 	if s.exporter != nil {
 		go s.exporter.run(ctx)
+	}
+	if s.hubble != nil {
+		go s.hubble.run(ctx)
 	}
 
 	useTLS := s.tlsCert != "" && s.tlsKey != ""

@@ -557,3 +557,15 @@ table.kv.rec .kv-k { width: 68px; color: var(--accent); }
   0%, 100% { transform: translateY(0) rotate(-12deg); }
   50% { transform: translateY(-16px) rotate(12deg); }
 }
+
+/* Cilium policies view + verdict panel */
+.hubble-state { font-size: 12px; padding: 2px 8px; border-radius: 10px; border: 1px solid var(--border); color: var(--text-dim); }
+.hubble-state.on { color: #2ecc71; border-color: #2ecc71; }
+.hubble-state.err { color: #ff6b6b; border-color: #ff6b6b; }
+.policies-error { display: block; margin-bottom: 8px; }
+.policy-selector { color: var(--text-dim); font-size: 12px; max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.policy-kind { color: var(--text-dim); font-size: 11px; }
+.policy-refs { list-style: none; margin: 6px 0 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+.policy-refs li { display: flex; align-items: center; gap: 6px; font-size: 12px; }
+.policy-ref-label { color: var(--text-dim); min-width: 72px; }
+.policy-refs .toggle { margin-left: auto; padding: 1px 8px; font-size: 11px; }

@@ -13,7 +13,8 @@ export type Protocol =
   | "ws"
   | "tcp"
   | "udp"
-  | "icmp";
+  | "icmp"
+  | "cilium";
 
 export interface Endpoint {
   ip: string;
@@ -216,6 +217,25 @@ export interface Entry {
   // EXT-3: end-to-end correlation id (traceparent trace-id / x-request-id /
   // x-correlation-id), when the request carried one. Filter via trace.id.
   traceId?: string;
+  // Cilium policy verdict, on protocol "cilium" entries streamed from Hubble.
+  policy?: PolicyVerdict;
+}
+
+export interface PolicyRef {
+  kind?: string;
+  namespace?: string;
+  name: string;
+}
+
+export interface PolicyVerdict {
+  verdict: string; // FORWARDED | DROPPED | AUDIT | ERROR ...
+  direction?: "ingress" | "egress";
+  event?: "policy-verdict" | "drop";
+  matchType?: string;
+  dropReason?: string;
+  l4?: string;
+  allowedBy?: PolicyRef[];
+  deniedBy?: PolicyRef[];
 }
 
 export interface Stats {

@@ -36,6 +36,10 @@ node ─▶ worker (DaemonSet) ──entries (WS)──▶ hub (Deployment) ─�
 - **front** (`ui/`): Vite + React + TS, served by nginx in-cluster (nginx proxies `/api` and `/ws` to the hub).
 - **CLI**: `tap` (helm-install + port-forward + open browser), `clean`, `proxy`, `console`, `hub`, `worker`,
   `mcp`, `version`.
+- **hubble** (optional, `--hubble-relay`): the hub itself streams Cilium PolicyVerdict/Drop events from
+  hubble-relay (`internal/hub/hubble.go`, hand-rolled gRPC over net/http h2c + `pbwire.go`, no grpc/protobuf
+  deps) into `protocol == cilium` entries with `Entry.Policy`; `/api/policies` (`policies.go`) joins them with
+  the CNP/CCNP/NetworkPolicy inventory. Viewer-gated: no stream while nobody is watching.
 - **mcp** (`k8shark mcp`): hand-rolled JSON-RPC-over-stdio MCP server (stdlib only, no SDK) that exposes the
   hub's data to AI agents (`get_stats`, `list_entries`, `get_entry`, `get_traffic_summary`, `get_timeline`,
   `get_workers`, `list_filter_fields`, `list_namespaces`, `list_workloads`, and a gated `start_pcap`

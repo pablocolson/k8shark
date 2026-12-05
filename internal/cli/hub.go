@@ -28,6 +28,7 @@ func hubCmd() *cobra.Command {
 	var onDemandCapture bool
 	var captureNamespace, captureDaemonSet string
 	var captureDefaultDuration, captureMaxDuration, captureIdleTimeout time.Duration
+	var hubble hub.HubbleOptions
 	cmd := &cobra.Command{
 		Use:   "hub",
 		Short: "Run the hub server (aggregates worker traffic, serves the API)",
@@ -72,6 +73,7 @@ func hubCmd() *cobra.Command {
 				CaptureDefaultDuration: captureDefaultDuration,
 				CaptureMaxDuration:     captureMaxDuration,
 				CaptureIdleTimeout:     captureIdleTimeout,
+				Hubble:                 hubble,
 			})
 			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
@@ -97,6 +99,12 @@ func hubCmd() *cobra.Command {
 	cmd.Flags().StringVar(&captureDaemonSet, "capture-daemonset", "k8shark-worker", "worker DaemonSet to manage when on-demand capture is enabled")
 	cmd.Flags().DurationVar(&captureDefaultDuration, "capture-default-duration", 15*time.Minute, "default on-demand capture session duration")
 	cmd.Flags().DurationVar(&captureMaxDuration, "capture-max-duration", time.Hour, "maximum on-demand capture session duration")
+	cmd.Flags().StringVar(&hubble.Relay, "hubble-relay", "", "stream Cilium policy verdicts from this hubble-relay host:port (e.g. hubble-relay.kube-system.svc:80); empty disables")
+	cmd.Flags().BoolVar(&hubble.TLS, "hubble-tls", false, "connect to hubble-relay over TLS (plaintext h2c otherwise)")
+	cmd.Flags().StringVar(&hubble.CAFile, "hubble-tls-ca", "", "CA bundle verifying hubble-relay's certificate (default: system roots)")
+	cmd.Flags().StringVar(&hubble.CertFile, "hubble-tls-cert", "", "client certificate for hubble-relay mTLS")
+	cmd.Flags().StringVar(&hubble.KeyFile, "hubble-tls-key", "", "client key for hubble-relay mTLS")
+	cmd.Flags().StringVar(&hubble.ServerName, "hubble-tls-server-name", "", "TLS server name expected from hubble-relay (e.g. *.hubble-relay.cilium.io)")
 	cmd.Flags().DurationVar(&captureIdleTimeout, "capture-idle-timeout", 10*time.Minute, "stop a running on-demand session after this long with no dashboard/API/MCP activity (0 = only at expiry)")
 	return cmd
 }

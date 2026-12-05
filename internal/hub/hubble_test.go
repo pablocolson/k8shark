@@ -1,0 +1,263 @@
+package hub
+
+import (
+	"bufio"
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/pablocolson/k8shark/pkg/api"
+)
+
+// --- protobuf builders for Hubble messages (field numbers from Cilium's
+// api/v1/flow/flow.proto and api/v1/observer/observer.proto) ---------------
+
+func pbStr(b []byte, num int, s string) []byte { return pbAppendBytes(b, num, []byte(s)) }
+
+func testEndpoint(ns, pod, workload string, labels ...string) []byte {
+	var e []byte
+	e = pbStr(e, 3, ns)
+	for _, l := range labels {
+		e = pbStr(e, 4, l)
+	}
+	e = pbStr(e, 5, pod)
+	if workload != "" {
+		e = pbAppendBytes(e, 6, pbStr(pbStr(nil, 1, workload), 2, "Deployment"))
+	}
+	return e
+}
+
+func testPolicy(kind, ns, name string) []byte {
+	return pbStr(pbStr(pbStr(nil, 1, name), 2, ns), 5, kind)
+}
+
+// testFlow builds a Flow: verdict, TCP 10.0.0.1:40000 -> 10.0.0.2:8080,
+// egress, PolicyVerdict event, plus optional allowed/denied policies.
+func testFlow(verdict, eventType, dropReason int, allowed, denied []byte) []byte {
+	var f []byte
+	f = pbAppendBytes(f, 1, pbAppendVarint(pbAppendVarint(nil, 1, 1_700_000_000), 2, 5))
+	f = pbAppendVarint(f, 2, uint64(verdict))
+	f = pbAppendBytes(f, 5, pbStr(pbStr(nil, 1, "10.0.0.1"), 2, "10.0.0.2"))
+	f = pbAppendBytes(f, 6, pbAppendBytes(nil, 1, pbAppendVarint(pbAppendVarint(nil, 1, 40000), 2, 8080)))
+	f = pbAppendBytes(f, 8, testEndpoint("shop", "frontend-7d9", "frontend"))
+	f = pbAppendBytes(f, 9, testEndpoint("shop", "api-5c4", "api"))
+	f = pbStr(f, 11, "node-a")
+	f = pbAppendBytes(f, 19, pbAppendVarint(nil, 1, uint64(eventType)))
+	f = pbAppendVarint(f, 22, 2) // EGRESS
+	f = pbAppendVarint(f, 23, 2) // l3-l4
+	if dropReason != 0 {
+		f = pbAppendVarint(f, 25, uint64(dropReason))
+	}
+	if allowed != nil {
+		f = pbAppendBytes(f, 21001, allowed)
+	}
+	if denied != nil {
+		f = pbAppendBytes(f, 21004, denied)
+	}
+	return f
+}
+
+func grpcFrame(msg []byte) []byte {
+	b := make([]byte, 5, 5+len(msg))
+	binary.BigEndian.PutUint32(b[1:], uint32(len(msg)))
+	return append(b, msg...)
+}
+
+// fakeRelay is an h2c gRPC server answering GetFlows with the given
+// GetFlowsResponse messages, then holding the stream open like follow=true.
+func fakeRelay(t *testing.T, responses [][]byte, gotReq chan<- []byte) string {
+	t.Helper()
+	mux := http.NewServeMux()
+	mux.HandleFunc(hubbleGetFlowsPath, func(w http.ResponseWriter, r *http.Request) {
+		if r.ProtoMajor != 2 || r.Header.Get("Content-Type") != "application/grpc" {
+			http.Error(w, "want gRPC over HTTP/2", http.StatusBadRequest)
+			return
+		}
+		br := bufio.NewReader(r.Body)
+		var hdr [5]byte
+		if _, err := io.ReadFull(br, hdr[:]); err == nil {
+			msg := make([]byte, binary.BigEndian.Uint32(hdr[1:]))
+			_, _ = io.ReadFull(br, msg)
+			select {
+			case gotReq <- msg:
+			default:
+			}
+		}
+		w.Header().Set("Content-Type", "application/grpc")
+		w.Header().Set("Trailer", "Grpc-Status")
+		for _, m := range responses {
+			_, _ = w.Write(grpcFrame(m))
+		}
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+		w.Header().Set("Grpc-Status", "0")
+	})
+	srv := &http.Server{Handler: mux, Protocols: new(http.Protocols)}
+	srv.Protocols.SetUnencryptedHTTP2(true)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+	return ln.Addr().String()
+}
+
+func TestDecodeFlowToEntry(t *testing.T) {
+	resp := pbStr(pbAppendBytes(nil, 1, testFlow(2, ciliumMsgDrop, 133, nil, testPolicy("CiliumNetworkPolicy", "shop", "deny-api"))), 1000, "node-a")
+	f, node, ok := decodeGetFlowsResponse(resp)
+	if !ok || node != "node-a" {
+		t.Fatalf("decode: ok=%v node=%q", ok, node)
+	}
+	e := f.entry(node, 1)
+	if e.Protocol != api.ProtocolCilium || e.Status != "error" || e.Policy == nil {
+		t.Fatalf("entry = %+v", e)
+	}
+	pv := e.Policy
+	if pv.Verdict != "DROPPED" || pv.Direction != "egress" || pv.Event != "drop" || pv.DropReason != "POLICY_DENIED" || pv.L4 != "TCP" {
+		t.Errorf("verdict = %+v", pv)
+	}
+	if len(pv.DeniedBy) != 1 || pv.DeniedBy[0].Key() != "shop/deny-api" || pv.DeniedBy[0].Kind != "CiliumNetworkPolicy" {
+		t.Errorf("deniedBy = %+v", pv.DeniedBy)
+	}
+	if e.Source.Name != "frontend-7d9" || e.Source.Workload != "frontend" || e.Destination.Port != 8080 || e.Destination.IP != "10.0.0.2" {
+		t.Errorf("endpoints = %+v -> %+v", e.Source, e.Destination)
+	}
+	if !e.Timestamp.Equal(time.Unix(1_700_000_000, 5).UTC()) {
+		t.Errorf("timestamp = %v", e.Timestamp)
+	}
+	if e.Response.Summary != "DROPPED: POLICY_DENIED by shop/deny-api" {
+		t.Errorf("summary = %q", e.Response.Summary)
+	}
+
+	// A reserved identity (no pod) is named from its labels.
+	var w []byte
+	w = pbAppendBytes(w, 9, pbStr(nil, 4, "reserved:world"))
+	f = decodeFlow(w)
+	if got := f.dst.endpoint().Name; got != "world" {
+		t.Errorf("world endpoint name = %q", got)
+	}
+}
+
+// End to end: the hub streams from a (fake) hubble-relay while a viewer is
+// present, ingests the verdicts as filterable entries, counts them per
+// policy, and exposes them on /api/policies.
+func TestHubbleStreamEndToEnd(t *testing.T) {
+	allow := testPolicy("CiliumNetworkPolicy", "shop", "allow-frontend")
+	responses := [][]byte{
+		pbAppendBytes(nil, 1, testFlow(1, ciliumMsgPolicyVerdict, 0, allow, nil)),
+		pbAppendBytes(nil, 1, testFlow(1, ciliumMsgPolicyVerdict, 0, allow, nil)),
+		pbAppendBytes(nil, 1, testFlow(2, ciliumMsgDrop, 133, nil, nil)), // default deny
+		pbAppendBytes(nil, 2, []byte{}),                                  // node_status: ignored
+	}
+	gotReq := make(chan []byte, 1)
+	addr := fakeRelay(t, responses, gotReq)
+
+	s := New(discardLogger(), Options{Hubble: HubbleOptions{Relay: addr}})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go s.hubble.run(ctx)
+
+	deadline := time.Now().Add(5 * time.Second)
+	for s.hubble.flows.Load() < 3 {
+		if time.Now().After(deadline) {
+			t.Fatalf("no flows ingested; hubble status %+v", s.hubble.status())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// The request asked to follow PolicyVerdict + Drop events.
+	select {
+	case req := <-gotReq:
+		if string(req) != string(getFlowsRequest()) {
+			t.Errorf("GetFlowsRequest = %x", req)
+		}
+	default:
+		t.Error("relay saw no request message")
+	}
+
+	ts := httptest.NewServer(s.handler())
+	defer ts.Close()
+	res, err := http.Get(ts.URL + "/api/entries?filter=" + strings.ReplaceAll("policy.verdict == DROPPED", " ", "%20"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var entries []api.Entry
+	_ = json.NewDecoder(res.Body).Decode(&entries)
+	res.Body.Close()
+	if len(entries) != 1 || entries[0].Policy.DropReason != "POLICY_DENIED" {
+		t.Errorf("filtered entries = %+v", entries)
+	}
+
+	res, err = http.Get(ts.URL + "/api/policies")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var body struct {
+		Hubble   hubbleStatus `json:"hubble"`
+		Policies []PolicyRow  `json:"policies"`
+	}
+	_ = json.NewDecoder(res.Body).Decode(&body)
+	res.Body.Close()
+	if !body.Hubble.Connected || body.Hubble.Flows != 3 {
+		t.Errorf("hubble status = %+v", body.Hubble)
+	}
+	got := map[string]PolicyRow{}
+	for _, p := range body.Policies {
+		got[p.Key] = p
+	}
+	if p := got["shop/allow-frontend"]; p.Allowed != 2 || p.Kind != "CiliumNetworkPolicy" {
+		t.Errorf("allow-frontend row = %+v", p)
+	}
+	if p := got[defaultDenyKey]; p.Denied != 1 || p.Kind != "implicit" {
+		t.Errorf("default deny row = %+v", p)
+	}
+}
+
+// The stream must not run while nobody is watching.
+func TestHubbleIdleWithoutViewer(t *testing.T) {
+	gotReq := make(chan []byte, 1)
+	addr := fakeRelay(t, nil, gotReq)
+	s := New(discardLogger(), Options{Hubble: HubbleOptions{Relay: addr}})
+	s.lastViewer.Store(time.Now().Add(-time.Hour).UnixNano())
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go s.hubble.run(ctx)
+	select {
+	case <-gotReq:
+		t.Fatal("connected to hubble-relay with no viewer")
+	case <-time.After(300 * time.Millisecond):
+	}
+	if st := s.hubble.status(); st.Streaming || st.Connected {
+		t.Errorf("status = %+v, want idle", st)
+	}
+}
+
+func TestPolicyFilterFields(t *testing.T) {
+	e := &api.Entry{Protocol: api.ProtocolCilium, Policy: &api.PolicyVerdict{
+		Verdict: "FORWARDED", Direction: "ingress", MatchType: "l3-l4",
+		AllowedBy: []api.PolicyRef{{Namespace: "shop", Name: "allow-frontend"}},
+	}}
+	for expr, want := range map[string]bool{
+		`policy.verdict == FORWARDED`:                               true,
+		`policy.name == "shop/allow-frontend"`:                      true,
+		`policy.direction == ingress`:                               true,
+		`policy.matchType == "l3-l4"`:                               true,
+		`protocol == cilium and policy.dropReason == POLICY_DENIED`: false,
+	} {
+		pred, err := CompileFilter(expr)
+		if err != nil {
+			t.Fatalf("%s: %v", expr, err)
+		}
+		if got := pred(e); got != want {
+			t.Errorf("%s = %v, want %v", expr, got, want)
+		}
+	}
+}
