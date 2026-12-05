@@ -1,0 +1,148 @@
+package worker
+
+import (
+	"strings"
+	"testing"
+)
+
+// DIS-14: one simple Query holding three statements gets three
+// CommandCompletes but has one request slot. They must coalesce into one
+// response at ReadyForQuery, leaving the next request correctly paired.
+func TestPostgresMultiStatementSimpleQuery(t *testing.T) {
+	s := newSink("", "", "n", discardLogger())
+	p := newPipeline(s, "n", "1.2.3.4", discardLogger())
+	rNet, rTr, sNet, sTr := flows(40011, pgPort)
+
+	var req []byte
+	req = append(req, pgStartup()...)
+	req = append(req, pgMsg('Q', []byte("BEGIN; UPDATE t SET x=1; COMMIT\x00"))...)
+	req = append(req, pgMsg('Q', []byte("SELECT 1\x00"))...)
+
+	var resp []byte
+	resp = append(resp, pgMsg('C', []byte("BEGIN\x00"))...)
+	resp = append(resp, pgMsg('C', []byte("UPDATE 3\x00"))...)
+	resp = append(resp, pgMsg('C', []byte("COMMIT\x00"))...)
+	resp = append(resp, pgMsg('Z', []byte("I"))...)
+	resp = append(resp, pgMsg('D', []byte{0, 1})...)
+	resp = append(resp, pgMsg('C', []byte("SELECT 1\x00"))...)
+	resp = append(resp, pgMsg('Z', []byte("I"))...)
+
+	p.consumePostgres(rNet, rTr, strings.NewReader(string(req)), true)
+	p.consumePostgres(sNet, sTr, strings.NewReader(string(resp)), false)
+
+	got := drain(s)
+	if len(got) != 2 {
+		t.Fatalf("got %d entries, want 2: %+v", len(got), got)
+	}
+	if got[0].Response.Postgres == nil || got[0].Response.Postgres.Tag != "BEGIN; UPDATE 3; COMMIT" {
+		t.Errorf("multi-statement response = %+v, want coalesced tags", got[0].Response)
+	}
+	if got[1].Request.Query != "SELECT 1" || got[1].Response.Summary != "SELECT 1 (1 rows)" {
+		t.Errorf("following pair = %q -> %q, want SELECT 1 paired with its own result",
+			got[1].Request.Query, got[1].Response.Summary)
+	}
+}
+
+// A failing statement aborts the rest of the simple query: the coalesced
+// response is an error.
+func TestPostgresMultiStatementError(t *testing.T) {
+	s := newSink("", "", "n", discardLogger())
+	p := newPipeline(s, "n", "1.2.3.4", discardLogger())
+	rNet, rTr, sNet, sTr := flows(40012, pgPort)
+
+	req := append(pgStartup(), pgMsg('Q', []byte("SELECT 1; SELEC 2\x00"))...)
+	var resp []byte
+	resp = append(resp, pgMsg('C', []byte("SELECT 1\x00"))...)
+	resp = append(resp, pgMsg('E', []byte("SERROR\x00C42601\x00Msyntax error\x00\x00"))...)
+	resp = append(resp, pgMsg('Z', []byte("I"))...)
+
+	p.consumePostgres(rNet, rTr, strings.NewReader(string(req)), true)
+	p.consumePostgres(sNet, sTr, strings.NewReader(string(resp)), false)
+
+	got := drain(s)
+	if len(got) != 1 {
+		t.Fatalf("got %d entries, want 1", len(got))
+	}
+	if got[0].Status != "error" || got[0].Response.Postgres.Error == nil {
+		t.Errorf("entry = status %q, pg %+v; want an error carrying the ErrorResponse", got[0].Status, got[0].Response.Postgres)
+	}
+}
+
+// Extended protocol is unchanged: each Execute completes on its own result,
+// and a PortalSuspended ('s') answers an Execute that hit its row limit.
+func TestPostgresExtendedPortalSuspended(t *testing.T) {
+	s := newSink("", "", "n", discardLogger())
+	p := newPipeline(s, "n", "1.2.3.4", discardLogger())
+	rNet, rTr, sNet, sTr := flows(40013, pgPort)
+
+	var req []byte
+	req = append(req, pgStartup()...)
+	req = append(req, pgMsg('P', []byte("\x00SELECT * FROM big\x00\x00\x00"))...)
+	req = append(req, pgMsg('E', []byte("\x00\x00\x00\x00\x02"))...) // maxRows 2
+	req = append(req, pgMsg('E', []byte("\x00\x00\x00\x00\x00"))...)
+
+	var resp []byte
+	resp = append(resp, pgMsg('D', []byte{0, 1})...)
+	resp = append(resp, pgMsg('D', []byte{0, 1})...)
+	resp = append(resp, pgMsg('s', nil)...)
+	resp = append(resp, pgMsg('D', []byte{0, 1})...)
+	resp = append(resp, pgMsg('C', []byte("SELECT 1\x00"))...)
+	resp = append(resp, pgMsg('Z', []byte("I"))...)
+
+	p.consumePostgres(rNet, rTr, strings.NewReader(string(req)), true)
+	p.consumePostgres(sNet, sTr, strings.NewReader(string(resp)), false)
+
+	got := drain(s)
+	if len(got) != 2 {
+		t.Fatalf("got %d entries, want 2", len(got))
+	}
+	if got[0].Response.Summary != "portal suspended (2 rows)" || got[1].Response.Summary != "SELECT 1 (1 rows)" {
+		t.Errorf("responses = %q, %q", got[0].Response.Summary, got[1].Response.Summary)
+	}
+}
+
+// DIS-13: COM_STMT_PREPARE_OK is followed by param and column definition
+// blocks (closed by an EOF on legacy servers). They must be consumed with the
+// reply, not read as fresh responses that pop the following requests.
+func TestMySQLStmtPrepareKeepsPairing(t *testing.T) {
+	for _, legacyEOF := range []bool{false, true} {
+		s := newSink("", "", "n", discardLogger())
+		p := newPipeline(s, "n", "1.2.3.4", discardLogger())
+		rNet, rTr, sNet, sTr := flows(40410, mysqlPort)
+
+		var req []byte
+		req = append(req, mysqlPacket(0, append([]byte{comStmtPrepare}, "SELECT a, b FROM t WHERE id = ?"...))...)
+		req = append(req, comQueryPacket("UPDATE t SET x=1")...)
+
+		eof := mysqlPacket(0, []byte{0xfe, 0x00, 0x00, 0x02, 0x00})
+		var resp []byte
+		// PREPARE_OK: stmt 1, 2 columns, 1 param, filler, 0 warnings.
+		resp = append(resp, mysqlPacket(1, []byte{0x00, 1, 0, 0, 0, 2, 0, 1, 0, 0, 0, 0})...)
+		resp = append(resp, mysqlPacket(2, []byte{0x03, 'd', 'e', 'f', 0x01})...) // param def
+		if legacyEOF {
+			resp = append(resp, eof...)
+		}
+		resp = append(resp, mysqlPacket(3, []byte{0x03, 'd', 'e', 'f', 0x01})...) // col a
+		resp = append(resp, mysqlPacket(4, []byte{0x03, 'd', 'e', 'f', 0x02})...) // col b
+		if legacyEOF {
+			resp = append(resp, eof...)
+		}
+		// OK for the UPDATE: 3 affected rows.
+		resp = append(resp, mysqlPacket(1, []byte{0x00, 0x03, 0x00, 0x02, 0x00, 0x00, 0x00})...)
+
+		p.consumeStream(rNet, rTr, strings.NewReader(string(req)))
+		p.consumeStream(sNet, sTr, strings.NewReader(string(resp)))
+
+		got := drain(s)
+		if len(got) != 2 {
+			t.Fatalf("legacyEOF=%v: got %d entries, want 2: %+v", legacyEOF, len(got), got)
+		}
+		if got[0].Response.Summary != "PREPARED (1 params, 2 columns)" {
+			t.Errorf("legacyEOF=%v: prepare response = %q", legacyEOF, got[0].Response.Summary)
+		}
+		if got[1].Request.Query != "UPDATE t SET x=1" || got[1].Response.RowCount != 3 {
+			t.Errorf("legacyEOF=%v: following pair = %q -> %+v, want the UPDATE paired with its OK",
+				legacyEOF, got[1].Request.Query, got[1].Response)
+		}
+	}
+}

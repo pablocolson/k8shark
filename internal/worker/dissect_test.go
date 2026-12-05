@@ -289,12 +289,14 @@ func TestPostgresPairingEndToEnd(t *testing.T) {
 	// Execute: empty portal cstr + int32 maxRows(0).
 	req = append(req, pgMsg('E', []byte("\x00\x00\x00\x00\x00"))...)
 
-	// Responses: two DataRows + CommandComplete for the SELECT, then a
-	// CommandComplete for the UPDATE.
+	// Responses: two DataRows + CommandComplete for the SELECT and the
+	// ReadyForQuery ending its simple-query cycle, then a CommandComplete for
+	// the UPDATE.
 	var resp []byte
 	resp = append(resp, pgMsg('D', []byte{0, 1})...)
 	resp = append(resp, pgMsg('D', []byte{0, 1})...)
 	resp = append(resp, pgMsg('C', []byte("SELECT 2\x00"))...)
+	resp = append(resp, pgMsg('Z', []byte("I"))...)
 	resp = append(resp, pgMsg('C', []byte("UPDATE 3\x00"))...)
 
 	p.consumePostgres(rNet, rTr, strings.NewReader(string(req)), true)

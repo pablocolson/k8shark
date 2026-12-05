@@ -214,6 +214,7 @@ func TestConsumeTLSServerSidePostgres(t *testing.T) {
 	// AuthenticationOk ('R'), the unambiguous backend opener, then the result.
 	writeResp := append([]byte{}, pgMsg('R', []byte{0, 0, 0, 0})...)
 	writeResp = append(writeResp, pgMsg('C', []byte("SELECT 1\x00"))...)
+	writeResp = append(writeResp, pgMsg('Z', []byte("I"))...)
 
 	src.ch <- ebpf.TLSRecord{PID: 8, TID: 3, ConnID: 55, Direction: ebpf.TLSDirWrite, Data: writeResp}
 	src.ch <- ebpf.TLSRecord{PID: 8, TID: 3, ConnID: 55, Direction: ebpf.TLSDirRead, Data: readReq}
