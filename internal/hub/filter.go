@@ -1099,6 +1099,20 @@ func fieldGetter(field string) func(*api.Entry) string {
 			}
 			return ""
 		}
+	case "mysql.sqlstate":
+		return func(e *api.Entry) string {
+			if e.Response.MySQL != nil {
+				return e.Response.MySQL.SQLState
+			}
+			return ""
+		}
+	case "mysql.resultstate":
+		return func(e *api.Entry) string {
+			if e.Response.MySQL != nil {
+				return e.Response.MySQL.ResultState
+			}
+			return ""
+		}
 	case "mongo.collection":
 		return func(e *api.Entry) string {
 			if e.Request.Mongo != nil {

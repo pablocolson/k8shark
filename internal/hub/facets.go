@@ -144,6 +144,9 @@ var fieldCatalog = []FieldSpec{
 	// query/sql field; these add the protocol-specific extras.
 	{Name: "mysql.command", Type: FieldTypeEnum, Operators: opsEnum, TrackValues: true},
 	{Name: "mysql.error", Type: FieldTypeNumber, Operators: opsNumber, TrackValues: true},
+	{Name: "mysql.sqlstate", Type: FieldTypeString, Operators: opsString, TrackValues: true},
+	{Name: "mysql.resultState", Type: FieldTypeEnum, Operators: opsEnum, TrackValues: true,
+		EnumValues: []string{"complete", "partial", "error"}},
 	{Name: "mongo.collection", Type: FieldTypeString, Operators: opsString, TrackValues: true},
 	{Name: "mongo.command", Type: FieldTypeEnum, Operators: opsEnum, TrackValues: true},
 
@@ -316,7 +319,7 @@ var facetGates = []facetGate{
 	{func(e *api.Entry) bool { return e.Request.Postgres != nil }, []string{"postgres.statement", "postgres.portal"}},
 	{func(e *api.Entry) bool { return e.Response.Postgres != nil }, []string{"postgres.error", "postgres.txstatus"}},
 	{func(e *api.Entry) bool { return e.Request.MySQL != nil }, []string{"mysql.command"}},
-	{func(e *api.Entry) bool { return e.Response.MySQL != nil }, []string{"mysql.error"}},
+	{func(e *api.Entry) bool { return e.Response.MySQL != nil }, []string{"mysql.error", "mysql.sqlstate", "mysql.resultState"}},
 	{func(e *api.Entry) bool { return e.Request.Mongo != nil }, []string{"mongo.collection", "mongo.command"}},
 	{func(e *api.Entry) bool { return e.Request.Kafka != nil }, []string{"kafka.topic", "kafka.apikey", "kafka.groupId"}},
 	{func(e *api.Entry) bool { return e.Response.Kafka != nil }, []string{"kafka.errorCode"}},
