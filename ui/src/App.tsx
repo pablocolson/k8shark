@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { readRange, setRangeParams, type HistoricalRange } from "./query";
+import { effectiveFilter, incidentParams, readIncidentQuery, type HistoricalRange, type IncidentQuery } from "./query";
 import { RangeBar } from "./components/RangeBar";
 import { useHub } from "./useHub";
 import { StatsHeader } from "./components/StatsHeader";
@@ -23,38 +23,15 @@ function parseView(search: string): View {
   return v === "map" || v === "top" || v === "policies" ? v : "list";
 }
 
-const PROTO_CLAUSE_RE = /\bprotocol\s*==\s*"?([\w.-]+)"?/i;
-const STATUS_CLAUSE_RE = /\bstatus\s*==\s*"?([\w.-]+)"?/i;
-
-// Extracts the value a "<field> == x" clause (matched by re) pins the filter
-// to, wherever it appears in the expression (not just when it's the whole
-// filter) — shared by the protocol pills and the status chips.
-function activeFieldValue(filter: string, re: RegExp): string | null {
-  const m = filter.match(re);
-  return m ? m[1] : null;
-}
-
-// Toggles a "<field> == value" clause matched by re: adds it (joined with
-// "and") if absent, swaps the value if a different one is already pinned, or
-// removes it — plus one adjacent connective — if it's already the active
-// one. Preserves the rest of a compound filter instead of clobbering it.
-function toggleFieldFilter(filter: string, re: RegExp, field: string, value: string): string {
-  const m = re.exec(filter);
-  if (!m) {
-    const trimmed = filter.trim();
-    return trimmed ? `${trimmed} and ${field} == ${value}` : `${field} == ${value}`;
-  }
-  if (m[1].toLowerCase() !== value.toLowerCase()) {
-    return filter.slice(0, m.index) + `${field} == ${value}` + filter.slice(m.index + m[0].length);
-  }
-  const before = filter.slice(0, m.index).replace(/\s*\b(and|or)\s*$/i, "").trimEnd();
-  const after = filter.slice(m.index + m[0].length).replace(/^\s*\b(and|or)\s*/i, "").trimStart();
-  return before && after ? `${before} and ${after}` : before || after;
+function focusFilter() {
+  document.getElementById("filter-input")?.focus();
 }
 
 export function App() {
-  const [filter, setFilter] = useState(() => new URLSearchParams(location.search).get("filter") ?? "");
-  const [range, setRange] = useState(() => readRange(new URLSearchParams(location.search)));
+  const [query, setQuery] = useState(() => readIncidentQuery(new URLSearchParams(location.search)));
+  const { base, chips, range } = query;
+  const [previousQuery, setPreviousQuery] = useState<IncidentQuery | null>(null);
+  const filter = useMemo(() => effectiveFilter(base, chips), [base, chips]);
   const hub = useHub(filter, range);
   const { paused, setPaused } = hub;
   const [pendingEntry, setPendingEntry] = useState(() => new URLSearchParams(location.search).get("entry"));
@@ -71,9 +48,11 @@ export function App() {
   // it paused — a pause the user set manually (button, spacebar) before or
   // during selection is left alone.
   const autoPausedRef = useRef(false);
+  const detailTriggerRef = useRef<HTMLElement | null>(null);
 
   const selectEntry = useCallback(
     (e: Entry) => {
+      if (document.activeElement instanceof HTMLElement) detailTriggerRef.current = document.activeElement;
       if (!range && !paused) {
         autoPausedRef.current = true;
         setPaused(true);
@@ -92,6 +71,13 @@ export function App() {
       setPaused(false);
     }
   }, [setPaused]);
+
+  const closeDetail = useCallback(() => {
+    closeSelection();
+    const trigger = detailTriggerRef.current;
+    if (trigger?.isConnected && trigger !== document.body) trigger.focus();
+    else focusFilter();
+  }, [closeSelection]);
 
   // Any explicit pause/resume (button or spacebar) takes ownership away from
   // the auto-pause bookkeeping above, so closing the detail panel afterward
@@ -123,17 +109,21 @@ export function App() {
 
   const onApply = useCallback(
     (f: string) => {
-      setFilter(f);
+      setQuery((current) => ({ ...current, base: f }));
       closeSelection();
     },
     [closeSelection]
   );
 
-  const changeRange = useCallback((next: HistoricalRange | null) => {
+  const resetSelectionAndPause = useCallback(() => {
     closeSelection();
     setPaused(false);
-    setRange(next);
   }, [closeSelection, setPaused]);
+
+  const changeRange = useCallback((next: HistoricalRange | null) => {
+    resetSelectionAndPause();
+    setQuery((current) => ({ ...current, range: next }));
+  }, [resetSelectionAndPause]);
   const selectRange = useCallback((since: string, until: string) => changeRange({ since, until }), [changeRange]);
 
   // Resolve a ?entry=<id> permalink on first load. Not necessarily in the
@@ -158,29 +148,54 @@ export function App() {
   // Keep the URL in sync with filter/view/selection so the current view is
   // bookmarkable and shareable, without piling up history entries.
   useEffect(() => {
-    const params = setRangeParams(new URLSearchParams(), range);
-    if (filter) params.set("filter", filter);
+    const params = incidentParams(query);
     if (view !== "list") params.set("view", view);
     const id = selected?.id ?? pendingEntry;
     if (id) params.set("entry", id);
     const qs = params.toString();
     history.replaceState(null, "", qs ? `${location.pathname}?${qs}` : location.pathname);
-  }, [filter, range, view, selected, pendingEntry]);
+  }, [query, view, selected, pendingEntry]);
 
-  const activeProto = useMemo(() => activeFieldValue(filter, PROTO_CLAUSE_RE), [filter]);
-  const activeStatus = useMemo(() => activeFieldValue(filter, STATUS_CLAUSE_RE), [filter]);
+  const activeProto = chips.find((chip) => chip.kind === "protocol")?.value;
+  const activeStatus = chips.find((chip) => chip.kind === "status")?.value;
 
-  // Click a protocol pill / status chip to add/swap/remove its clause in the
-  // filter. Memoised (they only change when the filter does) so memo(StatsHeader)
-  // isn't defeated by a new closure on every live flush.
-  const onProtoClick = useCallback(
-    (proto: string) => onApply(toggleFieldFilter(filter, PROTO_CLAUSE_RE, "protocol", proto)),
-    [filter, onApply]
-  );
-  const onStatusClick = useCallback(
-    (status: string) => onApply(toggleFieldFilter(filter, STATUS_CLAUSE_RE, "status", status)),
-    [filter, onApply]
-  );
+  const toggleHeaderChip = useCallback((kind: "protocol" | "status", value: string) => {
+    setQuery((current) => {
+      const active = current.chips.find((chip) => chip.kind === kind);
+      const rest = current.chips.filter((chip) => chip.kind !== kind);
+      return { ...current, chips: active?.value === value ? rest : [...rest, { kind, value }] };
+    });
+    closeSelection();
+  }, [closeSelection]);
+  const onProtoClick = useCallback((value: string) => toggleHeaderChip("protocol", value), [toggleHeaderChip]);
+  const onStatusClick = useCallback((value: string) => toggleHeaderChip("status", value), [toggleHeaderChip]);
+
+  const removeChip = useCallback((index: number) => {
+    setQuery((current) => ({ ...current, chips: current.chips.filter((_, i) => i !== index) }));
+    closeSelection();
+    focusFilter();
+  }, [closeSelection]);
+
+  const clearFilter = useCallback(() => {
+    setQuery((current) => ({ ...current, base: "", chips: [] }));
+    closeSelection();
+    focusFilter();
+  }, [closeSelection]);
+
+  const openTrace = useCallback((clause: string) => {
+    setPreviousQuery((previous) => previous ?? query);
+    resetSelectionAndPause();
+    setQuery({ base: clause, chips: [], range: null });
+    focusFilter();
+  }, [resetSelectionAndPause, query]);
+
+  const restoreQuery = useCallback(() => {
+    if (!previousQuery) return;
+    resetSelectionAndPause();
+    setQuery(previousQuery);
+    setPreviousQuery(null);
+    focusFilter();
+  }, [resetSelectionAndPause, previousQuery]);
 
   // Global shortcuts: "/" focuses the filter (unless already typing
   // somewhere), space toggles pause (only when nothing specific has focus,
@@ -190,18 +205,18 @@ export function App() {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "/" && !isTypingTarget(e.target)) {
         e.preventDefault();
-        document.getElementById("filter-input")?.focus();
+        focusFilter();
       } else if (e.key === " " && !range && document.activeElement === document.body) {
         e.preventDefault();
         autoPausedRef.current = false;
         setPaused(!paused);
-      } else if (e.key === "Escape") {
-        closeSelection();
+      } else if (e.key === "Escape" && selected && !e.defaultPrevented) {
+        closeDetail();
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [paused, range, setPaused, closeSelection]);
+  }, [paused, range, setPaused, selected, closeDetail]);
 
   // Keep the selected entry object in sync with the freshest list reference.
   //
@@ -225,10 +240,13 @@ export function App() {
   // its node subcomponents on this identity.
   const applyClauseAndShowList = useCallback(
     (clause: string) => {
-      onApply(clause);
+      setQuery((current) => current.chips.some((chip) => chip.kind === "clause" && chip.value === clause)
+        ? current : { ...current, chips: [...current.chips, { kind: "clause", value: clause }] });
+      closeSelection();
       setView("list");
+      focusFilter();
     },
-    [onApply]
+    [closeSelection]
   );
 
   return (
@@ -244,7 +262,12 @@ export function App() {
         activeStatus={activeStatus}
       />
       <FilterBar
-        value={filter}
+        value={base}
+        effectiveFilter={filter}
+        chips={chips}
+        onRemoveChip={removeChip}
+        onClearFilter={clearFilter}
+        onRestoreQuery={previousQuery ? restoreQuery : undefined}
         onApply={onApply}
         paused={hub.paused}
         pausedCount={hub.pausedCount}
@@ -274,7 +297,7 @@ export function App() {
             onCompare={openCompare}
           />
           {selectedLive && (
-            <EntryDetail entry={selectedLive} onClose={closeSelection} onApply={onApply} />
+            <EntryDetail entry={selectedLive} onClose={closeDetail} onApply={applyClauseAndShowList} onOpenTrace={openTrace} />
           )}
           {showCompare && pinned.length === 2 && (
             <CompareView a={pinned[0]} b={pinned[1]} onClose={closeCompare} />

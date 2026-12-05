@@ -459,7 +459,7 @@ const MapNode = memo(function MapNode({
     ["errors", `${n.errIn} (${errPct}%)`],
   ];
   const tt = (ev: React.MouseEvent) => onShowTooltip(ev, n.label, rows);
-  const activate = () => onNodeClick?.(endpointClause(n));
+  const activate = () => onNodeClick?.(endpointClause({ ...n, namespace: n.ns }));
   // Mouse users get the rich hover tooltip; keyboard/AT users get the same
   // numbers folded into the accessible name instead, since a cursor-anchored
   // tooltip has no meaningful position on focus.

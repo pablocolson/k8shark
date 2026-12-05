@@ -5,7 +5,7 @@ import { useFields } from "../useFields";
 import { MAX_ENTRIES } from "../useHub";
 import { downloadFile, entriesToCSV, entriesToJSON } from "../export";
 import { entriesToPcap } from "../pcap";
-import type { HistoricalRange } from "../query";
+import { chipClause, type FilterChip, type HistoricalRange } from "../query";
 import type { Entry } from "../types";
 import { FilterSuggest, pickInsertion, useSuggestItems } from "./FilterSuggest";
 
@@ -49,6 +49,11 @@ function saveRecentFilter(filters: string[], f: string): string[] {
 
 interface Props {
   value: string;
+  effectiveFilter?: string;
+  chips?: FilterChip[];
+  onRemoveChip?: (index: number) => void;
+  onClearFilter?: () => void;
+  onRestoreQuery?: () => void;
   onApply: (f: string) => void;
   paused: boolean;
   pausedCount: number;
@@ -65,6 +70,11 @@ interface Props {
 
 export function FilterBar({
   value,
+  effectiveFilter = value,
+  chips = [],
+  onRemoveChip,
+  onClearFilter,
+  onRestoreQuery,
   onApply,
   paused,
   pausedCount,
@@ -272,8 +282,13 @@ export function FilterBar({
               onPick={handlePick}
             />
           ))}
-        {draft && (
-          <button type="button" className="icon-btn" title="clear filter" aria-label="clear filter" onClick={() => { setDraft(""); setOpen(false); onApply(""); }}>
+        {(draft || chips.length > 0) && (
+          <button type="button" className="icon-btn" title="clear filter" aria-label="clear filter" onClick={() => {
+            setDraft("");
+            setOpen(false);
+            if (onClearFilter) onClearFilter();
+            else onApply("");
+          }}>
             ✕
           </button>
         )}
@@ -281,6 +296,21 @@ export function FilterBar({
           Apply
         </button>
       </form>
+
+      {(chips.length > 0 || onRestoreQuery) && (
+        <div className="drilldown-chips" role="group" aria-label="Scope filters">
+          {chips.map((chip, index) => {
+            const clause = chipClause(chip);
+            return (
+              <button type="button" className="chip mono" key={`${chip.kind}:${chip.value}:${index}`}
+                onClick={() => onRemoveChip?.(index)} aria-label={`Remove filter ${clause}`}>
+                {clause} <span aria-hidden="true">×</span>
+              </button>
+            );
+          })}
+          {onRestoreQuery && <button type="button" className="toggle" onClick={onRestoreQuery}>Restore previous scope</button>}
+        </div>
+      )}
 
       {filterError && (
         <div className="filter-error" role="alert">
@@ -318,7 +348,7 @@ export function FilterBar({
             Policies
           </button>
         </div>
-        <ExportMenu entries={entries} filter={value} historicalRange={historicalRange} />
+        <ExportMenu entries={entries} filter={effectiveFilter} historicalRange={historicalRange} />
       </div>
 
       <div className="examples">

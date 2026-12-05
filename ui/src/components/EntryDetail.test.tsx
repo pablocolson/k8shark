@@ -10,8 +10,8 @@ const httpEntry: Entry = {
   timestamp: "2026-01-01T00:00:00.000Z",
   elapsedMs: 42,
   node: "node-1",
-  src: { ip: "10.0.0.1", port: 1234, name: "frontend" },
-  dst: { ip: "10.0.0.2", port: 8080, name: "backend" },
+  src: { ip: "10.0.0.1", port: 1234, name: "frontend", namespace: "shop" },
+  dst: { ip: "10.0.0.2", port: 8080, name: "backend", namespace: "orders" },
   request: {
     summary: "POST /api/cart",
     method: "POST",
@@ -57,21 +57,21 @@ describe("EntryDetail", () => {
     const onApply = vi.fn();
     render(<EntryDetail entry={httpEntry} onClose={vi.fn()} onApply={onApply} />);
 
-    await user.click(screen.getByRole("button", { name: /filter on this source/i }));
-    expect(onApply).toHaveBeenLastCalledWith('dst.name == "frontend" or src.name == "frontend"');
+    await user.click(screen.getByRole("button", { name: /filter to source/i }));
+    expect(onApply).toHaveBeenLastCalledWith('src.name == "frontend" and src.namespace == "shop"');
 
-    await user.click(screen.getByRole("button", { name: /filter on this destination/i }));
-    expect(onApply).toHaveBeenLastCalledWith('dst.name == "backend" or src.name == "backend"');
+    await user.click(screen.getByRole("button", { name: /filter to destination/i }));
+    expect(onApply).toHaveBeenLastCalledWith('dst.name == "backend" and dst.namespace == "orders"');
 
-    await user.click(screen.getByRole("button", { name: /follow this conversation/i }));
-    expect(onApply).toHaveBeenLastCalledWith('src.name == "frontend" and dst.name == "backend"');
+    await user.click(screen.getByRole("button", { name: /follow this pair/i }));
+    expect(onApply).toHaveBeenLastCalledWith('src.name == "frontend" and src.namespace == "shop" and dst.name == "backend" and dst.namespace == "orders"');
   });
 
-  it("has no endpoint filter buttons and a disabled follow-conversation arrow without onApply", () => {
+  it("hides flow filters without onApply", () => {
     render(<EntryDetail entry={httpEntry} onClose={vi.fn()} />);
-    expect(screen.queryByRole("button", { name: /filter on this source/i })).not.toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: /filter on this destination/i })).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /follow this conversation/i })).toBeDisabled();
+    expect(screen.queryByRole("button", { name: /filter to source/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /filter to destination/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /follow this pair/i })).not.toBeInTheDocument();
   });
 
   it("switches tabs on click and via ArrowRight keyboard navigation", async () => {

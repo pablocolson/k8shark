@@ -1,6 +1,6 @@
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
-import { readRange, setRangeParams } from "./query";
+import { effectiveFilter, incidentParams, readIncidentQuery, readRange, setRangeParams } from "./query";
 import { useHub } from "./useHub";
 
 const range = { since: "2026-01-01T10:00:00.000Z", until: "2026-01-01T10:05:00.000Z" };
@@ -44,4 +44,17 @@ it("uses the same range for filter changes and pagination and discards a superse
   expect(calls.map((q) => readRange(q))).toEqual([range, range, range]);
   expect(calls[2].get("filter")).toBe("protocol == dns");
   expect(calls[2].get("before_seq")).toBe("11");
+});
+
+it("round-trips drill-downs and intersects them with the whole typed disjunction", () => {
+  const scope = readIncidentQuery(new URLSearchParams([
+    ["filter", "A or B"],
+    ["chip", 'dst.name == "backend" or src.name == "backend"'],
+    ["status", "error"],
+  ]));
+  expect(readIncidentQuery(incidentParams(scope))).toEqual(scope);
+  expect(effectiveFilter(scope.base, scope.chips)).toBe(
+    '(A or B) and (dst.name == "backend" or src.name == "backend") and (status == "error")'
+  );
+  expect(effectiveFilter(scope.base, scope.chips.slice(1))).toBe('(A or B) and (status == "error")');
 });
