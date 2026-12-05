@@ -1,0 +1,33 @@
+{{- if and .Values.isolation.enabled .Values.isolation.alerts.enabled }}
+{{- if not (.Capabilities.APIVersions.Has "monitoring.coreos.com/v1/PrometheusRule") }}
+{{- fail "isolation.alerts.enabled is true but this cluster has no monitoring.coreos.com/v1 PrometheusRule CRD. Install prometheus-operator or disable isolation.alerts." }}
+{{- end }}
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: k8shark-namespace-isolation
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "k8shark.labels" . | nindent 4 }}
+    {{- with .Values.isolation.alerts.additionalLabels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  groups:
+    - name: k8shark.namespace-isolation
+      rules:
+        - alert: K8sharkUnexpectedNamespaceCrossing
+          expr: sum by (src_namespace, dst_namespace) (increase(k8shark_namespace_crossing_total{via="direct",expected="false"}[5m])) >= 2
+          for: 1m
+          labels:
+            severity: warning
+          annotations:
+            summary: 'Unexpected direct crossing {{ "{{ $labels.src_namespace }}" }} → {{ "{{ $labels.dst_namespace }}" }}'
+        - alert: K8sharkIngressHairpin
+          expr: sum by (src_namespace, dst_namespace) (increase(k8shark_namespace_crossing_total{via="ingress"}[5m])) >= 2
+          for: 1m
+          labels:
+            severity: warning
+          annotations:
+            summary: 'Possible ingress hairpin {{ "{{ $labels.src_namespace }}" }} → {{ "{{ $labels.dst_namespace }}" }}'
+{{- end }}

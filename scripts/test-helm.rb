@@ -77,3 +77,36 @@ json = chart("--set", "logFormat=json")
 end
 _, errors, status = render("--set", "logFormat=yaml")
 check(!status.success? && errors.include?("logFormat must be text or json"), "invalid log format should fail rendering")
+
+def isolation_rules(documents)
+  documents.find { |doc| doc["kind"] == "ClusterRole" }.fetch("rules").select do |rule|
+    (rule.fetch("resources") & %w[ingresses ingressroutes ingressroutetcps]).any?
+  end
+end
+
+check(isolation_rules(defaults).empty?, "default chart must not grant ingress RBAC")
+check(defaults.none? { |doc| doc["kind"] == "PrometheusRule" }, "default chart must not create PrometheusRule")
+check(pod(defaults, "k8shark-hub").fetch("containers").first.fetch("args").none? { |arg| arg.start_with?("--isolation", "--hubble-always-on") },
+      "namespace tracking and always-on Hubble must be opt-in")
+
+isolation = chart("--set", "isolation.enabled=true,cilium.hubble.enabled=true,cilium.hubble.alwaysOn=true,isolation.ingress.namespace=edge",
+                  "--set-string", "isolation.allowedNamespaces[0]=src:edge",
+                  "--set-string", "isolation.allowedPairs[0]=shop->platform")
+args = pod(isolation, "k8shark-hub").fetch("containers").first.fetch("args")
+%w[--isolation --hubble-always-on --isolation-ingress-namespace=edge --isolation-allowed-namespace=src:edge --isolation-allowed-pair=shop->platform].each do |arg|
+  check(args.include?(arg), "missing #{arg}")
+end
+rules = isolation_rules(isolation)
+check(rules.map { |r| r.fetch("resources") }.flatten.sort == %w[ingresses ingressroutes ingressroutetcps], "missing ingress RBAC")
+check(rules.all? { |r| r["verbs"] == %w[get list] }, "ingress RBAC must be read only")
+check(isolation.none? { |doc| doc["kind"] == "PrometheusRule" }, "alerts should be opt-in")
+check(isolation_rules(chart("--set", "isolation.enabled=true,isolation.ingress.hostsFromIngress=false,isolation.ingress.hostsFromIngressRoute=false")).empty?,
+      "disabled inventory sources must not grant RBAC")
+
+_, errors, status = render("--set", "isolation.enabled=true,isolation.alerts.enabled=true")
+check(!status.success? && errors.include?("PrometheusRule CRD"), "alerts require the PrometheusRule CRD")
+alerts = chart("--set", "isolation.enabled=true,isolation.alerts.enabled=true", "--api-versions", "monitoring.coreos.com/v1/PrometheusRule")
+prom_rules = alerts.find { |doc| doc["kind"] == "PrometheusRule" }.dig("spec", "groups", 0, "rules")
+check(prom_rules.map { |r| r["alert"] } == %w[K8sharkUnexpectedNamespaceCrossing K8sharkIngressHairpin], "missing isolation alerts")
+check(prom_rules.all? { |r| r["for"] == "1m" && r["expr"].include?("src_namespace, dst_namespace") && r["annotations"]["summary"].include?("{{ $labels.dst_namespace }}") },
+      "alerts must retain the namespaces and have a hold time")

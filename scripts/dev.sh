@@ -13,7 +13,7 @@ if [[ ! -d ui/dist ]]; then
 fi
 
 echo "starting hub on :$PORT (serving ui/dist) + demo worker"
-"$BIN" hub --serve-ui ui/dist --port "$PORT" &
+"$BIN" hub --serve-ui ui/dist --port "$PORT" --isolation --isolation-demo --isolation-allowed-namespace=dst:kube-system &
 HUB=$!
 sleep 1
 "$BIN" worker --hub "ws://localhost:$PORT/ws/worker" --node dev-node --node-ip 127.0.0.1 --demo --demo-rps 40 &

@@ -123,6 +123,16 @@ func genEntry(rnd *rand.Rand, node, nodeIP string, seq int64) *api.Entry {
 	for dst.name == src.name {
 		dst = demoServices[rnd.Intn(len(demoServices))]
 	}
+	kind := rnd.Intn(12)
+	hairpin := false
+	switch seq % 20 {
+	case 0:
+		src, dst, kind = demoServices[0], demoServices[5], 11
+	case 1:
+		src, dst, kind = demoServices[5], demoServices[1], 11
+	case 2:
+		src, dst, kind, hairpin = demoServices[0], service{ip: "192.0.2.10"}, 11, true
+	}
 	now := time.Now()
 	id := node + "-" + strconv.FormatInt(now.UnixNano(), 36) + "-" + strconv.FormatInt(seq, 36)
 	elapsed := int64(rnd.Intn(180) + 1)
@@ -136,7 +146,7 @@ func genEntry(rnd *rand.Rand, node, nodeIP string, seq int64) *api.Entry {
 		Source:    api.Endpoint{IP: src.ip, Port: 30000 + rnd.Intn(20000), Name: src.name, Namespace: src.ns},
 	}
 
-	switch rnd.Intn(12) {
+	switch kind {
 	case 0, 1: // DNS
 		q := dnsNames[rnd.Intn(len(dnsNames))]
 		e.Protocol = api.ProtocolDNS
@@ -267,6 +277,9 @@ func genEntry(rnd *rand.Rand, node, nodeIP string, seq int64) *api.Entry {
 			reqCT = "application/json"
 		}
 		host := dst.name + "." + dst.ns
+		if hairpin {
+			e.Destination.Port, host = 80, "auth.demo.example"
+		}
 		e.Request = api.Payload{
 			Method:      method,
 			Path:        path,

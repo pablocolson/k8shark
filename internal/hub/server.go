@@ -85,8 +85,9 @@ type Options struct {
 	CaptureIdleTimeout time.Duration
 	// Hubble, when Relay is set, streams Cilium policy verdicts from
 	// hubble-relay into the entry stream (see hubble.go).
-	Hubble HubbleOptions
-	AppSec AppSecOptions
+	Hubble    HubbleOptions
+	AppSec    AppSecOptions
+	Isolation IsolationOptions
 }
 
 // Server is the hub. Construct with New and start with Run.
@@ -145,8 +146,9 @@ type Server struct {
 	capture   *captureManager
 	// hubble streams Cilium policy verdicts (nil unless --hubble-relay);
 	// policies counts them per policy for /api/policies.
-	hubble   *hubbleClient
-	policies *policyStats
+	hubble    *hubbleClient
+	policies  *policyStats
+	isolation *isolation
 
 	uiDir string // optional: serve a built front from here (local dev)
 
@@ -292,12 +294,15 @@ func New(log *slog.Logger, opts Options) *Server {
 	}
 	s.lastViewer.Store(time.Now().UnixNano())
 	s.policies = newPolicyStats(s.resolver)
+	s.isolation = newIsolation(s.resolver, opts.Isolation)
 	if opts.Hubble.Relay != "" {
 		h, err := newHubbleClient(log, opts.Hubble)
 		if err != nil {
 			log.Error("hubble integration disabled", "err", err)
 		} else {
-			h.active = s.viewerActive
+			if !opts.Hubble.AlwaysOn {
+				h.active = s.viewerActive
+			}
 			h.onEntry = func(e *api.Entry) {
 				s.policies.observe(e.Policy, e.Timestamp)
 				s.ingest(e)
@@ -339,6 +344,7 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("/api/capture/session/stop", s.handleCaptureStop)
 	mux.HandleFunc("/api/policies", s.handlePolicies)
 	mux.HandleFunc("/api/appsec", s.handleAppSec)
+	mux.HandleFunc("GET /api/namespaces/flows", s.handleNamespaceFlows)
 	mux.HandleFunc("/api/fields", s.handleFields)
 	mux.HandleFunc("/api/fields/", s.handleFieldValues)
 	mux.HandleFunc("/metrics", s.handleMetrics)
@@ -387,8 +393,14 @@ func (s *Server) Run(ctx context.Context, addr string) error {
 		defer cancel()
 		go s.appSec.run(mirrorCtx)
 	}
+	if s.isolation != nil && s.isolation.cfg.Demo && !s.isolation.demo {
+		return fmt.Errorf("--isolation-demo is only supported outside Kubernetes")
+	}
 	go s.statsLoop(ctx)
 	go s.resolver.run(ctx)
+	if s.isolation != nil {
+		go s.isolation.run(ctx)
+	}
 	if s.capture != nil {
 		go s.captureLoop(ctx)
 	}
@@ -517,8 +529,12 @@ func (we *workerEntry) lastSeenTime() time.Time {
 // never take a different path from an unbatched one.
 func (s *Server) ingest(e *api.Entry) {
 	e.AppSec = nil // only the hub can annotate a verdict
-	s.resolver.enrich(e)
+	s.resolver.enrichEndpoints(e)
+	s.isolation.annotate(e)
 	raw := s.store.add(e)
+	if s.resolver.enabled() {
+		s.resolver.trackPending(e)
+	}
 	s.broadcast(e, raw)
 	s.exporter.export(raw) // nil-safe; no-op when export unconfigured
 	s.appSec.enqueue(e)
@@ -1758,6 +1774,9 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	metric("k8shark_hub_buffer_bytes_budget", "gauge", "Serialized JSON byte retention budget (not process RSS).", strconv.FormatInt(budget, 10))
 	metric("k8shark_hub_k8s_enrich_failures_total", "counter",
 		"Failed k8s enrichment refresh cycles (e.g. broken RBAC).", strconv.FormatInt(s.resolver.failures(), 10))
+	if s.isolation != nil {
+		s.isolation.writeMetrics(&b)
+	}
 
 	if len(st.ByProtocol) > 0 {
 		fmt.Fprintf(&b, "# HELP k8shark_hub_entries_by_protocol_total Entries ingested, by protocol.\n")
