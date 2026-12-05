@@ -328,8 +328,18 @@ func TestAppSecLateVerdict(t *testing.T) {
 			t.Errorf("missing metric %q", want)
 		}
 	}
-	if status := appSecAPI(t, s, "/api/appsec"); !strings.Contains(status, `"enabled":true`) || !strings.Contains(status, appsec.URL) {
+	status := appSecAPI(t, s, "/api/appsec")
+	if !strings.Contains(status, `"enabled":true`) || !strings.Contains(status, appsec.URL) {
 		t.Fatalf("unexpected AppSec status: %s", status)
+	}
+	for _, want := range []string{`"mirrored":1`, `"ban":1`, `"filter":"protocol == http"`} {
+		if !strings.Contains(status, want) {
+			t.Errorf("AppSec status %s lacks %s", status, want)
+		}
+	}
+	disabled := New(slog.Default(), Options{})
+	if got := appSecAPI(t, disabled, "/api/appsec"); strings.TrimSpace(got) != `{"enabled":false,"mirrored":0,"dropped":0}` {
+		t.Errorf("disabled AppSec status = %s", got)
 	}
 }
 

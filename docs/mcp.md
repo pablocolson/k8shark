@@ -83,6 +83,8 @@ generates one by default), pass it with `--hub-token` or the
 | `compare_http_examples` | A failing HTTP entry next to the nearest retained success on the same route (`GET /api/entry/{id}/comparison`). See below. |
 | `list_entries` | Filtered entries with newest or slowest ordering and cursor pagination. |
 | `get_entry` | One entry's summary, or captured headers, bodies and raw samples with `detail=full`. |
+| `get_namespace_flows` | Namespace crossings from `/api/namespaces/flows`: `via` (`direct`/`ingress`), expected or unexpected, signals, protocol and Cilium verdict counts, example IDs, coverage. `unexpected_only` keeps allow-list violations; `limit` (default 50, max 500) bounds edges (`truncated`). Returns `enabled: false` with a `reason` when isolation analysis (`--isolation`) is off. |
+| `get_appsec_status` | CrowdSec AppSec mirror (`/api/appsec`): enabled, endpoint, filter, mirrored/dropped counts, verdicts by action, errors by kind, last error. `enabled: false` with a `reason` when not configured. |
 | `get_workers` | Per-node capture status: ring drops, TLS capture, paused state. |
 | `get_capture_status` | Whether anything is being captured now: `mode` (`continuous` when on-demand capture is disabled, else `on-demand` with session `state`, `expiresAt`, `idleTimeout`, desired/ready workers, `error`), a connected/capturing/paused worker rollup, `capturing`, and a `note`. Check before reading an empty result as "nothing happened". |
 | `list_filter_fields` | The IFL field catalog (call before writing non-trivial filters). |

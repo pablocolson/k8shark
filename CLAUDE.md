@@ -167,7 +167,9 @@ user-visible capability.
 - Tools: `get_stats`, `list_entries` (bounded JSON pages, `nextCursor`, `sort: newest|slowest`), `get_entry`
   (`detail: summary|full`), `get_traffic_summary` (ranked), `get_service_graph` (bounded, `totalEdges`),
   `diff_traffic` (hub-side, coverage-aware), `find_error_clusters` (hub-side, baseline), `find_policy_verdicts`
-  (Cilium drop evidence, coverage-aware), `compare_http_examples` (failure vs nearest success), `get_timeline`
+  (Cilium drop evidence, coverage-aware), `compare_http_examples` (failure vs nearest success),
+  `get_namespace_flows` (crossings, `unexpected_only`, bounded edges, explicit `enabled=false`), `get_appsec_status`
+  (mirror counters by action/error kind; `/api/appsec` gained additive `filter`/`mirrored`/`dropped`/`verdicts`/`errors`), `get_timeline`
   (auto-coarsened buckets), `get_workers`, `get_capture_status` (continuous vs on-demand session state + worker
   capturing/paused rollup, so "no traffic" is distinguishable from "capture off"), `list_filter_fields`, `list_namespaces`, `list_workloads`, gated
   `start_pcap`/`export_pcap` (`--allow-capture`, single rolling `latest.pcap`).

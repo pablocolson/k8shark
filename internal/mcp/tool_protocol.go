@@ -127,6 +127,11 @@ func toolOutputSchema(tool string) map[string]any {
 		add("failure", "object")
 		add("matchedOn", "array")
 		add("coverage", "object")
+	case "get_namespace_flows":
+		add("enabled", "boolean")
+		add("edges", "array")
+	case "get_appsec_status":
+		add("enabled", "boolean")
 	case "get_workers", "list_filter_fields":
 		add(outputWrapper(tool), "array")
 	case "start_pcap":

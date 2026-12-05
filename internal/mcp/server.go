@@ -595,6 +595,31 @@ func (s *Server) registerTools() {
 			handler: s.handleCompareHTTPExamples,
 		},
 		{
+			name: "get_namespace_flows",
+			description: "Namespace-to-namespace crossings classified by the hub: per edge via (direct|ingress), " +
+				"expected or unexpected against the allow-list, evidence signals, protocol counts, Cilium " +
+				"forwarded/dropped/audit counts and example IDs, unexpected edges first, plus coverage. " +
+				"Says enabled=false when isolation analysis is off.",
+			inputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"filter":          map[string]any{"type": "string", "description": filterDesc},
+					"since":           sinceProp,
+					"until":           untilProp,
+					"unexpected_only": map[string]any{"type": "boolean", "description": "Only crossings outside the allow-list."},
+					"limit":           map[string]any{"type": "integer", "description": "Maximum edges (default 50, clamped to 1..500)."},
+				},
+			},
+			handler: s.handleGetNamespaceFlows,
+		},
+		{
+			name: "get_appsec_status",
+			description: "CrowdSec AppSec mirror status: enabled, endpoint, filter, mirrored/dropped counts, verdicts by " +
+				"action, errors by kind and last error. Verdicts are detection-only; filter entries with appsec.action.",
+			inputSchema: noArgs(),
+			handler:     s.handleGetAppSecStatus,
+		},
+		{
 			name: "get_timeline",
 			description: "Bucket matching traffic into a fixed-step time series (entries, errors, warnings per bucket, " +
 				"zero-filled). The hub increases the bucket width for long ranges and reports the effective bucketSeconds.",

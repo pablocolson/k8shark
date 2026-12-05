@@ -18,9 +18,9 @@ func TestFindPolicyVerdicts(t *testing.T) {
 		wantInText string
 	}{
 		{name: "relays arguments", hubStatus: 200,
-			args:      map[string]any{"entry_id": "e1", "filter": "protocol == cilium", "since": "10m", "until": "1m", "verdict": "DROPPED", "limit": 500},
-			hubBody:   `{"hubble":{"enabled":true},"coverage":{"result":"matched"},"matches":[{"id":"v1","decidedBy":"default-deny"}],"truncated":false}`,
-			wantQuery: map[string]string{"entryId": "e1", "filter": "protocol == cilium", "since": "10m", "until": "1m", "verdict": "DROPPED", "limit": "200"},
+			args:       map[string]any{"entry_id": "e1", "filter": "protocol == cilium", "since": "10m", "until": "1m", "verdict": "DROPPED", "limit": 500},
+			hubBody:    `{"hubble":{"enabled":true},"coverage":{"result":"matched"},"matches":[{"id":"v1","decidedBy":"default-deny"}],"truncated":false}`,
+			wantQuery:  map[string]string{"entryId": "e1", "filter": "protocol == cilium", "since": "10m", "until": "1m", "verdict": "DROPPED", "limit": "200"},
 			wantInText: `"decidedBy": "default-deny"`},
 		{name: "coverage unknown passes through", hubStatus: 200, args: map[string]any{},
 			hubBody:    `{"hubble":{"enabled":false},"coverage":{"result":"coverage_unknown","reason":"Hubble integration is disabled"},"matches":[],"truncated":false}`,
