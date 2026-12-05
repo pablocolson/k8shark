@@ -2,10 +2,12 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { effectiveFilter, incidentParams, readIncidentQuery, type HistoricalRange, type IncidentQuery } from "./query";
 import { RangeBar } from "./components/RangeBar";
 import { useHub } from "./useHub";
+import { useCaptureSession } from "./useCaptureSession";
 import { StatsHeader } from "./components/StatsHeader";
 import { FilterBar } from "./components/FilterBar";
 import { Timeline } from "./components/Timeline";
 import { TrafficTable } from "./components/TrafficTable";
+import { TrafficEmptyState } from "./components/TrafficEmptyState";
 import { EntryDetail } from "./components/EntryDetail";
 import { ServiceMap } from "./components/ServiceMap";
 import { TopView } from "./components/TopView";
@@ -36,6 +38,7 @@ export function App() {
   const [slowest, setSlowest] = useState(() => new URLSearchParams(location.search).get("sort") === "elapsedMs");
   const ranked = view === "list" && slowest;
   const hub = useHub(filter, range, ranked);
+  const capture = useCaptureSession();
   const { paused, setPaused } = hub;
   const [pendingEntry, setPendingEntry] = useState(() => new URLSearchParams(location.search).get("entry"));
   const [selected, setSelected] = useState<Entry | null>(null);
@@ -270,6 +273,22 @@ export function App() {
     focusFilter();
   }, [closeSelection]);
 
+  const emptyState = hub.entries.length === 0 && (
+    <TrafficEmptyState
+      requestError={hub.requestError}
+      retry={hub.refreshSnapshot}
+      loading={hub.loadingRange}
+      session={capture.session}
+      startCapture={() => { if (capture.session) void capture.start(capture.session.defaultDuration); }}
+      filter={filter}
+      filterError={hub.filterError}
+      clearFilter={clearFilter}
+      fixedRange={!!range}
+      connected={hub.connected}
+      paused={hub.paused}
+    />
+  );
+
   return (
     <div className="app">
       <KonamiShark />
@@ -277,6 +296,7 @@ export function App() {
         stats={hub.stats}
         statsHistory={hub.statsHistory}
         connected={hub.connected}
+        capture={capture}
         onProtoClick={onProtoClick}
         activeProto={activeProto}
         onStatusClick={onStatusClick}
@@ -319,6 +339,8 @@ export function App() {
             onCompare={openCompare}
             onReturnToRecent={ranked ? returnToRecent : undefined}
             onRefreshRanking={ranked ? hub.refreshSnapshot : undefined}
+            emptyState={emptyState}
+            olderError={hub.olderError}
           />
           {selectedLive && (
             <EntryDetail entry={selectedLive} onClose={closeDetail} onApply={applyClauseAndShowList} onOpenTrace={openTrace} />
@@ -329,7 +351,9 @@ export function App() {
         </div>
       ) : view === "map" ? (
         <div className="main">
-          <ServiceMap entries={hub.entries} fixedRange={!!range} onNodeClick={applyClauseAndShowList} />
+          {range && (hub.loadingRange || hub.requestError)
+            ? <div className="map-empty">{emptyState}</div>
+            : <ServiceMap entries={hub.entries} fixedRange={!!range} onNodeClick={applyClauseAndShowList} />}
         </div>
       ) : view === "policies" ? (
         <div className="main">

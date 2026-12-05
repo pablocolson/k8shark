@@ -631,3 +631,20 @@ table.kv.rec .kv-k { width: 68px; color: var(--accent); }
   padding: 0;
   cursor: pointer;
 }
+
+.traffic-empty {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.older-error {
+  margin-right: 8px;
+  color: var(--warn);
+}
+
+.top-stale {
+  color: var(--warn);
+}

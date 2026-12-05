@@ -1,5 +1,5 @@
 import { describe, expect, it, vi, afterEach } from "vitest";
-import { render, waitFor, fireEvent, screen } from "@testing-library/react";
+import { act, render, waitFor, fireEvent, screen } from "@testing-library/react";
 import { TopView } from "./TopView";
 import type { GroupSummary } from "../types";
 
@@ -26,7 +26,10 @@ function stubSummary(groups: GroupSummary[]) {
   );
 }
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
 
 describe("TopView", () => {
   it("renders one row per group from /api/summary", async () => {
@@ -113,4 +116,36 @@ it("requests server ranking, directions, a time range and a sample minimum", asy
   expect(lastQuery().get("groupBy")).toBe("src.workload");
   fireEvent.click(screen.getByRole("button", { name: /^Errors/ }));
   expect(lastQuery().get("sort")).toBe("errors");
+});
+
+it("keeps the previous groups visible with an age and stale indicator after a failed poll", async () => {
+  vi.useFakeTimers();
+  const rows = [group("checkout", 7)];
+  const success = () => Response.json({ total: 7, totalGroups: 1, groups: rows });
+  const summary = vi.fn()
+    .mockResolvedValueOnce(success())
+    .mockResolvedValueOnce(new Response(null, { status: 503 }))
+    .mockResolvedValueOnce(success());
+  vi.stubGlobal("fetch", summary);
+  await act(async () => { render(<TopView filter="" onApply={vi.fn()} />); });
+  expect(screen.getByText("Updated 0s ago")).toBeInTheDocument();
+
+  await act(async () => vi.advanceTimersByTimeAsync(5000));
+  expect(screen.getByText("checkout")).toBeInTheDocument();
+  expect(screen.getByText("Updated 5s ago")).toBeInTheDocument();
+  expect(screen.getByText(/stale/)).toBeInTheDocument();
+
+  await act(async () => vi.advanceTimersByTimeAsync(5000));
+  expect(screen.queryByText(/stale/)).not.toBeInTheDocument();
+  expect(screen.getByText("Updated 0s ago")).toBeInTheDocument();
+});
+
+it("offers a retry if Top has never loaded", async () => {
+  vi.stubGlobal("fetch", vi.fn()
+    .mockResolvedValueOnce(new Response(null, { status: 503 }))
+    .mockResolvedValueOnce(Response.json({ total: 7, totalGroups: 1, groups: [group("checkout", 7)] })));
+  render(<TopView filter="" onApply={vi.fn()} />);
+  expect(await screen.findByRole("alert")).toHaveTextContent("Request failed");
+  fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+  expect(await screen.findByText("checkout")).toBeInTheDocument();
 });

@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import type { HistoricalRange } from "../query";
 import type { GroupSummary } from "../types";
 import { useSummary, type SummaryGroupBy, type SummaryOrder, type SummarySort } from "../useSummary";
@@ -38,7 +38,15 @@ export function TopView({
   const [sampleInput, setSampleInput] = useState("");
   const defaultMin = sort === "count" || sort === "errors" ? 1 : 5;
   const minCount = Math.max(1, Math.trunc(Number(sampleInput || defaultMin)));
-  const summary = useSummary(filter, groupBy, range, sort, order, minCount);
+  const { result, retry } = useSummary(filter, groupBy, range, sort, order, minCount);
+  const summary = result?.data;
+  const updatedAt = result?.updatedAt;
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    if (updatedAt == null) return;
+    const id = setInterval(() => setNow(Date.now()), 1_000);
+    return () => clearInterval(id);
+  }, [updatedAt]);
   const groups = summary?.groups ?? EMPTY_GROUPS;
   const rankedByHub = summary?.totalGroups !== undefined;
 
@@ -78,6 +86,12 @@ export function TopView({
           {rows.length}{summary?.truncated ? ` of ${summary.totalGroups}` : ""} groups · {summary?.total ?? 0} entries
           {summary && !rankedByHub && groups.length > 0 ? ` · ranked among the busiest ${groups.length}` : ""}
         </span>
+        {updatedAt != null && (
+          <span className="top-total">
+            Updated {Math.max(0, Math.floor((now - updatedAt) / 1_000))}s ago
+            <span className="top-stale" role="status">{result?.error ? " · stale" : ""}</span>
+          </span>
+        )}
       </div>
       <table className="top-table">
         <thead>
@@ -102,13 +116,18 @@ export function TopView({
           {rows.length === 0 ? (
             <tr>
               <td colSpan={COLUMNS.length + 1} className="top-empty">
-                {summary ? "No groups meet the current filter and sample minimum." : "Loading groups…"}
+                {result?.error && !summary ? (
+                  <div className="traffic-empty">
+                    <span role="alert">Request failed.</span>
+                    <button type="button" className="toggle" onClick={retry}>Retry</button>
+                  </div>
+                ) : summary ? "No groups meet the current filter and sample minimum." : "Loading groups…"}
               </td>
             </tr>
           ) : (
             rows.map((g) => {
               const errPct = g.count ? (g.errors / g.count) * 100 : 0;
-              const samples = <small className="top-samples" aria-label={`${g.count} samples`}>n={g.count}</small>;
+              const samples = <small className="top-samples" title={`${g.count} samples`}>n={g.count}</small>;
               return (
                 <tr key={g.key} className="top-row" onClick={() => onApply(groupClause(groupBy, g.key))}>
                   <td className="top-key"><button type="button" className="top-pivot">{g.key}</button></td>

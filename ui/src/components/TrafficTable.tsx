@@ -144,6 +144,8 @@ interface Props {
   onCompare: () => void;
   onReturnToRecent?: () => void;
   onRefreshRanking?: () => void;
+  emptyState?: ReactNode;
+  olderError?: string | null;
 }
 
 export const TrafficTable = memo(function TrafficTable({
@@ -158,6 +160,8 @@ export const TrafficTable = memo(function TrafficTable({
   onCompare,
   onReturnToRecent,
   onRefreshRanking,
+  emptyState,
+  olderError,
 }: Props) {
   const [visible, setVisible] = useState<Set<string>>(loadVisibleColumns);
   const [sort, setSort] = useState<SortState | null>(null);
@@ -446,7 +450,7 @@ export const TrafficTable = memo(function TrafficTable({
           <tbody>
             {entries.length === 0 && (
               <tr className="empty">
-                <td colSpan={colSpan}>Waiting for traffic… (workers stream matching entries here in real time)</td>
+                <td colSpan={colSpan}>{emptyState ?? "Waiting for traffic…"}</td>
               </tr>
             )}
             {paddingTop > 0 && (
@@ -479,9 +483,12 @@ export const TrafficTable = memo(function TrafficTable({
                   {noMoreHistory ? (
                     <span className="load-older-note">no more history</span>
                   ) : (
-                    <button type="button" className="chip" onClick={onLoadOlder} disabled={loadingOlder}>
-                      {loadingOlder ? "loading…" : "load older"}
-                    </button>
+                    <>
+                      {olderError && <span className="older-error" role="alert">Request failed. {olderError}</span>}
+                      <button type="button" className="chip" onClick={onLoadOlder} disabled={loadingOlder}>
+                        {loadingOlder ? "loading…" : olderError ? "Retry loading older" : "load older"}
+                      </button>
+                    </>
                   )}
                 </td>
               </tr>

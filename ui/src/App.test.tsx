@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { App } from "./App";
 import type { Entry } from "./types";
@@ -89,4 +89,79 @@ it("opens the slowest requests in List with the same window and filter", async (
   expect(sorted?.searchParams.get("order")).toBe("desc");
   for (const key of ["since", "until", "filter"]) expect(sorted?.searchParams.get(key)).toBe(params.get(key));
   expect(screen.queryByRole("button", { name: "load older" })).not.toBeInTheDocument();
+});
+
+const captureSession = {
+  enabled: true,
+  defaultDuration: "15m",
+  maxDuration: "1h",
+  desiredWorkers: 0,
+  readyWorkers: 0,
+};
+
+it("shows capture off in an empty live List and starts the managed session", async () => {
+  const request = vi.mocked(fetch);
+  request.mockImplementation((url) => {
+    if (url === "/api/capture/session") return Promise.resolve(Response.json({ ...captureSession, state: "stopped" }));
+    if (url === "/api/capture/session/start") return Promise.resolve(Response.json({ ...captureSession, state: "starting" }));
+    return Promise.resolve(new Response(null, { status: 404 }));
+  });
+  const { container } = render(<App />);
+  const table = within(container.querySelector(".table-wrap-outer")!);
+  expect(await table.findByText("Capture off")).toBeInTheDocument();
+  fireEvent.click(table.getByRole("button", { name: "Start capture" }));
+  expect(request).toHaveBeenCalledWith("/api/capture/session/start", expect.objectContaining({
+    method: "POST",
+    body: JSON.stringify({ duration: "15m" }),
+  }));
+});
+
+it("shows workers starting while a capture session waits for them", async () => {
+  vi.mocked(fetch).mockImplementation((url) => url === "/api/capture/session"
+    ? Promise.resolve(Response.json({ ...captureSession, state: "starting", desiredWorkers: 3 }))
+    : Promise.resolve(new Response(null, { status: 404 })));
+  render(<App />);
+  expect(await screen.findByText("Workers starting")).toBeInTheDocument();
+});
+
+it("offers to clear a filter with no matches while preserving the incident range", async () => {
+  history.replaceState(null, "", `?${new URLSearchParams({ ...range, filter: "no-such-request" })}`);
+  vi.mocked(fetch).mockImplementation((url) => {
+    if (url === "/api/capture/session") return Promise.resolve(Response.json({ ...captureSession, state: "stopped" }));
+    if (String(url).startsWith("/api/entries?")) return Promise.resolve(Response.json([]));
+    return Promise.resolve(new Response(null, { status: 404 }));
+  });
+  const { container } = render(<App />);
+  const table = within(container.querySelector(".table-wrap-outer")!);
+  expect(await table.findByText("No matches for this filter")).toBeInTheDocument();
+  fireEvent.click(table.getByRole("button", { name: "Clear filter" }));
+  expect(await table.findByText("No traffic in this time range")).toBeInTheDocument();
+  const params = new URLSearchParams(location.search);
+  expect(params.has("filter")).toBe(false);
+  expect(params.get("until")).toBe(range.until);
+});
+
+it("shows range and pagination failures as retryable states", async () => {
+  history.replaceState(null, "", `?${new URLSearchParams(range)}`);
+  let snapshots = 0;
+  let olderPages = 0;
+  vi.mocked(fetch).mockImplementation((url) => {
+    if (!String(url).startsWith("/api/entries?")) return Promise.resolve(new Response(null, { status: 404 }));
+    const query = new URL(String(url), location.origin).searchParams;
+    if (query.has("before")) {
+      olderPages++;
+      return Promise.resolve(olderPages === 1 ? new Response(null, { status: 503 }) : Response.json([]));
+    }
+    snapshots++;
+    return Promise.resolve(snapshots === 1 ? new Response(null, { status: 503 }) : Response.json([entry]));
+  });
+  render(<App />);
+  expect(await screen.findByRole("alert")).toHaveTextContent("Request failed");
+  fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+  expect(await screen.findByText("GET /cart")).toBeInTheDocument();
+
+  fireEvent.click(screen.getByRole("button", { name: "load older" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("Request failed");
+  fireEvent.click(screen.getByRole("button", { name: "Retry loading older" }));
+  expect(await screen.findByText("no more history")).toBeInTheDocument();
 });

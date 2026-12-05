@@ -43,6 +43,21 @@ export interface HubState {
   statsHistory: StatsPoint[];
   loadingRange: boolean;
   refreshSnapshot: () => void;
+  requestError: string | null;
+  olderError: string | null;
+}
+
+async function fetchEntries(query: URLSearchParams, signal: AbortSignal): Promise<Entry[]> {
+  const response = await fetch(`/api/entries?${query}`, { signal });
+  if (!response.ok) {
+    const message = response.status === 400 ? (await response.text()).trim() : "";
+    throw new Error(message || `Hub returned HTTP ${response.status}.`);
+  }
+  return (await response.json()) ?? [];
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : "Unable to load entries.";
 }
 
 // flushUpdater builds the setEntries updater one flush uses: prepend this
@@ -61,10 +76,11 @@ export function flushUpdater(batch: Entry[], cap: number): (prev: Entry[]) => En
 }
 
 // useHub owns the live connection: it streams entries, keeps a bounded rolling
-// buffer, tracks stats, and pushes filter changes to the server so filtering
-// happens hub-side (matching Kubeshark's model).
+// buffer, tracks stats, and loads fixed-range and ranked snapshots from REST.
 export function useHub(filter: string, range: HistoricalRange | null = null, ranked = false): HubState {
   const useSnapshot = !!range || ranked;
+  // Snapshot views still need live header stats. A match-none subscription
+  // keeps the WebSocket open without streaming entries into the REST results.
   const liveFilter = useSnapshot ? "protocol == http and protocol != http" : filter;
   const [entries, setEntries] = useState<Entry[]>([]);
   const [stats, setStats] = useState<Stats | null>(null);
@@ -83,6 +99,8 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
   const [statsHistory, setStatsHistory] = useState<StatsPoint[]>([]);
   const [loadingRange, setLoadingRange] = useState(false);
   const [snapshotRequest, setSnapshotRequest] = useState(0);
+  const [requestError, setRequestError] = useState<string | null>(null);
+  const [olderError, setOlderError] = useState<string | null>(null);
   const refreshSnapshot = useCallback(() => setSnapshotRequest((count) => count + 1), []);
   // The effective cap live flushes trim to. Starts at MAX_ENTRIES but is
   // raised by loadOlder() so a deliberate "load more history" click doesn't
@@ -236,7 +254,7 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
       .catch(() => {});
   }, []);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     connect(liveFilter);
     return () => {
       const ws = wsRef.current;
@@ -286,6 +304,8 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
     setFilterError(null);
     setNoMoreHistory(false);
     setLoadingOlder(false);
+    setRequestError(null);
+    setOlderError(null);
     capRef.current = MAX_ENTRIES;
     setLoadingRange(useSnapshot);
 
@@ -293,12 +313,13 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
       const q = trafficParams(filter, range, ranked
         ? { limit: "1000", sort: "elapsedMs", order: "desc" }
         : { limit: "1000" });
-      fetch(`/api/entries?${q}`, { signal: controller.signal })
-        .then((r) => (r.ok ? r.json() : []))
-        .then((snapshot: Entry[]) => {
-          if (!controller.signal.aborted) setEntries(snapshot ?? []);
+      fetchEntries(q, controller.signal)
+        .then((snapshot) => {
+          if (!controller.signal.aborted) setEntries(snapshot);
         })
-        .catch(() => {})
+        .catch((error: unknown) => {
+          if (!controller.signal.aborted) setRequestError(errorMessage(error));
+        })
         .finally(() => {
           if (!controller.signal.aborted) setLoadingRange(false);
         });
@@ -312,6 +333,8 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
     restRef.current = new AbortController();
     setLoadingOlder(false);
     setLoadingRange(false);
+    setRequestError(null);
+    setOlderError(null);
     bufRef.current = [];
     setEntries([]);
     setTruncated(false);
@@ -338,22 +361,22 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
     const controller = restRef.current;
     if (ranked || !oldest || loadingOlder || !controller) return;
     setLoadingOlder(true);
+    setOlderError(null);
     const q = trafficParams(filter, range,
       oldest.seq ? { before_seq: String(oldest.seq), limit: "200" } : { before: oldest.id, limit: "200" }
     );
-    fetch(`/api/entries?${q}`, { signal: controller.signal })
-      .then((r) => (r.ok ? r.json() : []))
-      .then((older: Entry[] | null) => {
+    fetchEntries(q, controller.signal)
+      .then((older) => {
         if (controller.signal.aborted) return;
-        if (!older?.length) {
+        if (!older.length) {
           setNoMoreHistory(true);
           return;
         }
         capRef.current += older.length;
         setEntries((cur) => cur.concat(older));
       })
-      .catch(() => {
-        // Transient fetch failure — the button just stays clickable to retry.
+      .catch((error: unknown) => {
+        if (!controller.signal.aborted) setOlderError(errorMessage(error));
       })
       .finally(() => {
         if (!controller.signal.aborted) setLoadingOlder(false);
@@ -378,6 +401,8 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
     statsHistory,
     loadingRange,
     refreshSnapshot,
+    requestError,
+    olderError,
   };
 }
 

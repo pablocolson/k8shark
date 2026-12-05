@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { trafficParams, type HistoricalRange } from "./query";
 import type { GroupSummary } from "./types";
 
@@ -16,6 +16,13 @@ interface SummaryResponse {
   truncated?: boolean;
 }
 
+interface SummaryResult {
+  url: string;
+  data: SummaryResponse | null;
+  updatedAt: number | null;
+  error: boolean;
+}
+
 export function useSummary(
   filter: string,
   groupBy: SummaryGroupBy,
@@ -23,10 +30,12 @@ export function useSummary(
   sort: SummarySort,
   order: SummaryOrder,
   minCount: number
-): SummaryResponse | null {
+) {
   const params = trafficParams(filter, range, { groupBy, sort, order, minCount: String(minCount) });
   const url = `/api/summary?${params}`;
-  const [result, setResult] = useState<{ url: string; data: SummaryResponse } | null>(null);
+  const [result, setResult] = useState<SummaryResult | null>(null);
+  const [attempt, setAttempt] = useState(0);
+  const retry = useCallback(() => setAttempt((previous) => previous + 1), []);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -36,11 +45,14 @@ export function useSummary(
       pending = true;
       try {
         const response = await fetch(url, { signal: controller.signal });
-        if (!response.ok) return;
+        if (!response.ok) throw new Error(`Hub returned HTTP ${response.status}.`);
         const data: SummaryResponse = await response.json();
-        if (!controller.signal.aborted) setResult({ url, data });
+        if (!controller.signal.aborted) setResult({ url, data, updatedAt: Date.now(), error: false });
       } catch {
-        // Keep the last response for this query on a transient error.
+        if (controller.signal.aborted) return;
+        setResult((previous) => previous?.url === url
+          ? { ...previous, error: true }
+          : { url, data: null, updatedAt: null, error: true });
       } finally {
         pending = false;
       }
@@ -51,7 +63,7 @@ export function useSummary(
       controller.abort();
       clearInterval(id);
     };
-  }, [url]);
+  }, [url, attempt]);
 
-  return result?.url === url ? result.data : null;
+  return { result: result?.url === url ? result : null, retry };
 }
