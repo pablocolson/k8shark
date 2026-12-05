@@ -167,6 +167,7 @@ spec:
             - --capture-daemonset=k8shark-worker
             - --capture-default-duration={{ .Values.capture.onDemand.defaultDuration }}
             - --capture-max-duration={{ .Values.capture.onDemand.maxDuration }}
+            - --capture-idle-timeout={{ .Values.capture.onDemand.idleTimeout }}
             {{- end }}
             {{- if .Values.hub.bufferSize }}
             - --buffer={{ .Values.hub.bufferSize }}

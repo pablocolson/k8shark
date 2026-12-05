@@ -179,6 +179,12 @@ capture:
     enabled: true
     defaultDuration: 15m
     maxDuration: 1h
+    # idleTimeout stops a running session early once nobody has had the
+    # dashboard open (or called the API/MCP) for this long, so worker pods
+    # don't keep running on every node for a session nobody watches.
+    # While capture is stopped the hub also pauses its k8s enrichment
+    # re-list. "0s" keeps sessions running until they expire.
+    idleTimeout: 10m
 
 worker:
   # demo: generate synthetic traffic instead of capturing real packets.

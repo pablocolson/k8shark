@@ -11,6 +11,7 @@ export interface CaptureSession {
   error?: string;
   defaultDuration: string;
   maxDuration: string;
+  idleTimeout?: string;
 }
 
 // A 404 means an older/default hub, where the existing capture-pause control

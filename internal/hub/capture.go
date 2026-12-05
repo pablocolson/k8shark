@@ -35,6 +35,9 @@ type CaptureSession struct {
 	Error           string    `json:"error,omitempty"`
 	DefaultDuration string    `json:"defaultDuration,omitempty"`
 	MaxDuration     string    `json:"maxDuration,omitempty"`
+	// IdleTimeout is how long a session survives with nobody watching
+	// before the hub stops it ("" = only at expiry).
+	IdleTimeout string `json:"idleTimeout,omitempty"`
 }
 
 type captureManager struct {
@@ -46,6 +49,7 @@ type captureManager struct {
 	name            string
 	defaultDuration time.Duration
 	maxDuration     time.Duration
+	idleTimeout     time.Duration
 	logf            func(string, ...any)
 }
 
@@ -168,16 +172,17 @@ func (m *captureManager) stop(ctx context.Context) (CaptureSession, error) {
 	return m.describe(ds, time.Now()), nil
 }
 
-// reconcile enforces expiry after hub restart or a period of unavailability.
-func (m *captureManager) reconcile(ctx context.Context) {
+// reconcile enforces expiry after hub restart or a period of unavailability,
+// and returns the observed session (ok=false when it couldn't be read).
+func (m *captureManager) reconcile(ctx context.Context) (CaptureSession, bool) {
 	if !m.available() {
-		return
+		return CaptureSession{}, false
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	ds, err := m.get(ctx)
 	if err != nil {
-		return
+		return CaptureSession{}, false
 	}
 	now := time.Now()
 	s := m.describe(ds, now)
@@ -201,10 +206,14 @@ func (m *captureManager) reconcile(ctx context.Context) {
 			m.logf("capture session reconciliation failed: %v", err)
 		}
 	}
+	return s, true
 }
 
 func (m *captureManager) describe(ds daemonSet, now time.Time) CaptureSession {
 	s := CaptureSession{Enabled: true, DesiredWorkers: ds.Status.DesiredNumberScheduled, ReadyWorkers: ds.Status.NumberReady, DefaultDuration: m.defaultDuration.String(), MaxDuration: m.maxDuration.String()}
+	if m.idleTimeout > 0 {
+		s.IdleTimeout = m.idleTimeout.String()
+	}
 	a := ds.Metadata.Annotations
 	if raw := a[captureExpiryAnno]; raw != "" {
 		s.ExpiresAt, _ = time.Parse(time.RFC3339, raw)
