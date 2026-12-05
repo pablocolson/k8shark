@@ -139,6 +139,9 @@ var fieldCatalog = []FieldSpec{
 	{Name: "amqp.routingkey", Type: FieldTypeString, Operators: opsString, TrackValues: true},
 	{Name: "amqp.queue", Type: FieldTypeString, Operators: opsString, TrackValues: true},
 	{Name: "amqp.deliverytag", Type: FieldTypeNumber, Operators: opsNumber, TrackValues: false},
+	{Name: "amqp.channel", Type: FieldTypeNumber, Operators: opsNumber, TrackValues: false},
+	{Name: "amqp.requeue", Type: FieldTypeEnum, Operators: opsEnum, EnumValues: []string{"true", "false"}},
+	{Name: "amqp.redelivered", Type: FieldTypeEnum, Operators: opsEnum, EnumValues: []string{"true", "false"}},
 	// Basic content-header properties (DIS-9). correlation-id is per-message
 	// (unbounded cardinality), so it isn't value-tracked; reply-to is
 	// typically a small set of callback queues, so it is.

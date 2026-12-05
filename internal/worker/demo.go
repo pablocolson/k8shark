@@ -42,6 +42,7 @@ var amqpOps = []struct {
 	{"Basic", "Deliver", "DELIVER orders/new tag=42", "orders", "new", "", `{"order":4821}`, "success", 42, "req-4821", ""},
 	{"Queue", "Declare", "QUEUE.DECLARE payments", "", "", "payments", "", "success", 0, "", ""},
 	{"Basic", "Ack", "ACK tag=42", "", "", "", "", "success", 42, "", ""},
+	{"Basic", "Reject", "REJECT tag=42", "", "", "", "", "error", 42, "", ""},
 	{"Basic", "Return", "RETURN 312 orders/lost", "orders", "lost", "", "", "error", 0, "", ""},
 	{"Connection", "Close", "CONNECTION.CLOSE 320 CONNECTION_FORCED", "", "", "", "", "error", 0, "", ""},
 }
@@ -220,10 +221,29 @@ func genEntry(rnd *rand.Rand, node, nodeIP string, seq int64) *api.Entry {
 		op := amqpOps[rnd.Intn(len(amqpOps))]
 		e.Protocol = api.ProtocolAMQP
 		e.Destination = api.Endpoint{IP: "10.0.2.25", Port: 5672, Name: "rabbitmq", Namespace: "platform"}
+		detail := &api.AMQPDetail{Channel: new(uint16(1))}
+		switch op.method {
+		case "Deliver":
+			detail.Redelivered = new(true)
+			e.Source, e.Destination = e.Destination, e.Source
+		case "Ack":
+			detail.Multiple = new(true)
+		case "Reject":
+			detail.Requeue = new(false)
+		case "Return":
+			e.Source, e.Destination = e.Destination, e.Source
+		case "Close":
+			detail.Channel = new(uint16(0))
+			e.Source, e.Destination = e.Destination, e.Source
+		}
+		if op.tag != 0 {
+			detail.DeliveryTag = strconv.FormatUint(op.tag, 10)
+		}
 		e.Request = api.Payload{
 			Class: op.class, Method: op.method,
 			Exchange: op.exchange, RoutingKey: op.rk, Queue: op.queue, DeliveryTag: op.tag,
 			CorrelationID: op.corrID, ReplyTo: op.replyTo,
+			AMQP:    detail,
 			Summary: op.summary,
 		}
 		if op.body != "" {
@@ -233,6 +253,7 @@ func genEntry(rnd *rand.Rand, node, nodeIP string, seq int64) *api.Entry {
 		}
 		e.Response = api.Payload{Summary: op.summary}
 		e.Status, e.StatusCode = op.status, 0
+		e.ElapsedMs = 0
 	default: // HTTP
 		method := httpMethods[rnd.Intn(len(httpMethods))]
 		path := httpPaths[rnd.Intn(len(httpPaths))]

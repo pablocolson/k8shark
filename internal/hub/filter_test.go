@@ -197,6 +197,7 @@ func TestCompileFilterAMQP(t *testing.T) {
 		Request: api.Payload{
 			Class: "Basic", Method: "Publish", Exchange: "orders", RoutingKey: "new",
 			Queue: "payments", DeliveryTag: 42, Summary: "PUBLISH orders/new",
+			AMQP: &api.AMQPDetail{Channel: new(uint16(7)), Redelivered: new(false)},
 		},
 	}
 	cases := []struct {
@@ -211,6 +212,8 @@ func TestCompileFilterAMQP(t *testing.T) {
 		{`amqp.deliverytag == 42`, true},
 		{`amqp.class == "Basic"`, true},
 		{`amqp.method == "Publish"`, true},
+		{`amqp.channel >= 7 and amqp.redelivered == false`, true},
+		{`amqp.requeue == false`, false}, // inapplicable isn't false
 		{`amqp.exchange == "other"`, false},
 		{"orders", true}, // full-text via exchange
 	}

@@ -68,11 +68,12 @@ type Payload struct {
 
 	// AMQP (RabbitMQ 0-9-1). The AMQP method name (e.g. "Publish") reuses the
 	// shared Method field above; Class (e.g. "Basic") is AMQP-only.
-	Exchange    string `json:"exchange,omitempty"`
-	RoutingKey  string `json:"routingKey,omitempty"`
-	Queue       string `json:"queue,omitempty"`
-	DeliveryTag uint64 `json:"deliveryTag,omitempty"`
-	Class       string `json:"class,omitempty"`
+	Exchange    string      `json:"exchange,omitempty"`
+	RoutingKey  string      `json:"routingKey,omitempty"`
+	Queue       string      `json:"queue,omitempty"`
+	DeliveryTag uint64      `json:"deliveryTag,omitempty"`
+	Class       string      `json:"class,omitempty"`
+	AMQP        *AMQPDetail `json:"amqp,omitempty"`
 	// Basic content-header properties (DIS-9). The content-type property
 	// reuses the shared ContentType field below.
 	CorrelationID string `json:"correlationId,omitempty"`
@@ -104,6 +105,15 @@ type Payload struct {
 	MySQL       *MySQLDetail `json:"mysql,omitempty"`
 	Mongo       *MongoDetail `json:"mongo,omitempty"`
 	Kafka       *KafkaDetail `json:"kafka,omitempty"`
+}
+
+// AMQPDetail describes the scope of a standalone AMQP method.
+type AMQPDetail struct {
+	Channel     *uint16 `json:"channel,omitempty"`
+	DeliveryTag string  `json:"deliveryTag,omitempty"` // exact uint64, including zero, for JSON clients
+	Multiple    *bool   `json:"multiple,omitempty"`
+	Requeue     *bool   `json:"requeue,omitempty"`
+	Redelivered *bool   `json:"redelivered,omitempty"`
 }
 
 // L4Info is connection-level L2/L3/L4 metadata, captured from the packet

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/binary"
+	"encoding/json"
 	"io"
 	"log/slog"
 	"math"
@@ -778,6 +779,66 @@ func amqpMethod(class, method uint16, args []byte) []byte {
 func amqpShortStrBytes(s string) []byte { return append([]byte{byte(len(s))}, s...) }
 
 const amqpHeader = "AMQP\x00\x00\x09\x01"
+
+func TestAMQPDeliveryAndAcknowledgmentScope(t *testing.T) {
+	tests := []struct {
+		method            string
+		fromClient        bool
+		channel           uint16
+		wire              []byte
+		tag               string
+		multiple, requeue string
+		redelivered       string
+	}{
+		{"Deliver", false, 5, []byte("\x01c\x00\x00\x00\x00\x00\x00\x00\x2a\x01\x00\x01r"), "42", "", "", "true"},
+		{"Ack", false, 6, []byte("\x00\x00\x00\x00\x00\x00\x00\x00\x01"), "0", "true", "", ""},
+		{"Nack", true, 7, []byte("\x00\x20\x00\x00\x00\x00\x00\x01\x02"), "9007199254740993", "false", "true", ""},
+		{"Reject", true, 8, []byte("\x00\x00\x00\x00\x00\x00\x00\x2b\x00"), "43", "", "false", ""},
+	}
+	methodIDs := []uint16{60, 80, 120, 90}
+	for i, tt := range tests {
+		t.Run(tt.method, func(t *testing.T) {
+			s := newSink("", "", "n", discardLogger())
+			p := newPipeline(s, "n", "1.2.3.4", discardLogger())
+			rNet, rTr, sNet, sTr := flows(40100, amqpPort)
+			wire := amqpFrame(amqpFrameMethod, tt.channel, amqpMethod(amqpClassBasic, methodIDs[i], tt.wire))
+			if tt.method == "Deliver" {
+				wire = append(wire, amqpFrame(amqpFrameHeader, tt.channel, []byte("\x00\x3c\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"))...)
+			}
+			src, dst := amqpPort, 40100
+			if tt.fromClient {
+				src, dst = dst, src
+				p.consumeStream(rNet, rTr, bytes.NewReader(wire))
+			} else {
+				p.consumeStream(sNet, sTr, bytes.NewReader(wire))
+			}
+			got := drain(s)
+			if len(got) != 1 {
+				t.Fatalf("got %d entries, want one standalone event", len(got))
+			}
+			e := got[0]
+			if e.Source.Port != src || e.Destination.Port != dst || e.ElapsedMs != 0 {
+				t.Errorf("event endpoints = %+v -> %+v, elapsed = %d; want ports %d -> %d and no latency", e.Source, e.Destination, e.ElapsedMs, src, dst)
+			}
+			b, err := json.Marshal(e.Request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var fields struct {
+				AMQP map[string]json.RawMessage `json:"amqp"`
+			}
+			if err := json.Unmarshal(b, &fields); err != nil {
+				t.Fatal(err)
+			}
+			if e.Request.Method != tt.method || string(fields.AMQP["channel"]) != strconv.Itoa(int(tt.channel)) ||
+				string(fields.AMQP["deliveryTag"]) != strconv.Quote(tt.tag) ||
+				string(fields.AMQP["multiple"]) != tt.multiple || string(fields.AMQP["requeue"]) != tt.requeue ||
+				string(fields.AMQP["redelivered"]) != tt.redelivered {
+				t.Errorf("unexpected wire fields: %s", b)
+			}
+		})
+	}
+}
 
 // Basic.Publish + content header + body -> one entry with exchange/rk/body.
 func TestAMQPBasicPublish(t *testing.T) {

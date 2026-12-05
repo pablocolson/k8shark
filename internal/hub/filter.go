@@ -641,6 +641,13 @@ func numericFieldGetter(field string) func(*api.Entry) (float64, bool) {
 		}
 	case "amqp.deliverytag", "deliverytag":
 		return func(e *api.Entry) (float64, bool) { return float64(e.Request.DeliveryTag), true }
+	case "amqp.channel":
+		return func(e *api.Entry) (float64, bool) {
+			if a := e.Request.AMQP; a != nil && a.Channel != nil {
+				return float64(*a.Channel), true
+			}
+			return 0, false
+		}
 	case "postgres.rowcount", "rowcount":
 		return func(e *api.Entry) (float64, bool) { return float64(e.Response.RowCount), true }
 	case "http.ttfbms":
@@ -989,6 +996,27 @@ func fieldGetter(field string) func(*api.Entry) string {
 		return func(e *api.Entry) string { return e.Request.Queue }
 	case "amqp.deliverytag", "deliverytag":
 		return func(e *api.Entry) string { return strconv.FormatUint(e.Request.DeliveryTag, 10) }
+	case "amqp.channel":
+		return func(e *api.Entry) string {
+			if a := e.Request.AMQP; a != nil && a.Channel != nil {
+				return strconv.Itoa(int(*a.Channel))
+			}
+			return ""
+		}
+	case "amqp.requeue":
+		return func(e *api.Entry) string {
+			if a := e.Request.AMQP; a != nil && a.Requeue != nil {
+				return strconv.FormatBool(*a.Requeue)
+			}
+			return ""
+		}
+	case "amqp.redelivered":
+		return func(e *api.Entry) string {
+			if a := e.Request.AMQP; a != nil && a.Redelivered != nil {
+				return strconv.FormatBool(*a.Redelivered)
+			}
+			return ""
+		}
 	case "amqp.correlationid", "amqp.correlation-id":
 		return func(e *api.Entry) string { return e.Request.CorrelationID }
 	case "amqp.replyto", "amqp.reply-to":

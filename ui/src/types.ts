@@ -160,6 +160,14 @@ export interface KafkaDetail {
   correlationId?: number;
 }
 
+export interface AMQPDetail {
+  channel?: number;
+  deliveryTag?: string;
+  multiple?: boolean;
+  requeue?: boolean;
+  redelivered?: boolean;
+}
+
 export interface Payload {
   summary?: string;
   headers?: Record<string, string>;
@@ -180,6 +188,7 @@ export interface Payload {
   queue?: string;
   deliveryTag?: number;
   class?: string;
+  amqp?: AMQPDetail;
   // WebSocket (post-101 frames)
   wsOpcode?: string;
   // L4 flows

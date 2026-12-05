@@ -125,7 +125,7 @@ export function EntryDetail({
 
       <div className="detail-meta">
         <Meta k="status" v={String(entry.statusCode || entry.status || "—")} />
-        <Meta k="latency" v={`${entry.elapsedMs} ms`} />
+        {entry.protocol !== "amqp" && <Meta k="latency" v={`${entry.elapsedMs} ms`} />}
         <Meta k="node" v={entry.node} sub={entry.nodeIp} />
         <Meta k="time" v={new Date(entry.timestamp).toLocaleString([], { hour12: false })} />
       </div>
@@ -264,11 +264,8 @@ function OverviewTab({ entry }: { entry: Entry }) {
     push(rows, "client id", rq.kafka?.clientId);
     push(rows, "error code", rs.kafka?.errorCode);
   } else if (proto === "amqp") {
-    push(rows, "class", rq.class);
-    push(rows, "method", rq.method);
-    push(rows, "exchange", rq.exchange);
-    push(rows, "routing key", rq.routingKey);
-    push(rows, "queue", rq.queue);
+    push(rows, "direction", `${entry.src.name || entry.src.ip} → ${entry.dst.name || entry.dst.ip}`);
+    amqpRows(rows, rq);
   } else if (proto === "ws") {
     push(rows, "opcode", rq.wsOpcode);
     push(rows, "preview", rq.body);
@@ -359,12 +356,7 @@ function MessageTab({
     push(rows, "authoritative", p.dns?.authoritative ? "yes" : undefined);
     push(rows, "recursion available", p.dns?.recursionAvailable ? "yes" : undefined);
   } else if (protocol === "amqp" && side === "request") {
-    push(rows, "class", p.class);
-    push(rows, "method", p.method);
-    push(rows, "exchange", p.exchange);
-    push(rows, "routing key", p.routingKey);
-    push(rows, "queue", p.queue);
-    push(rows, "delivery tag", p.deliveryTag);
+    amqpRows(rows, p);
   } else if (protocol === "ws" && side === "request") {
     push(rows, "opcode", p.wsOpcode);
     push(rows, "size", p.size ? `${p.size} B` : undefined);
@@ -560,6 +552,24 @@ function L4Tab({ l4 }: { l4: L4Info }) {
 // --- shared building blocks --------------------------------------------------
 
 type Row = [string, string];
+
+function amqpRows(rows: Row[], p: Payload) {
+  const a = p.amqp;
+  push(rows, "class", p.class);
+  push(rows, "method", p.method);
+  push(rows, "exchange", p.exchange);
+  push(rows, "routing key", p.routingKey);
+  push(rows, "queue", p.queue);
+  push(rows, "channel", a?.channel?.toString());
+  push(rows, "delivery tag", a?.deliveryTag ?? p.deliveryTag);
+  if (a?.multiple !== undefined || (p.method === "Reject" && a?.requeue !== undefined)) {
+    push(rows, "scope", a?.multiple
+      ? a.deliveryTag === "0" ? "all outstanding tags" : "all through this tag"
+      : "this tag only");
+  }
+  push(rows, "requeue", a?.requeue?.toString());
+  push(rows, "redelivered", a?.redelivered?.toString());
+}
 
 function push(rows: Row[], k: string, v: string | number | undefined) {
   if (v === undefined || v === null || v === "" || v === 0) return;
