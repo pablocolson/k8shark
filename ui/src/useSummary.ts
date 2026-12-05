@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { trafficParams, type HistoricalRange } from "./query";
 import type { GroupSummary } from "./types";
 
 const POLL_MS = 5_000;
@@ -20,7 +21,8 @@ interface SummaryResponse {
 // itself — same polling shape as useWorkers/useTimeline.
 export function useSummary(
   filter: string,
-  groupBy: SummaryGroupBy
+  groupBy: SummaryGroupBy,
+  range: HistoricalRange | null
 ): { groups: GroupSummary[]; total: number } {
   const [groups, setGroups] = useState<GroupSummary[]>([]);
   const [total, setTotal] = useState(0);
@@ -29,8 +31,7 @@ export function useSummary(
     let cancelled = false;
 
     const load = () => {
-      const q = new URLSearchParams({ groupBy });
-      if (filter) q.set("filter", filter);
+      const q = trafficParams(filter, range, { groupBy });
       fetch(`/api/summary?${q.toString()}`)
         .then((r) => (r.ok ? r.json() : null))
         .then((data: SummaryResponse | null) => {
@@ -49,7 +50,7 @@ export function useSummary(
       cancelled = true;
       clearInterval(id);
     };
-  }, [filter, groupBy]);
+  }, [filter, groupBy, range]);
 
   return { groups, total };
 }

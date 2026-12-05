@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { readRange, setRangeParams, type HistoricalRange } from "./query";
+import { RangeBar } from "./components/RangeBar";
 import { useHub } from "./useHub";
 import { StatsHeader } from "./components/StatsHeader";
 import { FilterBar } from "./components/FilterBar";
@@ -52,8 +54,10 @@ function toggleFieldFilter(filter: string, re: RegExp, field: string, value: str
 
 export function App() {
   const [filter, setFilter] = useState(() => new URLSearchParams(location.search).get("filter") ?? "");
-  const hub = useHub(filter);
+  const [range, setRange] = useState(() => readRange(new URLSearchParams(location.search)));
+  const hub = useHub(filter, range);
   const { paused, setPaused } = hub;
+  const [pendingEntry, setPendingEntry] = useState(() => new URLSearchParams(location.search).get("entry"));
   const [selected, setSelected] = useState<Entry | null>(null);
   const [view, setView] = useState<View>(() => parseView(location.search));
   const [pinned, setPinned] = useState<Entry[]>([]);
@@ -70,16 +74,18 @@ export function App() {
 
   const selectEntry = useCallback(
     (e: Entry) => {
-      if (!paused) {
+      if (!range && !paused) {
         autoPausedRef.current = true;
         setPaused(true);
       }
+      setPendingEntry(null);
       setSelected(e);
     },
-    [paused, setPaused]
+    [paused, range, setPaused]
   );
 
   const closeSelection = useCallback(() => {
+    setPendingEntry(null);
     setSelected(null);
     if (autoPausedRef.current) {
       autoPausedRef.current = false;
@@ -115,43 +121,51 @@ export function App() {
   const openCompare = useCallback(() => setShowCompare(true), []);
   const closeCompare = useCallback(() => setShowCompare(false), []);
 
-  const { applyFilter } = hub;
   const onApply = useCallback(
     (f: string) => {
       setFilter(f);
-      applyFilter(f);
       closeSelection();
     },
-    [applyFilter, closeSelection]
+    [closeSelection]
   );
+
+  const changeRange = useCallback((next: HistoricalRange | null) => {
+    closeSelection();
+    setPaused(false);
+    setRange(next);
+  }, [closeSelection, setPaused]);
+  const selectRange = useCallback((since: string, until: string) => changeRange({ since, until }), [changeRange]);
 
   // Resolve a ?entry=<id> permalink on first load. Not necessarily in the
   // live/replayed buffer yet (or ever, if it aged out) — fetch it directly.
   useEffect(() => {
-    const id = new URLSearchParams(location.search).get("entry");
-    if (!id) return;
-    fetch(`/api/entry/${encodeURIComponent(id)}`)
+    if (!pendingEntry) return;
+    const controller = new AbortController();
+    fetch(`/api/entry/${encodeURIComponent(pendingEntry)}`, { signal: controller.signal })
       .then((r) => (r.ok ? r.json() : null))
-      .then((e) => e && selectEntry(e))
-      .catch(() => {});
-    // selectEntry is intentionally omitted: this must run exactly once, at
-    // mount, against the URL as it was on page load. selectEntry's identity
-    // changes with hub.paused, so including it would re-run this on every
-    // later pause/resume — re-fetching the same permalink and, worse,
-    // re-triggering auto-pause each time the user manually resumes.
+      .then((e) => {
+        if (!controller.signal.aborted && e) selectEntry(e);
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!controller.signal.aborted) setPendingEntry(null);
+      });
+    return () => controller.abort();
+    // Only fetch when resolving the permalink; selecting can change pause state.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [pendingEntry]);
 
   // Keep the URL in sync with filter/view/selection so the current view is
   // bookmarkable and shareable, without piling up history entries.
   useEffect(() => {
-    const params = new URLSearchParams();
+    const params = setRangeParams(new URLSearchParams(), range);
     if (filter) params.set("filter", filter);
     if (view !== "list") params.set("view", view);
-    if (selected) params.set("entry", selected.id);
+    const id = selected?.id ?? pendingEntry;
+    if (id) params.set("entry", id);
     const qs = params.toString();
     history.replaceState(null, "", qs ? `${location.pathname}?${qs}` : location.pathname);
-  }, [filter, view, selected]);
+  }, [filter, range, view, selected, pendingEntry]);
 
   const activeProto = useMemo(() => activeFieldValue(filter, PROTO_CLAUSE_RE), [filter]);
   const activeStatus = useMemo(() => activeFieldValue(filter, STATUS_CLAUSE_RE), [filter]);
@@ -177,7 +191,7 @@ export function App() {
       if (e.key === "/" && !isTypingTarget(e.target)) {
         e.preventDefault();
         document.getElementById("filter-input")?.focus();
-      } else if (e.key === " " && document.activeElement === document.body) {
+      } else if (e.key === " " && !range && document.activeElement === document.body) {
         e.preventDefault();
         autoPausedRef.current = false;
         setPaused(!paused);
@@ -187,7 +201,7 @@ export function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [paused, setPaused, closeSelection]);
+  }, [paused, range, setPaused, closeSelection]);
 
   // Keep the selected entry object in sync with the freshest list reference.
   //
@@ -242,10 +256,10 @@ export function App() {
         truncated={hub.truncated}
         filterError={hub.filterError}
         entries={hub.entries}
-        historicalRange={hub.historicalRange}
-        onReturnToLive={hub.returnToLive}
+        historicalRange={range}
       />
-      <Timeline filter={filter} onRangeSelect={hub.loadRange} />
+      <RangeBar range={range} onChange={changeRange} />
+      <Timeline filter={filter} onRangeSelect={selectRange} />
       {view === "list" ? (
         <div className="main split">
           <TrafficTable
@@ -268,7 +282,7 @@ export function App() {
         </div>
       ) : view === "map" ? (
         <div className="main">
-          <ServiceMap entries={hub.entries} onNodeClick={applyClauseAndShowList} />
+          <ServiceMap entries={hub.entries} fixedRange={!!range} onNodeClick={applyClauseAndShowList} />
         </div>
       ) : view === "policies" ? (
         <div className="main">
@@ -276,7 +290,7 @@ export function App() {
         </div>
       ) : (
         <div className="main">
-          <TopView filter={filter} onApply={applyClauseAndShowList} />
+          <TopView filter={filter} range={range} onApply={applyClauseAndShowList} />
         </div>
       )}
     </div>

@@ -5,20 +5,9 @@ import { useFields } from "../useFields";
 import { MAX_ENTRIES } from "../useHub";
 import { downloadFile, entriesToCSV, entriesToJSON } from "../export";
 import { entriesToPcap } from "../pcap";
-import type { HistoricalRange } from "../useHub";
+import type { HistoricalRange } from "../query";
 import type { Entry } from "../types";
 import { FilterSuggest, pickInsertion, useSuggestItems } from "./FilterSuggest";
-
-// rangeLabel renders a historical selection compactly for the "back to
-// live" button; rangeTitle spells out the full dates in a hover tooltip
-// (the button text alone drops the date, which matters across midnight).
-function rangeLabel(r: HistoricalRange): string {
-  const fmt = (iso: string) => new Date(iso).toLocaleTimeString([], { hour12: false });
-  return `${fmt(r.since)}–${fmt(r.until)}`;
-}
-function rangeTitle(r: HistoricalRange): string {
-  return `viewing ${new Date(r.since).toLocaleString([], { hour12: false })} to ${new Date(r.until).toLocaleString([], { hour12: false })}`;
-}
 
 const EXAMPLES = [
   'http.method == "POST"',
@@ -72,7 +61,6 @@ interface Props {
   filterError: string | null;
   entries: Entry[];
   historicalRange: HistoricalRange | null;
-  onReturnToLive: () => void;
 }
 
 export function FilterBar({
@@ -89,7 +77,6 @@ export function FilterBar({
   filterError,
   entries,
   historicalRange,
-  onReturnToLive,
 }: Props) {
   const [draft, setDraft] = useState(value);
   const [caret, setCaret] = useState(value.length);
@@ -305,11 +292,7 @@ export function FilterBar({
         <span className="count" aria-live="polite">
           {count} shown{truncated ? ` · showing latest ${MAX_ENTRIES}` : ""}
         </span>
-        {historicalRange ? (
-          <button className="toggle active" onClick={onReturnToLive} title={rangeTitle(historicalRange)}>
-            ◀ back to live ({rangeLabel(historicalRange)})
-          </button>
-        ) : (
+        {!historicalRange && (
           <button className={`toggle ${paused ? "active" : ""}`} onClick={onTogglePause}>
             {paused ? `▶ Resume${pausedCount > 0 ? ` (${pausedCount} new)` : ""}` : "⏸ Pause"}
           </button>

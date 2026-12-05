@@ -1,4 +1,5 @@
 import { useMemo, useState } from "react";
+import type { HistoricalRange } from "../query";
 import type { GroupSummary } from "../types";
 import { useSummary, type SummaryGroupBy } from "../useSummary";
 import { groupClause } from "../iflClause";
@@ -25,15 +26,17 @@ const COLUMNS: Column[] = [
 
 export function TopView({
   filter,
+  range = null,
   onApply,
 }: {
   filter: string;
+  range?: HistoricalRange | null;
   onApply: (clause: string) => void;
 }) {
   const [groupBy, setGroupBy] = useState<SummaryGroupBy>("workload");
   const [sortKey, setSortKey] = useState<SortKey>("calls");
   const [desc, setDesc] = useState(true);
-  const { groups, total } = useSummary(filter, groupBy);
+  const { groups, total } = useSummary(filter, groupBy, range);
 
   const sorted = useMemo(() => {
     const col = COLUMNS.find((c) => c.key === sortKey) ?? COLUMNS[0];

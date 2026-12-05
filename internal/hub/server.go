@@ -1373,7 +1373,7 @@ func sortOrder(r *http.Request) (desc bool, err error) {
 
 // queryPredicate compiles the shared ?filter=&since=&until= query params into
 // one predicate. since/until accept RFC3339, unix seconds, or a relative
-// duration meaning "that long ago" (e.g. since=15m).
+// duration meaning "that long ago" (e.g. since=15m). The end is exclusive.
 func (s *Server) queryPredicate(r *http.Request) (Predicate, error) {
 	pred, err := CompileFilter(r.URL.Query().Get("filter"))
 	if err != nil {
@@ -1390,7 +1390,7 @@ func (s *Server) queryPredicate(r *http.Request) (Predicate, error) {
 		if !since.IsZero() && e.Timestamp.Before(since) {
 			return false
 		}
-		if !until.IsZero() && e.Timestamp.After(until) {
+		if !until.IsZero() && !e.Timestamp.Before(until) {
 			return false
 		}
 		return pred(e)
