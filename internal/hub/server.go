@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -322,6 +323,8 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("/api/stats", s.handleStats)
 	mux.HandleFunc("/api/stats/history", s.handleStatsHistory)
 	mux.HandleFunc("/api/summary", s.handleSummary)
+	mux.HandleFunc("/api/error-clusters", s.handleErrorClusters)
+	mux.HandleFunc("/api/traffic/diff", s.handleTrafficDiff)
 	mux.HandleFunc("/api/timeline", s.handleTimeline)
 	mux.HandleFunc("/api/graph", s.handleGraph)
 	mux.HandleFunc("/api/pcap", s.handlePcap)
@@ -1325,15 +1328,24 @@ func (s *Server) handleEntries(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		if !validSortField(sortField) {
+		get := fieldGetter(sortField)
+		switch {
+		case sortField == "seq":
+			get = func(e *api.Entry) string { return strconv.FormatInt(e.Seq, 10) }
+		case !validSortField(sortField):
 			http.Error(w, "unknown or non-numeric sort field: "+sortField, http.StatusBadRequest)
+			return
+		}
+		pred, err = sortedEntryPredicate(r.URL.Query(), pred, sortField, desc)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
 		// The only branch that still marshals from structs: reordering needs
 		// the entries themselves, so the store's cached per-entry JSON (which
 		// the unsorted paths below splice in verbatim) can't be used here.
 		matched := s.store.recent(s.store.capacity, pred)
-		writeJSON(w, topNBySort(matched, fieldGetter(sortField), desc, limit))
+		writeJSON(w, topNBySort(matched, get, desc, limit))
 		return
 	}
 
@@ -1356,6 +1368,41 @@ func (s *Server) handleEntries(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSONArray(w, s.store.recentRaw(limit, pred))
+}
+
+// sortedEntryPredicate applies the sequence cursor to sequence-sorted pages,
+// or to elapsed-time pages as a tiebreaker for the elapsed-time cursor.
+func sortedEntryPredicate(q url.Values, pred Predicate, field string, desc bool) (Predicate, error) {
+	beforeValue := q.Get("before_elapsed_ms")
+	if field != "seq" && beforeValue == "" {
+		return pred, nil
+	}
+	if beforeValue != "" && field != "elapsedMs" {
+		return nil, fmt.Errorf("before_elapsed_ms requires sort=elapsedMs")
+	}
+	beforeSeq := q.Get("before_seq")
+	if beforeSeq == "" && field == "seq" {
+		return pred, nil
+	}
+	seq, err := strconv.ParseInt(beforeSeq, 10, 64)
+	if err != nil {
+		return nil, fmt.Errorf("invalid before_seq: %w", err)
+	}
+	if field == "seq" {
+		return func(e *api.Entry) bool {
+			return (desc && e.Seq < seq || !desc && e.Seq > seq) && pred(e)
+		}, nil
+	}
+	value, err := strconv.ParseInt(beforeValue, 10, 64)
+	if err != nil {
+		return nil, fmt.Errorf("invalid before_elapsed_ms: %w", err)
+	}
+	return func(e *api.Entry) bool {
+		if e.ElapsedMs == value {
+			return e.Seq < seq && pred(e)
+		}
+		return (desc && e.ElapsedMs < value || !desc && e.ElapsedMs > value) && pred(e)
+	}, nil
 }
 
 // sortOrder parses ?order=asc|desc for handleEntries' ?sort=, defaulting to
@@ -1415,6 +1462,10 @@ func timeRange(r *http.Request) (since, until time.Time, err error) {
 // parseTimeParam accepts RFC3339 ("2026-07-15T14:00:00Z"), unix seconds
 // ("1752588000"), or a Go duration meaning that long ago ("15m", "1h30m").
 func parseTimeParam(v string) (time.Time, error) {
+	return parseTimeParamAt(v, time.Now())
+}
+
+func parseTimeParamAt(v string, now time.Time) (time.Time, error) {
 	if t, err := time.Parse(time.RFC3339, v); err == nil {
 		return t, nil
 	}
@@ -1422,7 +1473,7 @@ func parseTimeParam(v string) (time.Time, error) {
 		return time.Unix(secs, 0), nil
 	}
 	if d, err := time.ParseDuration(v); err == nil && d > 0 {
-		return time.Now().Add(-d), nil
+		return now.Add(-d), nil
 	}
 	return time.Time{}, fmt.Errorf("want RFC3339, unix seconds, or a duration like 15m: %q", v)
 }
@@ -1436,6 +1487,17 @@ func sortedKeys[V any](m map[string]V) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+func positiveQueryInt(q url.Values, key string, fallback int) (int, error) {
+	if !q.Has(key) {
+		return fallback, nil
+	}
+	n, err := strconv.Atoi(q.Get(key))
+	if err != nil || n < 1 {
+		return 0, fmt.Errorf("invalid %s: want a positive integer", key)
+	}
+	return n, nil
 }
 
 func clampInt(n, lo, hi int) int {
@@ -1486,11 +1548,30 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unknown groupBy field: "+groupBy, http.StatusBadRequest)
 		return
 	}
-	limit := 50
-	if v := r.URL.Query().Get("limit"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil {
-			limit = clampInt(n, 1, 1000)
-		}
+	limit, err := positiveQueryInt(r.URL.Query(), "limit", 50)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	limit = min(limit, 1000)
+	sortBy := r.URL.Query().Get("sort")
+	switch sortBy {
+	case "":
+		sortBy = "count"
+	case "count", "errors", "errorRate", "p95", "p50":
+	default:
+		http.Error(w, "unknown summary sort: "+sortBy, http.StatusBadRequest)
+		return
+	}
+	desc, err := sortOrder(r)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	minCount, err := positiveQueryInt(r.URL.Query(), "minCount", 1)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
 	}
 	pred, err := s.queryPredicate(r)
 	if err != nil {
@@ -1500,7 +1581,7 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 	key := "summary:" + r.URL.RequestURI()
 	body, err := s.cachedAgg(key, func() ([]byte, error) {
 		entries := s.store.recent(s.store.capacity, pred)
-		groups := summarize(entries, groupBy)
+		groups := summarize(entries, groupBy, sortBy, desc)
 		mode := "fieldValue"
 		if groupBy == "workload" || groupBy == "namespace" {
 			mode = "distinctEndpoints"
@@ -1509,9 +1590,13 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 		for _, group := range groups {
 			contributions += group.Count
 		}
+		if sortBy == "errorRate" || sortBy == "p95" || sortBy == "p50" {
+			groups = slices.DeleteFunc(groups, func(g GroupSummary) bool { return g.Count < int64(minCount) })
+		}
 		return json.Marshal(summaryResponse{
 			GroupBy: groupBy, Total: len(entries), TotalContributions: contributions,
-			GroupCountMode: mode, Groups: groups[:min(len(groups), limit)],
+			GroupCountMode: mode, TotalGroups: len(groups), Truncated: len(groups) > limit,
+			Groups: groups[:min(len(groups), limit)],
 		})
 	})
 	if err != nil {
@@ -1542,16 +1627,27 @@ func (s *Server) handleTimeline(w http.ResponseWriter, r *http.Request) {
 	if since.IsZero() {
 		since = until.Add(-15 * time.Minute)
 	}
-	pred, err := s.queryPredicate(r)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+	if until.Before(since) || since.Year() < 0 || until.Year() > 9999 {
+		http.Error(w, "invalid timeline range", http.StatusBadRequest)
 		return
 	}
-	entries := s.store.recent(s.store.capacity, pred)
-	writeJSON(w, map[string]any{
-		"bucketSeconds": int(bucket / time.Second),
-		"buckets":       timeline(entries, since, until, bucket),
+	pred, err := CompileFilter(r.URL.Query().Get("filter"))
+	if err != nil {
+		http.Error(w, "invalid filter: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	body, err := s.cachedAgg("timeline:"+r.URL.RequestURI(), func() ([]byte, error) {
+		entries := s.store.recent(s.store.capacity, func(e *api.Entry) bool {
+			return !e.Timestamp.Before(since) && !e.Timestamp.After(until) && pred(e)
+		})
+		buckets, seconds := timeline(entries, since, until, bucket)
+		return json.Marshal(map[string]any{"bucketSeconds": seconds, "buckets": buckets})
 	})
+	if err != nil {
+		http.Error(w, "encode timeline: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	writeCachedJSON(w, body)
 }
 
 // handleGraph serves GET /api/graph?filter=&since=&until=&focus=&limit=, aggregating

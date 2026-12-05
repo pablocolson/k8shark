@@ -6,6 +6,7 @@ package mcp
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -18,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -25,16 +27,13 @@ import (
 	"github.com/pablocolson/k8shark/pkg/api"
 )
 
-// protocolVersion is the MCP revision this server speaks.
-const protocolVersion = "2024-11-05"
-
 // serverInstructions is returned from initialize to steer an agent toward an
 // efficient investigation order instead of pulling raw entries first.
 const serverInstructions = "Start with get_stats or get_traffic_summary for the current-state overview " +
 	"(counts, error rates, latency percentiles per workload/namespace) — cheaper and more informative than " +
 	"raw entries. Call list_filter_fields before writing a non-trivial IFL filter (unknown fields are " +
 	"rejected, not silently ignored). Use list_entries to dig into a specific slice once you know what " +
-	"you're looking for, and get_entry for one entry's full detail (headers, bodies, timings). " +
+	"you're looking for, and get_entry for a single entry (use detail=full for headers and bodies). " +
 	"find_error_clusters and diff_traffic answer \"what's failing\" and \"what changed\" directly, without " +
 	"needing to page through entries yourself; get_service_graph maps who calls whom when you need the " +
 	"dependency chain around a service."
@@ -47,6 +46,7 @@ type Server struct {
 	log          *slog.Logger
 	http         *http.Client
 	tools        []*tool
+	structured   atomic.Bool // initialized once per stdio session
 }
 
 // tool is one registry entry: its advertised schema plus a handler that turns
@@ -103,10 +103,11 @@ type rpcError struct {
 
 // toolDef is the shape advertised by tools/list.
 type toolDef struct {
-	Name        string           `json:"name"`
-	Description string           `json:"description"`
-	InputSchema map[string]any   `json:"inputSchema"`
-	Annotations *toolAnnotations `json:"annotations,omitempty"`
+	Name         string           `json:"name"`
+	Description  string           `json:"description"`
+	InputSchema  map[string]any   `json:"inputSchema"`
+	OutputSchema map[string]any   `json:"outputSchema,omitempty"`
+	Annotations  *toolAnnotations `json:"annotations,omitempty"`
 }
 
 // toolAnnotations carries MCP's tool behavior hints (2025-03-26 revision;
@@ -219,6 +220,16 @@ func (s *Server) handleLine(ctx context.Context, line string, write func(rpcResp
 func (s *Server) dispatch(ctx context.Context, req rpcRequest) rpcResponse {
 	switch req.Method {
 	case "initialize":
+		var p struct {
+			ProtocolVersion string `json:"protocolVersion"`
+		}
+		if len(req.Params) > 0 {
+			if err := json.Unmarshal(req.Params, &p); err != nil {
+				return s.fail(req.ID, -32602, "invalid initialize params")
+			}
+		}
+		protocolVersion := negotiateProtocol(p.ProtocolVersion)
+		s.structured.Store(protocolVersion >= "2025-06-18")
 		return s.ok(req.ID, map[string]any{
 			"protocolVersion": protocolVersion,
 			"capabilities":    map[string]any{"tools": map[string]any{}},
@@ -245,7 +256,9 @@ func (s *Server) callTool(ctx context.Context, req rpcRequest) rpcResponse {
 		Arguments map[string]any `json:"arguments"`
 	}
 	if len(req.Params) > 0 {
-		if err := json.Unmarshal(req.Params, &p); err != nil {
+		dec := json.NewDecoder(bytes.NewReader(req.Params))
+		dec.UseNumber()
+		if err := dec.Decode(&p); err != nil {
 			return s.ok(req.ID, toolError(fmt.Sprintf("invalid params: %v", err)))
 		}
 	}
@@ -256,36 +269,61 @@ func (s *Server) callTool(ctx context.Context, req rpcRequest) rpcResponse {
 	if t == nil {
 		return s.ok(req.ID, toolError(fmt.Sprintf("unknown tool: %q", p.Name)))
 	}
+	if err := validateToolArgs(t.inputSchema, p.Arguments); err != nil {
+		return s.ok(req.ID, toolError(err.Error()))
+	}
 	text, err := t.handler(ctx, p.Arguments)
 	if err != nil {
 		s.log.Warn("tool failed", "tool", p.Name, "err", err)
 		return s.ok(req.ID, toolError(err.Error()))
 	}
-	if len(text) > maxToolTextBytes && json.Valid([]byte(text)) {
-		return s.ok(req.ID, toolError(fmt.Sprintf(
-			`{"error":"JSON result exceeds the tool output limit; narrow the filter or use a smaller limit","truncated":true,"maxBytes":%d,"originalBytes":%d}`,
-			maxToolTextBytes, len(text))))
+	structured := s.structured.Load()
+	if structured {
+		data, err := structuredResult(t.name, text)
+		if err != nil {
+			return s.ok(req.ID, toolError("invalid structured tool result: "+err.Error()))
+		}
+		if outputWrapper(t.name) != "" {
+			text = string(data)
+		}
+		if len(data) > maxToolTextBytes {
+			return s.ok(req.ID, oversizedJSON(len(data)))
+		}
+		result := toolResult(text, false)
+		result["structuredContent"] = data
+		return s.ok(req.ID, result)
 	}
-	return s.ok(req.ID, toolResult(capText(text), false))
+	if len(text) > maxToolTextBytes && json.Valid([]byte(text)) {
+		return s.ok(req.ID, oversizedJSON(len(text)))
+	}
+	return s.ok(req.ID, toolResult(text, false))
 }
 
-// maxToolTextBytes bounds every tool's returned text so a large query (many
-// entries via list_entries, or a get_entry whose captured body/headers are
-// big) can't blow past the calling agent's context window.
+// maxToolTextBytes caps the text block and structured object independently.
 const maxToolTextBytes = 100_000
 
-// capText caps the plain-text payload at a valid UTF-8 boundary, then
-// appends a notice explaining how to get a smaller result.
+func oversizedJSON(size int) map[string]any {
+	return toolError(fmt.Sprintf(
+		`{"error":"JSON result exceeds the tool output limit; narrow the filter or use a smaller limit","truncated":true,"maxBytes":%d,"originalBytes":%d}`,
+		maxToolTextBytes, size))
+}
+
 func capText(s string) string {
 	if len(s) <= maxToolTextBytes {
 		return s
 	}
-	cut := s[:maxToolTextBytes]
-	for len(cut) > 0 && !utf8.ValidString(cut) {
-		cut = cut[:len(cut)-1]
+	const notice = "\n\n... [truncated: narrow the filter or use a smaller limit]"
+	return capTextAt(s, maxToolTextBytes-len(notice)) + notice
+}
+
+func capTextAt(s string, n int) string {
+	if len(s) <= n {
+		return s
 	}
-	return fmt.Sprintf("%s\n\n... [truncated: %d of %d bytes shown — narrow with a more specific filter, "+
-		"a smaller limit, or page with before_seq]", cut, len(cut), len(s))
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
 }
 
 // toolAliases maps alternate tool names to their canonical registered name, so
@@ -310,13 +348,18 @@ func (s *Server) lookup(name string) *tool {
 
 func (s *Server) toolDefs() []toolDef {
 	defs := make([]toolDef, 0, len(s.tools))
+	structured := s.structured.Load()
 	for _, t := range s.tools {
-		defs = append(defs, toolDef{
+		def := toolDef{
 			Name:        t.name,
 			Description: t.description,
 			InputSchema: t.inputSchema,
 			Annotations: &toolAnnotations{ReadOnlyHint: !t.mutating},
-		})
+		}
+		if structured {
+			def.OutputSchema = toolOutputSchema(t.name)
+		}
+		defs = append(defs, def)
 	}
 	return defs
 }
@@ -332,7 +375,7 @@ func (s *Server) fail(id json.RawMessage, code int, msg string) rpcResponse {
 // toolResult builds the MCP tools/call result payload.
 func toolResult(text string, isErr bool) map[string]any {
 	return map[string]any{
-		"content": []map[string]any{{"type": "text", "text": text}},
+		"content": []map[string]any{{"type": "text", "text": capText(text)}},
 		"isError": isErr,
 	}
 }
@@ -367,7 +410,7 @@ func (s *Server) registerTools() {
 	// groupByDesc documents the group_by grouping key once for both
 	// get_traffic_summary and diff_traffic.
 	const groupByDesc = "Grouping key: \"workload\" (default; namespace/workload across both endpoints), " +
-		"\"namespace\", or any IFL field (e.g. dst.name, protocol, node, http.method)."
+		"\"namespace\", \"http_route\" (destination workload, method and path without query), or any IFL field."
 	s.tools = []*tool{
 		{
 			name: "get_stats",
@@ -378,36 +421,33 @@ func (s *Server) registerTools() {
 		},
 		{
 			name: "list_entries",
-			description: "List recent captured L7 entries (newest first) as compact records " +
-				"(id, seq, protocol, time, src, dst, summary, response, status, latency). Narrow with an IFL filter " +
-				"and/or a time range. When the result is a full page, it ends with a before_seq hint for the next " +
-				"page — pass that back to keep paging older.",
+			description: "List compact captured entries by newest or slowest. Narrow with an IFL filter or time range. " +
+				"Pass nextCursor as cursor with the same filter, time range and sort to continue.",
 			inputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"filter": map[string]any{"type": "string", "description": filterDesc},
 					"limit": map[string]any{
-						"type":        "number",
-						"description": "Maximum entries to return (default 100, clamped to 1..1000).",
+						"type":        "integer",
+						"description": "Maximum entries to return (default 20, clamped to 1..200).",
 					},
-					"since": sinceProp,
-					"until": untilProp,
-					"before_seq": map[string]any{
-						"type": "number",
-						"description": "Pagination cursor: only entries older than this seq value (from a " +
-							"previous call's \"seq\" field or its next-page hint), for paging back past `limit`.",
-					},
+					"since":      sinceProp,
+					"until":      untilProp,
+					"sort":       map[string]any{"type": "string", "enum": []string{"newest", "slowest"}, "description": "Order entries by sequence (default) or descending elapsed time."},
+					"cursor":     map[string]any{"type": "string", "description": "The nextCursor returned by the preceding page."},
+					"before_seq": map[string]any{"type": "integer", "description": "Legacy sequence cursor for newest order."},
 				},
 			},
 			handler: s.handleListEntries,
 		},
 		{
 			name:        "get_entry",
-			description: "Fetch the full JSON of a single captured entry by its ID (headers, bodies, timings, L4 metadata).",
+			description: "Fetch a captured entry by ID. Summary includes endpoints, outcome and timings. Use full to include captured payloads and headers.",
 			inputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"id": map[string]any{"type": "string", "description": "The entry ID."},
+					"id":     map[string]any{"type": "string", "description": "The entry ID."},
+					"detail": map[string]any{"type": "string", "enum": []string{"summary", "full"}, "description": "Detail level (default summary)."},
 				},
 				"required": []string{"id"},
 			},
@@ -424,13 +464,16 @@ func (s *Server) registerTools() {
 			inputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"group_by": map[string]any{"type": "string", "description": groupByDesc},
-					"filter":   map[string]any{"type": "string", "description": filterDesc},
-					"since":    sinceProp,
-					"until":    untilProp,
+					"group_by":  map[string]any{"type": "string", "description": groupByDesc},
+					"filter":    map[string]any{"type": "string", "description": filterDesc},
+					"since":     sinceProp,
+					"until":     untilProp,
+					"sort":      map[string]any{"type": "string", "enum": []string{"count", "errors", "errorRate", "p95", "p50"}, "description": "Rank all groups by this metric (default count)."},
+					"order":     map[string]any{"type": "string", "enum": []string{"asc", "desc"}, "description": "Sort direction (default desc)."},
+					"min_count": map[string]any{"type": "integer", "description": "Minimum samples for rate and percentile rankings (default 1)."},
 					"limit": map[string]any{
-						"type":        "number",
-						"description": "Maximum groups to return (default 25, busiest first).",
+						"type":        "integer",
+						"description": "Maximum groups to return after ranking (MCP default 25).",
 					},
 				},
 			},
@@ -466,12 +509,9 @@ func (s *Server) registerTools() {
 		},
 		{
 			name: "diff_traffic",
-			description: "Compare traffic between two time windows per group (e.g. a baseline \"before\" period vs " +
-				"a \"during/after\" period around an incident): volume, error-rate and p95 latency deltas, sorted by " +
-				"the strongest error-rate regression first. Flags groups that appeared (new traffic/errors, absent " +
-				"from the baseline) or disappeared (traffic stopped, absent from the current window). Calls " +
-				"get_traffic_summary's underlying endpoint twice and diffs the results — the fastest way to answer " +
-				"\"what changed since the incident started?\" without doing that comparison yourself.",
+			description: "Compare two traffic windows over one retained snapshot. Returns per-group counts, errors, " +
+				"error rates and latency percentiles with deltas, window coverage and whether a group appeared, disappeared or exists in both. " +
+				"Use lookback for adjacent windows of equal length or provide all four explicit bounds.",
 			inputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -481,23 +521,22 @@ func (s *Server) registerTools() {
 					"current_until":  map[string]any{"type": "string", "description": "End of the current window (same formats as current_since)."},
 					"group_by":       map[string]any{"type": "string", "description": groupByDesc},
 					"filter":         map[string]any{"type": "string", "description": filterDesc},
+					"lookback":       map[string]any{"type": "string", "description": "Length of each adjacent window, e.g. 10m. Omit the four explicit bounds when using this."},
+					"rank_by":        map[string]any{"type": "string", "enum": []string{"errorRateDelta", "p95Delta", "volumeDelta"}, "description": "Metric for ranking signed increases (default errorRateDelta)."},
+					"min_samples":    map[string]any{"type": "integer", "description": "Minimum count in either window (default 1)."},
 					"limit": map[string]any{
-						"type":        "number",
+						"type":        "integer",
 						"description": "Maximum groups to return (default 20, strongest regressions first).",
 					},
 				},
-				"required": []string{"baseline_since", "baseline_until", "current_since", "current_until"},
 			},
 			handler: s.handleDiffTraffic,
 		},
 		{
 			name: "find_error_clusters",
-			description: "Group error/warning entries over a time window into clusters sharing a signature (protocol, " +
-				"destination workload, status/status code, and a normalized response summary — numeric IDs collapsed so " +
-				"\"user 42 not found\" and \"user 99 not found\" cluster together), sorted by cluster size descending. " +
-				"Each cluster reports its count, first/last-seen time and a few example entry IDs (pass one to get_entry " +
-				"for the full record). The direct answer to \"what families of errors are happening right now?\" and the " +
-				"natural first step of a debug session — prefer this over listing error entries one by one.",
+			description: "Rank retained error/warning clusters by count, newest first occurrence, or count increase. " +
+				"Signatures include protocol, destination namespace/workload, status/code and digit-normalized response summary. " +
+				"Returns baseline coverage status, first/last seen in the selected window, and up to three entry IDs per cluster.",
 			inputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -505,10 +544,13 @@ func (s *Server) registerTools() {
 						"type":        "string",
 						"description": "Optional extra IFL filter narrowing which error/warning entries to cluster (e.g. `dst.namespace == \"shop\"`). " + filterDesc,
 					},
-					"since": sinceProp,
-					"until": untilProp,
+					"since":          sinceProp,
+					"until":          untilProp,
+					"baseline_since": map[string]any{"type": "string", "description": "Optional baseline start: " + timeFormatDesc},
+					"baseline_until": map[string]any{"type": "string", "description": "Exclusive baseline end; required with baseline_since."},
+					"rank":           map[string]any{"type": "string", "enum": []string{"count", "new", "increase"}, "description": "Ranking metric (default count)."},
 					"limit": map[string]any{
-						"type":        "number",
+						"type":        "integer",
 						"description": "Maximum clusters to return (default 20, biggest first).",
 					},
 				},
@@ -518,14 +560,14 @@ func (s *Server) registerTools() {
 		{
 			name: "get_timeline",
 			description: "Bucket matching traffic into a fixed-step time series (entries, errors, warnings per bucket, " +
-				"zero-filled) — use it to spot when a problem started or whether it is ongoing.",
+				"zero-filled). The hub increases the bucket width for long ranges and reports the effective bucketSeconds.",
 			inputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"filter": map[string]any{"type": "string", "description": filterDesc},
 					"bucket_seconds": map[string]any{
-						"type":        "number",
-						"description": "Bucket width in seconds (default 60, clamped to 1..3600).",
+						"type":        "integer",
+						"description": "Requested bucket width in seconds (default 60, clamped to 1..3600).",
 					},
 					"since": sinceProp,
 					"until": untilProp,
@@ -581,7 +623,7 @@ func (s *Server) registerTools() {
 					"since":  sinceProp,
 					"until":  untilProp,
 					"limit": map[string]any{
-						"type":        "number",
+						"type":        "integer",
 						"description": "Maximum entries to include (default: the whole buffer, newest kept).",
 					},
 				},
@@ -589,6 +631,9 @@ func (s *Server) registerTools() {
 			handler:  s.handleExportPcap,
 			mutating: true,
 		})
+	}
+	for _, t := range s.tools {
+		t.inputSchema["additionalProperties"] = false
 	}
 }
 
@@ -600,64 +645,6 @@ func (s *Server) handleGetStats(ctx context.Context, _ map[string]any) (string, 
 		return "", err
 	}
 	return marshalPretty(st, "stats")
-}
-
-func (s *Server) handleListEntries(ctx context.Context, args map[string]any) (string, error) {
-	limit := argInt(args, "limit", 100)
-	if limit < 1 {
-		limit = 1
-	}
-	if limit > 1000 {
-		limit = 1000
-	}
-	q := url.Values{}
-	if f := argString(args, "filter"); f != "" {
-		q.Set("filter", f)
-	}
-	setTimeArgs(q, args)
-	q.Set("limit", strconv.Itoa(limit))
-	if bs := argInt(args, "before_seq", 0); bs > 0 {
-		q.Set("before_seq", strconv.Itoa(bs))
-	}
-
-	var entries []api.Entry
-	if err := s.getJSON(ctx, "/api/entries?"+q.Encode(), &entries); err != nil {
-		return "", err
-	}
-	compact := make([]map[string]any, 0, len(entries))
-	for _, e := range entries {
-		rec := map[string]any{
-			"id":         e.ID,
-			"seq":        e.Seq,
-			"protocol":   e.Protocol,
-			"time":       e.Timestamp,
-			"src":        endpointLabel(e.Source),
-			"dst":        endpointLabel(e.Destination),
-			"summary":    e.Request.Summary,
-			"status":     e.Status,
-			"statusCode": e.StatusCode,
-			"elapsedMs":  e.ElapsedMs,
-		}
-		// The response summary carries the outcome text (error line, rcode,
-		// redis reply type, ...) — key context an agent would otherwise
-		// re-fetch entry by entry.
-		if e.Response.Summary != "" {
-			rec["response"] = e.Response.Summary
-		}
-		compact = append(compact, rec)
-	}
-	b, err := json.MarshalIndent(compact, "", "  ")
-	if err != nil {
-		return "", fmt.Errorf("marshaling entries: %w", err)
-	}
-	out := fmt.Sprintf("%d entries\n%s", len(compact), b)
-	// A full page (len == limit) may not be the whole story — the buffer
-	// could hold plenty more older entries. Hint the cursor explicitly
-	// rather than letting the agent assume this is everything.
-	if len(entries) == limit {
-		out += fmt.Sprintf("\n\nnext page: call again with before_seq=%d to see older entries", entries[len(entries)-1].Seq)
-	}
-	return out, nil
 }
 
 // setTimeArgs copies the optional since/until tool args onto a hub query.
@@ -689,7 +676,21 @@ func (s *Server) handleGetEntry(ctx context.Context, args map[string]any) (strin
 	if err := json.Unmarshal(body, &e); err != nil {
 		return "", fmt.Errorf("decoding entry: %w", err)
 	}
+	if argString(args, "detail") != "full" {
+		e.Request = payloadSummary(e.Request)
+		e.Response = payloadSummary(e.Response)
+		if e.L4 != nil {
+			e.L4.HeaderHex = ""
+		}
+	}
 	return marshalPretty(e, "entry")
+}
+
+func payloadSummary(p api.Payload) api.Payload {
+	return api.Payload{
+		Summary: p.Summary, Size: p.Size, Method: p.Method, Path: p.Path,
+		StatusCode: p.StatusCode, ContentType: p.ContentType,
+	}
 }
 
 // handleTrafficSummary proxies /api/summary: per-group counts, error totals
@@ -703,6 +704,14 @@ func (s *Server) handleTrafficSummary(ctx context.Context, args map[string]any) 
 		q.Set("filter", f)
 	}
 	setTimeArgs(q, args)
+	for _, key := range []string{"sort", "order"} {
+		if v := argString(args, key); v != "" {
+			q.Set(key, v)
+		}
+	}
+	if _, ok := args["min_count"]; ok {
+		q.Set("minCount", strconv.Itoa(argInt(args, "min_count", 1)))
+	}
 	limit := argInt(args, "limit", 25)
 	q.Set("limit", strconv.Itoa(limit))
 	return s.getPretty(ctx, "/api/summary?"+q.Encode(), "summary")
@@ -734,7 +743,12 @@ func (s *Server) handleTimeline(ctx context.Context, args map[string]any) (strin
 	if b := argInt(args, "bucket_seconds", 0); b > 0 {
 		q.Set("bucket", strconv.Itoa(b))
 	}
-	return s.getPretty(ctx, "/api/timeline?"+q.Encode(), "timeline")
+	var payload json.RawMessage
+	if err := s.getJSON(ctx, "/api/timeline?"+q.Encode(), &payload); err != nil {
+		return "", err
+	}
+	b, err := json.Marshal(payload)
+	return string(b), err
 }
 
 // handleGetWorkers proxies /api/workers: the per-node capture health registry.

@@ -33,13 +33,14 @@ func topNBySort(entries []*api.Entry, get func(*api.Entry) string, desc bool, li
 		if err != nil {
 			continue
 		}
+		item := sortedEntry{e, v}
 		switch {
 		case h.Len() < limit:
-			heap.Push(h, sortedEntry{e, v})
-		case (desc && v > h.items[0].val) || (!desc && v < h.items[0].val):
+			heap.Push(h, item)
+		case h.better(item, h.items[0]):
 			// h.items[0] is the current worst of the kept set (smallest for
 			// desc, largest for asc); replace it only if v is better.
-			h.items[0] = sortedEntry{e, v}
+			h.items[0] = item
 			heap.Fix(h, 0)
 		}
 	}
@@ -70,11 +71,19 @@ type sortHeap struct {
 
 func (h sortHeap) Len() int { return len(h.items) }
 func (h sortHeap) Less(i, j int) bool {
-	if h.desc {
-		return h.items[i].val < h.items[j].val
-	}
-	return h.items[i].val > h.items[j].val
+	return h.better(h.items[j], h.items[i])
 }
+
+func (h sortHeap) better(a, b sortedEntry) bool {
+	if a.val == b.val {
+		return a.e.Seq > b.e.Seq
+	}
+	if h.desc {
+		return a.val > b.val
+	}
+	return a.val < b.val
+}
+
 func (h sortHeap) Swap(i, j int) { h.items[i], h.items[j] = h.items[j], h.items[i] }
 func (h *sortHeap) Push(x any)   { h.items = append(h.items, x.(sortedEntry)) }
 func (h *sortHeap) Pop() any {

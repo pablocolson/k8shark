@@ -16,6 +16,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/pablocolson/k8shark/pkg/api"
 )
@@ -344,5 +345,95 @@ func TestServeConcurrentCalls(t *testing.T) {
 	}
 	if ids[0] != 2 {
 		t.Fatalf("first response id = %v, want 2 (ping must not wait behind the slow tools/call)", ids[0])
+	}
+}
+
+func TestToolArgumentValidation(t *testing.T) {
+	s, hub := fakeHub(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("invalid arguments reached hub: %s", r.URL)
+	}, "")
+	defer hub.Close()
+	for _, tc := range []struct {
+		name string
+		args map[string]any
+		want string
+	}{
+		{"get_stats", map[string]any{"unexpected": 5}, "unknown argument: unexpected"},
+		{"list_entries", map[string]any{"limit": "10"}, `"limit" must be an integer`},
+		{"list_entries", map[string]any{"limit": 1.5}, `"limit" must be a signed 64-bit integer`},
+		{"list_entries", map[string]any{"sort": "fastest"}, `invalid sort "fastest"`},
+		{"list_entries", map[string]any{"sort": "slowest", "cursor": "10"}, "invalid cursor"},
+		{"list_entries", map[string]any{"cursor": "10", "before_seq": 10}, "use cursor or before_seq"},
+		{"get_traffic_summary", map[string]any{"filter": nil}, `"filter" must be a string`},
+		{"get_entry", map[string]any{"id": true}, `"id" must be a string`},
+		{"find_error_clusters", map[string]any{"baselineSince": "1m"}, "unknown argument: baselineSince"},
+	} {
+		t.Run(tc.name+"/"+tc.want, func(t *testing.T) {
+			m, isErr := callToolResult(t, s, tc.name, tc.args)
+			if !isErr || !strings.Contains(resultText(t, m), tc.want) {
+				t.Fatalf("result did not report %q: %v", tc.want, m)
+			}
+			if _, ok := m["structuredContent"]; ok {
+				t.Fatal("error returned structuredContent")
+			}
+		})
+	}
+}
+
+func TestNegotiatedStructuredContent(t *testing.T) {
+	s, hub := fakeHub(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode([]api.Entry{{ID: "one", Seq: 1}})
+	}, "")
+	defer hub.Close()
+	for _, tc := range []struct {
+		request, negotiated string
+		structured          bool
+	}{
+		{"2024-11-05", "2024-11-05", false},
+		{"2025-03-26", "2025-03-26", false},
+		{"2025-06-18", "2025-06-18", true},
+		{"2025-11-25", "2025-11-25", true},
+		{"unknown", "2025-11-25", true},
+	} {
+		t.Run(tc.request, func(t *testing.T) {
+			params, _ := json.Marshal(map[string]string{"protocolVersion": tc.request})
+			ctx := context.Background()
+			init := s.dispatch(ctx, rpcRequest{Method: "initialize", Params: params})
+			if init.Result.(map[string]any)["protocolVersion"] != tc.negotiated {
+				t.Fatalf("initialize result = %+v", init.Result)
+			}
+			defs := s.dispatch(ctx, rpcRequest{Method: "tools/list"}).Result.(map[string]any)["tools"].([]toolDef)
+			for _, def := range defs {
+				if hasSchema := def.OutputSchema != nil; hasSchema != tc.structured {
+					t.Errorf("%s outputSchema = %v", def.Name, def.OutputSchema)
+				}
+				if def.Name == "list_entries" && tc.structured {
+					props := def.OutputSchema["properties"].(map[string]any)
+					if props["entries"] == nil || props["nextCursor"] == nil || props["truncated"] == nil {
+						t.Errorf("incorrect page schema: %+v", def.OutputSchema)
+					}
+				}
+			}
+			m, isErr := callToolResult(t, s, "list_entries", nil)
+			page := decodePage(t, m, isErr)
+			content, ok := m["structuredContent"].(json.RawMessage)
+			if ok != tc.structured || len(page.Entries) != 1 {
+				t.Fatalf("call result = %v", m)
+			}
+			if ok && string(content) != resultText(t, m) {
+				t.Fatalf("structured content and text representations differ: %s", content)
+			}
+		})
+	}
+}
+
+func TestCapText(t *testing.T) {
+	short := "hello"
+	if got := capText(short); got != short {
+		t.Errorf("capText(short) = %q, want unchanged", got)
+	}
+	got := capText(strings.Repeat("a", maxToolTextBytes-60) + strings.Repeat("é", 100))
+	if len(got) > maxToolTextBytes || !utf8.ValidString(got) || !strings.Contains(got, "[truncated") {
+		t.Fatalf("invalid capped text, bytes=%d, tail=%q", len(got), got[len(got)-100:])
 	}
 }
