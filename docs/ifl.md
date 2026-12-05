@@ -114,6 +114,14 @@ timeout. A truncated `NOERROR` reply has outcome `other`, not `nodata`.
 | `redis.reply` | freetext |
 | `redis.db` | number |
 | `redis.pipelinedepth` | number |
+| `redis.errorKind` | enum (`moved`, `ask`, `wrongtype`, `noauth`, `oom`, `loading`, `busy`, `other`) |
+| `redis.slot` | number (0–16383, only on parsed cluster redirects) |
+| `redis.redirectTarget` | string (the endpoint announced by the server, not an observed retry) |
+| `memcached.command` | enum (`get`, `gets`, `gat`, `gats`, `set`, `add`, `replace`, `append`, `prepend`, `cas`, `delete`, `incr`, `decr`, `touch`) |
+| `memcached.outcome` | enum (`hit`, `miss`, `stored`, `not_stored`, `exists`, `not_found`, `deleted`, `touched`, `updated`, `error`, `noreply`) |
+| `memcached.keys` | number (requested retrieval keys; names are not retained) |
+| `memcached.hits` | number (returned values, including zero on a miss) |
+| `memcached.valueBytes` | number (total bytes returned for retrieval, or bytes submitted for storage) |
 
 ### Postgres
 
@@ -168,6 +176,8 @@ protocol == "dns" or dst.namespace == "kube-system"
 dst.namespace in ("prod", "staging") and elapsedMs > 500
 request.path matches "^/api/v[0-9]+/" and not (src.name contains "canary")
 redis.command == "SET" and redis.db == 3
+redis.errorKind in ("moved", "ask") and redis.slot == 0
+memcached.command == "gets" and memcached.keys >= 2 and memcached.hits == 0
 postgres.query contains "UPDATE" and postgres.rowcount > 100
 amqp.replyto startswith "amq." and amqp.correlationid contains "req-"
 ws.opcode in ("text", "binary")

@@ -267,6 +267,9 @@ worker:
   # amqpPorts: extra ports carrying AMQP 0-9-1 (RabbitMQ), in addition to the
   # 5672 default. e.g. [5673] for a second broker port.
   amqpPorts: []
+  # memcachedPorts: extra Memcached text ports (11211 is always included).
+  # Memcached capture retains counts and outcomes, not keys, values or raw bytes.
+  memcachedPorts: []
   # httpPorts: extra TCP ports carrying HTTP, in addition to the 80/8080
   # defaults — e.g. [3000, 8000, 9090] for common non-standard app ports.
   # Userspace already dissects HTTP on any port not claimed by redis/postgres/

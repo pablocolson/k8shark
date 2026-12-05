@@ -641,6 +641,9 @@ function StatusBadge({ entry }: { entry: Entry }) {
   if (entry.protocol === "http") {
     return <span className={`code st-${entry.status}`}>{entry.statusCode || "—"}</span>;
   }
+  if (entry.protocol === "memcached" && entry.request.memcached?.outcome === "noreply") {
+    return <span className="code">no reply requested</span>;
+  }
   return <span className={`code st-${entry.status}`}>{entry.status || (entry.protocol === "kafka" ? "unknown" : "ok")}</span>;
 }
 

@@ -5,6 +5,7 @@ export type Protocol =
   | "dns"
   | "redis"
   | "valkey"
+  | "memcached"
   | "postgres"
   | "mysql"
   | "mongodb"
@@ -114,6 +115,17 @@ export interface RedisDetail {
   dbIndex?: number;
   pipelineDepth?: number;
   attributes?: Record<string, string>;
+  errorKind?: string;
+  slot?: number;
+  redirectTarget?: string;
+}
+
+export interface MemcachedDetail {
+  command?: string;
+  outcome?: string;
+  keys?: number;
+  hits?: number;
+  valueBytes?: number;
 }
 
 export interface PGColumn {
@@ -210,6 +222,7 @@ export interface Payload {
   http?: HTTPDetail;
   dns?: DNSDetail;
   redis?: RedisDetail;
+  memcached?: MemcachedDetail;
   postgres?: PGDetail;
   mysql?: MySQLDetail;
   mongo?: MongoDetail;

@@ -363,7 +363,16 @@ function MessageTab({
     } else {
       push(rows, "reply", p.redis?.reply);
       push(rows, "reply type", p.redis?.replyType);
+      push(rows, "error kind", p.redis?.errorKind);
+      push(rows, "cluster slot", p.redis?.slot);
+      push(rows, "redirect target", p.redis?.redirectTarget);
     }
+  } else if (protocol === "memcached") {
+    push(rows, "command", p.memcached?.command);
+    push(rows, "outcome", p.memcached?.outcome);
+    push(rows, "requested keys", p.memcached?.keys);
+    push(rows, "hits", p.memcached?.hits);
+    push(rows, "value bytes", p.memcached?.valueBytes);
   } else if (protocol === "mysql") {
     if (side === "request") {
       push(rows, "query", p.query);

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"strconv"
 	"strings"
 	"time"
@@ -48,12 +49,6 @@ func (p *pipeline) consumeRedisID(c connID, r io.Reader, isRequest bool, proto a
 
 	if isRequest {
 		src, dst := c.endpoints()
-		// The SELECTed DB is per-connection state, and this loop IS the
-		// connection's client direction: one goroutine, one stream, read by
-		// nobody else. So it lives here as a local instead of in a mutex-guarded
-		// map keyed by conn — a map that also had to outlive the stream and be
-		// swept by gc() to not leak on ephemeral-port churn.
-		db := 0
 		for {
 			v, err := parseRESP(br)
 			if err != nil {
@@ -64,13 +59,6 @@ func (p *pipeline) consumeRedisID(c connID, r io.Reader, isRequest bool, proto a
 			cmd, cmdCut := capQuery(redisCommandLine(v, args))
 			if cmd == "" {
 				continue
-			}
-			// Track the connection's selected DB from SELECT n so every
-			// subsequent command reports the DB it ran against.
-			if len(args) == 2 && strings.EqualFold(args[0], "SELECT") {
-				if n, err := strconv.Atoi(args[1]); err == nil {
-					db = n
-				}
 			}
 			if p.redactHeaders {
 				if redacted, ok := redactSensitiveRedisArgs(args); ok {
@@ -85,7 +73,7 @@ func (p *pipeline) consumeRedisID(c connID, r io.Reader, isRequest bool, proto a
 				Summary:   truncate(cmd, 160),
 				Truncated: cmdCut || argsCut,
 				Raw:       rawOf(cr),
-				Redis:     &api.RedisDetail{Args: args, DBIndex: db},
+				Redis:     &api.RedisDetail{Args: args},
 			}, src, dst)
 		}
 	}
@@ -93,17 +81,65 @@ func (p *pipeline) consumeRedisID(c connID, r io.Reader, isRequest bool, proto a
 	// Response side: server -> client. On this flow Src is the server.
 	srv, cli := c.endpoints()
 	flow := c.responseFlow(proto)
+	var state redisReplyState
+	var group *pendingReq
+	var confirmations int
 	for {
 		v, err := parseRESP(br)
 		if err != nil {
+			if group != nil {
+				p.invalidateRedisPairing(key)
+			}
 			_, _ = io.Copy(io.Discard, br)
 			return
 		}
-		if isRedisPush(v) {
+		if v.typ == '>' {
+			state.resp3 = true
+		}
+		tag := redisPubSubTag(v)
+		ack, isAck := redisSubscriptionAck(v, tag)
+		isAck = isAck && (v.typ == '>' || !state.resp3)
+		if !isAck && (v.typ == '>' || !state.resp3 && state.subscribed() && redisMessage(v, tag)) {
 			p.emitRedisPush(srv, cli, v, proto)
 			continue
 		}
+		pr, reason := p.redisPending(key)
+		command, nargs := redisPendingCommand(pr)
 		summary, body, isErr := renderRedisReply(v)
+		if isAck && (v.typ == '>' || state.subscribed() || command == tag || pr == nil) {
+			if command != tag || group != nil && pr != group {
+				state.observe(ack)
+				p.emitRedisPush(srv, cli, v, proto)
+				continue
+			}
+			args := pr.req.Redis.Args
+			if nargs > 0 && (ack.empty || confirmations+1 < min(len(args), redisMaxArgs) &&
+				args[confirmations+1] != redisScalar(v.arr[1])) {
+				if tag == "sunsubscribe" { // a shard migration can unsubscribe an unrelated channel
+					state.observe(ack)
+					p.emitRedisPush(srv, cli, v, proto)
+					continue
+				}
+				p.invalidateRedisPairing(key)
+				group, confirmations = nil, 0
+				p.emitUnpairedResponse(flow, api.Payload{Summary: tag}, 0, "success", time.Time{}, redisPairingGap)
+				continue
+			}
+			group = pr
+			confirmations++
+			left := state.observe(ack)
+			// Explicit commands get one acknowledgement per argument, even
+			// duplicates. No-argument unsubscriptions end at zero for their
+			// own family, or get a single null-channel acknowledgement.
+			if nargs > 0 && confirmations < nargs || nargs == 0 && !ack.empty && left != 0 {
+				continue
+			}
+			summary = fmt.Sprintf("%s (%d confirmations)", tag, confirmations)
+			group, confirmations = nil, 0
+		} else if group != nil {
+			reason = p.invalidateRedisPairing(key)
+			group, confirmations = nil, 0
+		}
 		status := "success"
 		if isErr {
 			status = "error"
@@ -112,14 +148,213 @@ func (p *pipeline) consumeRedisID(c connID, r io.Reader, isRequest bool, proto a
 		if reply == "" {
 			reply = summary
 		}
-		p.completeResponse(flow, api.Payload{
+		detail := &api.RedisDetail{Reply: reply, ReplyType: respTypeName(v.typ), Attributes: v.attrs}
+		if isErr {
+			detail.ErrorKind, detail.Slot, detail.RedirectTarget = redisError(v.str)
+		}
+		resp := api.Payload{
 			Summary: summary,
 			Body:    body,
 			Size:    len(body),
 			Raw:     rawOf(cr),
-			Redis:   &api.RedisDetail{Reply: reply, ReplyType: respTypeName(v.typ), Attributes: v.attrs},
-		}, 0, status, time.Time{})
+			Redis:   detail,
+		}
+		if reason == "" {
+			reason = p.takeRedisPending(key, pr)
+		}
+		if reason != "" {
+			p.emitUnpairedResponse(flow, resp, 0, status, time.Time{}, reason)
+			continue
+		}
+		state.apply(command, pr.req.Redis.Args, v)
+		pr.req.Redis.DBIndex = state.db
+		p.emitPair(key, pr, resp, 0, status, time.Time{})
 	}
+}
+
+// Only the reply reader advances connection state. A confirmation group keeps
+// the same FIFO head until complete; it must never pop a different request if
+// capture loss or eviction invalidates that head in the meantime.
+func (p *pipeline) redisPending(key string) (*pendingReq, string) {
+	for attempt := 0; ; attempt++ {
+		p.mu.Lock()
+		if reason := p.unsyncedLocked(key); reason != "" {
+			p.mu.Unlock()
+			return nil, reason
+		}
+		if cs := p.conns[key]; cs != nil && len(cs.reqs) > 0 {
+			pr := cs.reqs[0]
+			p.mu.Unlock()
+			if pr.protocol != api.ProtocolRedis && pr.protocol != api.ProtocolValkey {
+				return nil, pairingNoRequest
+			}
+			return pr, ""
+		}
+		stream := p.pairingStreams[key]
+		wait := stream == nil || stream.afPacket == 0
+		p.mu.Unlock()
+		if !wait || attempt >= completeResponsePairRetries {
+			return nil, pairingNoRequest
+		}
+		time.Sleep(completeResponsePairDelay)
+	}
+}
+
+func (p *pipeline) takeRedisPending(key string, pr *pendingReq) string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if reason := p.unsyncedLocked(key); reason != "" {
+		return reason
+	}
+	cs := p.conns[key]
+	if cs == nil || len(cs.reqs) == 0 || cs.reqs[0] != pr {
+		return pairingNoRequest
+	}
+	cs.reqs[0] = nil
+	cs.reqs = cs.reqs[1:]
+	return ""
+}
+
+const redisPairingGap = "incomplete Redis subscription reply"
+
+func (p *pipeline) invalidateRedisPairing(key string) string {
+	p.mu.Lock()
+	cs := p.conns[key]
+	if cs == nil {
+		cs = &connState{}
+		p.conns[key] = cs
+	}
+	retired := p.invalidatePairingLocked(key, cs, redisPairingGap)
+	p.mu.Unlock()
+	p.emitUnpairedRequests(key, retired, redisPairingGap)
+	return redisPairingGap
+}
+
+func redisPendingCommand(pr *pendingReq) (string, int) {
+	if pr == nil || pr.req.Redis == nil || len(pr.req.Redis.Args) == 0 {
+		return "", 0
+	}
+	args := pr.req.Redis.Args
+	n := len(args) - 1
+	if len(args) == redisMaxArgs+1 {
+		// redisArgs always supplies this generated marker instead of the
+		// tail. Pair using the wire count, not the display limit.
+		tail := strings.TrimSuffix(strings.TrimPrefix(args[redisMaxArgs], "… ("), " more)")
+		more, _ := strconv.Atoi(tail)
+		n += more - 1
+	}
+	return strings.ToLower(args[0]), n
+}
+
+type redisReplyState struct {
+	db                        int
+	resp3                     bool
+	classic, patterns, shards int
+	classicUnknown            bool
+}
+
+func (s *redisReplyState) subscribed() bool {
+	return s.classic > 0 || s.shards > 0
+}
+
+func (s *redisReplyState) apply(command string, args []string, v respVal) {
+	switch command {
+	case "select":
+		if len(args) == 2 && v.typ == '+' && v.str == "OK" {
+			if db, err := strconv.Atoi(args[1]); err == nil && db >= 0 {
+				s.db = db
+			}
+		}
+	case "hello":
+		if v.typ == '%' || v.typ == '*' {
+			s.resp3 = v.typ == '%'
+		}
+	case "reset":
+		if v.typ == '+' && v.str == "RESET" {
+			*s = redisReplyState{}
+		}
+	}
+}
+
+type redisAck struct {
+	tag   string
+	count int
+	empty bool
+}
+
+func redisSubscriptionAck(v respVal, tag string) (redisAck, bool) {
+	if len(v.arr) != 3 || v.arr[2].typ != ':' {
+		return redisAck{}, false
+	}
+	switch tag {
+	case "subscribe", "psubscribe", "ssubscribe", "unsubscribe", "punsubscribe", "sunsubscribe":
+		channel := v.arr[1]
+		count, err := strconv.Atoi(v.arr[2].str)
+		if err == nil && count >= 0 && (channel.typ == '$' || channel.typ == '_') {
+			return redisAck{tag: tag, count: count, empty: channel.null}, true
+		}
+	}
+	return redisAck{}, false
+}
+
+// Classic Pub/Sub reports the combined channel/pattern count; shard Pub/Sub
+// reports its own. Track the deltas per family without retaining channel names.
+func (s *redisReplyState) observe(ack redisAck) int {
+	if ack.tag == "ssubscribe" || ack.tag == "sunsubscribe" {
+		s.shards = ack.count
+		return s.shards
+	}
+	delta := ack.count - s.classic
+	pattern := ack.tag == "psubscribe" || ack.tag == "punsubscribe"
+	s.classic = ack.count
+	if pattern {
+		s.patterns += delta
+	}
+	if ack.count == 0 {
+		s.classicUnknown, s.patterns = false, 0
+	} else if delta < -1 || delta > 1 || s.patterns < 0 || s.patterns > s.classic {
+		s.classicUnknown = true
+	}
+	if s.classicUnknown {
+		return -1
+	}
+	if pattern {
+		return s.patterns
+	}
+	return s.classic - s.patterns
+}
+
+func redisError(message string) (kind string, slot *int, target string) {
+	code, rest, _ := strings.Cut(message, " ")
+	kind = strings.ToLower(code)
+	switch kind {
+	case "moved", "ask":
+		if fields := strings.Fields(rest); len(fields) == 2 {
+			n, err := strconv.Atoi(fields[0])
+			if err == nil && n >= 0 && n < 16384 && validRedisTarget(fields[1]) {
+				return kind, &n, fields[1]
+			}
+		}
+		return kind, nil, ""
+	case "wrongtype", "noauth", "oom", "loading", "busy":
+		return kind, nil, ""
+	default:
+		return "other", nil, ""
+	}
+}
+
+func validRedisTarget(target string) bool {
+	_, port, err := net.SplitHostPort(target)
+	if err != nil {
+		// Redis can announce an unbracketed IPv6 address.
+		i := strings.LastIndexByte(target, ':')
+		if i < 0 || net.ParseIP(target[:i]) == nil {
+			return false
+		}
+		port = target[i+1:]
+	}
+	n, err := strconv.ParseUint(port, 10, 16)
+	return err == nil && n != 0
 }
 
 // respVal is a parsed RESP2/RESP3 value. typ is the RESP type byte; 'i' marks an
@@ -153,7 +388,7 @@ func parseRESPDepth(br *bufio.Reader, depth int) (respVal, error) {
 	case '_': // RESP3 null
 		_, err := readCRLF(br)
 		return respVal{typ: t, null: true}, err
-	case '$', '=': // bulk string / RESP3 verbatim string (same framing)
+	case '$', '=', '!': // bulk string / RESP3 verbatim string or blob error
 		line, err := readCRLF(br)
 		if err != nil {
 			return respVal{}, err
@@ -441,7 +676,7 @@ func respTypeName(t byte) string {
 	switch t {
 	case '+', '$', '=':
 		return "string"
-	case '-':
+	case '-', '!':
 		return "error"
 	case ':':
 		return "integer"
@@ -486,7 +721,7 @@ func renderRedisReply(v respVal) (summary, body string, isErr bool) {
 	switch v.typ {
 	case '+':
 		return v.str, "+" + v.str, false
-	case '-':
+	case '-', '!':
 		return v.str, "-" + v.str, true
 	case ':':
 		return "(integer) " + v.str, ":" + v.str, false
@@ -524,19 +759,22 @@ func renderRedisReply(v respVal) (summary, body string, isErr bool) {
 	return "", "", false
 }
 
-// isRedisPush reports whether a reply is an unsolicited server push (a RESP3
-// push frame, or a RESP2 pub/sub message delivery) that has no matching request.
-func isRedisPush(v respVal) bool {
-	if v.typ == '>' {
-		return true
+func redisPubSubTag(v respVal) string {
+	if (v.typ == '>' || v.typ == '*') && len(v.arr) > 0 && (v.arr[0].typ == '$' || v.arr[0].typ == '+') {
+		return v.arr[0].str
 	}
-	if v.typ == '*' && len(v.arr) > 0 {
-		switch strings.ToLower(v.arr[0].str) {
-		case "message", "pmessage", "smessage":
-			return true
-		}
+	return ""
+}
+
+func redisMessage(v respVal, tag string) bool {
+	switch tag {
+	case "message", "smessage":
+		return len(v.arr) == 3
+	case "pmessage":
+		return len(v.arr) == 4
+	default:
+		return false
 	}
-	return false
 }
 
 func (p *pipeline) emitRedisPush(src, dst api.Endpoint, v respVal, proto api.Protocol) {

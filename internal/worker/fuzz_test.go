@@ -15,7 +15,6 @@ import (
 	"testing"
 
 	"github.com/google/gopacket/layers"
-	"github.com/pablocolson/k8shark/pkg/api"
 )
 
 // fuzzPipeline builds a throwaway sink+pipeline for one fuzz iteration.
@@ -25,16 +24,12 @@ func fuzzPipeline() (*pipeline, *sink) {
 }
 
 func FuzzConsumeRedis(f *testing.F) {
-	f.Add([]byte("*1\r\n$4\r\nPING\r\n"))
-	f.Add([]byte("*3\r\n$3\r\nSET\r\n$3\r\nfoo\r\n$3\r\nbar\r\n"))
-	f.Add([]byte("$5\r\nvalue\r\n"))
-	f.Add([]byte("-ERR nope\r\n"))
-	f.Add([]byte("*-1\r\n"))
-	f.Fuzz(func(t *testing.T, data []byte) {
-		p, s := fuzzPipeline()
-		rNet, rTr, _, _ := flows(40000, redisPort)
-		p.consumeRedis(rNet, rTr, bytes.NewReader(data), true, api.ProtocolRedis)
-		drain(s)
+	f.Add([]byte("*1\r\n$4\r\nPING\r\n"), []byte("+PONG\r\n"))
+	f.Add([]byte("*3\r\n$3\r\nSET\r\n$3\r\nfoo\r\n$3\r\nbar\r\n"), []byte("+OK\r\n"))
+	f.Add([]byte("GET x\r\nGET y\r\nGET z\r\n"), []byte("$5\r\nvalue\r\n-MOVED 0 :6380\r\n*-1\r\n"))
+	f.Add([]byte("SUBSCRIBE a b\r\n"), []byte(">3\r\n$9\r\nsubscribe\r\n$1\r\na\r\n:1\r\n>3\r\n$9\r\nsubscribe\r\n$1\r\nb\r\n:2\r\n"))
+	f.Fuzz(func(t *testing.T, request, response []byte) {
+		fuzzTCPExchange(redisPort, request, response)
 	})
 }
 
@@ -48,6 +43,16 @@ func FuzzConsumePostgres(f *testing.F) {
 		rNet, rTr, _, _ := flows(40001, pgPort)
 		p.consumePostgres(rNet, rTr, bytes.NewReader(data), true)
 		drain(s)
+	})
+}
+
+func FuzzConsumeMemcached(f *testing.F) {
+	f.Add([]byte("gets a b\r\n"), []byte("VALUE a 0 5 10\r\nvalue\r\nEND\r\n"))
+	f.Add([]byte("set a 0 0 5 noreply\r\nvalue\r\nget b\r\n"), []byte("END\r\n"))
+	f.Add([]byte("cas a 0 0 1 4\r\nx\r\ndelete b\r\n"), []byte("EXISTS\r\nSERVER_ERROR failure\r\n"))
+	f.Add([]byte("\x80\x00"), []byte("\x81\x00"))
+	f.Fuzz(func(t *testing.T, request, response []byte) {
+		fuzzTCPExchange(memcachedPort, request, response)
 	})
 }
 

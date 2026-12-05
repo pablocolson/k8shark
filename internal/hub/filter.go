@@ -587,7 +587,8 @@ func valueMatcher(field, op, want string) (func(actual string) bool, error) {
 // numeric. Unknown and dynamic fields intentionally return nil so relational
 // comparisons retain the string/ParseFloat fallback in valueMatcher.
 func numericFieldGetter(field string) func(*api.Entry) (float64, bool) {
-	switch strings.ToLower(field) {
+	lower := strings.ToLower(field)
+	switch lower {
 	case "elapsedms", "elapsed", "latency":
 		return func(e *api.Entry) (float64, bool) { return float64(e.ElapsedMs), e.Pairing == "" }
 	case "src.port":
@@ -617,6 +618,18 @@ func numericFieldGetter(field string) func(*api.Entry) (float64, bool) {
 				return 0, false
 			}
 			return float64(e.Request.Redis.PipelineDepth), true
+		}
+	case "redis.slot":
+		return func(e *api.Entry) (float64, bool) {
+			if d := e.Response.Redis; d != nil && d.Slot != nil {
+				return float64(*d.Slot), true
+			}
+			return 0, false
+		}
+	case "memcached.keys", "memcached.hits", "memcached.valuebytes":
+		return func(e *api.Entry) (float64, bool) {
+			n, ok := memcachedNumber(e, lower)
+			return float64(n), ok
 		}
 	case "mysql.error":
 		return func(e *api.Entry) (float64, bool) {
@@ -981,6 +994,48 @@ func fieldGetter(field string) func(*api.Entry) string {
 			}
 			return ""
 		}
+	case "redis.errorkind", "redis.slot", "redis.redirecttarget":
+		return func(e *api.Entry) string {
+			d := e.Response.Redis
+			if d == nil {
+				return ""
+			}
+			switch lower {
+			case "redis.errorkind":
+				return d.ErrorKind
+			case "redis.redirecttarget":
+				return d.RedirectTarget
+			default:
+				if d.Slot != nil {
+					return strconv.Itoa(*d.Slot)
+				}
+				return ""
+			}
+		}
+	case "memcached.command":
+		return func(e *api.Entry) string {
+			if d := e.Request.Memcached; d != nil {
+				return d.Command
+			}
+			return ""
+		}
+	case "memcached.outcome":
+		return func(e *api.Entry) string {
+			if d := e.Response.Memcached; d != nil {
+				return d.Outcome
+			}
+			if d := e.Request.Memcached; d != nil {
+				return d.Outcome
+			}
+			return ""
+		}
+	case "memcached.keys", "memcached.hits", "memcached.valuebytes":
+		return func(e *api.Entry) string {
+			if n, ok := memcachedNumber(e, lower); ok {
+				return strconv.FormatInt(n, 10)
+			}
+			return ""
+		}
 	case "postgres.error", "pg.code":
 		return func(e *api.Entry) string {
 			if e.Response.Postgres != nil && e.Response.Postgres.Error != nil {
@@ -1254,8 +1309,28 @@ func fieldGetter(field string) func(*api.Entry) string {
 	}
 }
 
-// l4Int reads an int field off e.L4, returning "" (not "0") when L4 is absent so
-// numeric comparisons don't spuriously match on missing data.
+func memcachedNumber(e *api.Entry, field string) (int64, bool) {
+	req, resp := e.Request.Memcached, e.Response.Memcached
+	switch field {
+	case "memcached.keys":
+		if req != nil && req.Keys > 0 {
+			return int64(req.Keys), true
+		}
+	case "memcached.hits":
+		if resp != nil && resp.Hits != nil {
+			return int64(*resp.Hits), true
+		}
+	case "memcached.valuebytes":
+		if resp != nil && resp.ValueBytes != nil {
+			return *resp.ValueBytes, true
+		}
+		if req != nil && req.ValueBytes != nil {
+			return *req.ValueBytes, true
+		}
+	}
+	return 0, false
+}
+
 func kafkaErrorCode(e *api.Entry) (int, bool) {
 	k := e.Response.Kafka
 	if k == nil || (k.ErrorCode == 0 && k.DecodeState != api.KafkaDecoded) {
@@ -1264,6 +1339,8 @@ func kafkaErrorCode(e *api.Entry) (int, bool) {
 	return k.ErrorCode, true
 }
 
+// l4Int reads an int field off e.L4, returning "" (not "0") when L4 is absent so
+// numeric comparisons don't spuriously match on missing data.
 func l4Int(e *api.Entry, get func(*api.L4Info) int) string {
 	if e.L4 == nil {
 		return ""

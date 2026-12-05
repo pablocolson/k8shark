@@ -9,20 +9,21 @@ import "time"
 type Protocol string
 
 const (
-	ProtocolHTTP     Protocol = "http"
-	ProtocolDNS      Protocol = "dns"
-	ProtocolRedis    Protocol = "redis"
-	ProtocolValkey   Protocol = "valkey" // Redis-compatible RESP; distinguished only by config
-	ProtocolPostgres Protocol = "postgres"
-	ProtocolMySQL    Protocol = "mysql"   // MySQL / MariaDB client-server protocol
-	ProtocolMongo    Protocol = "mongodb" // MongoDB wire protocol (label matches wellKnownPorts)
-	ProtocolKafka    Protocol = "kafka"   // Kafka wire protocol (label matches wellKnownPorts)
-	ProtocolAMQP     Protocol = "amqp"    // RabbitMQ / AMQP 0-9-1
-	ProtocolWS       Protocol = "ws"      // WebSocket frames after an HTTP 101 Upgrade (RFC 6455)
-	ProtocolTCP      Protocol = "tcp"     // generic L4 flow (undissected TCP)
-	ProtocolUDP      Protocol = "udp"     // generic L4 flow (non-DNS UDP)
-	ProtocolICMP     Protocol = "icmp"    // ICMP echo / errors
-	ProtocolCilium   Protocol = "cilium"  // Cilium policy verdict / drop event, streamed from Hubble (not captured)
+	ProtocolHTTP      Protocol = "http"
+	ProtocolDNS       Protocol = "dns"
+	ProtocolRedis     Protocol = "redis"
+	ProtocolValkey    Protocol = "valkey" // Redis-compatible RESP; distinguished only by config
+	ProtocolMemcached Protocol = "memcached"
+	ProtocolPostgres  Protocol = "postgres"
+	ProtocolMySQL     Protocol = "mysql"   // MySQL / MariaDB client-server protocol
+	ProtocolMongo     Protocol = "mongodb" // MongoDB wire protocol (label matches wellKnownPorts)
+	ProtocolKafka     Protocol = "kafka"   // Kafka wire protocol (label matches wellKnownPorts)
+	ProtocolAMQP      Protocol = "amqp"    // RabbitMQ / AMQP 0-9-1
+	ProtocolWS        Protocol = "ws"      // WebSocket frames after an HTTP 101 Upgrade (RFC 6455)
+	ProtocolTCP       Protocol = "tcp"     // generic L4 flow (undissected TCP)
+	ProtocolUDP       Protocol = "udp"     // generic L4 flow (non-DNS UDP)
+	ProtocolICMP      Protocol = "icmp"    // ICMP echo / errors
+	ProtocolCilium    Protocol = "cilium"  // Cilium policy verdict / drop event, streamed from Hubble (not captured)
 )
 
 // Endpoint is one side of a captured conversation.
@@ -95,16 +96,17 @@ type Payload struct {
 	// Full-fidelity extras (additive; protocol-specific sub-objects). Old
 	// front-ends ignore these; the canonical scalars above stay the values the
 	// IFL filter reads.
-	ContentType string       `json:"contentType,omitempty"`
-	Truncated   bool         `json:"truncated,omitempty"` // Body was cut at the capture cap
-	Raw         *RawView     `json:"raw,omitempty"`
-	HTTP        *HTTPDetail  `json:"http,omitempty"`
-	DNS         *DNSDetail   `json:"dns,omitempty"`
-	Redis       *RedisDetail `json:"redis,omitempty"`
-	Postgres    *PGDetail    `json:"postgres,omitempty"`
-	MySQL       *MySQLDetail `json:"mysql,omitempty"`
-	Mongo       *MongoDetail `json:"mongo,omitempty"`
-	Kafka       *KafkaDetail `json:"kafka,omitempty"`
+	ContentType string           `json:"contentType,omitempty"`
+	Truncated   bool             `json:"truncated,omitempty"` // Body was cut at the capture cap
+	Raw         *RawView         `json:"raw,omitempty"`
+	HTTP        *HTTPDetail      `json:"http,omitempty"`
+	DNS         *DNSDetail       `json:"dns,omitempty"`
+	Redis       *RedisDetail     `json:"redis,omitempty"`
+	Memcached   *MemcachedDetail `json:"memcached,omitempty"`
+	Postgres    *PGDetail        `json:"postgres,omitempty"`
+	MySQL       *MySQLDetail     `json:"mysql,omitempty"`
+	Mongo       *MongoDetail     `json:"mongo,omitempty"`
+	Kafka       *KafkaDetail     `json:"kafka,omitempty"`
 }
 
 // AMQPDetail describes the scope of a standalone AMQP method.
@@ -213,12 +215,24 @@ type DNSDetail struct {
 
 // RedisDetail is the rich RESP request/response extras.
 type RedisDetail struct {
-	Args          []string          `json:"args,omitempty"`          // full command incl. every arg (request)
-	Reply         string            `json:"reply,omitempty"`         // fully rendered reply (response)
-	ReplyType     string            `json:"replyType,omitempty"`     // "string"|"array"|"error"|"integer"|"map"|"set"|"push"|"null"
-	DBIndex       int               `json:"dbIndex,omitempty"`       // tracked from SELECT n
-	PipelineDepth int               `json:"pipelineDepth,omitempty"` // outstanding pipelined requests when this one was queued
-	Attributes    map[string]string `json:"attributes,omitempty"`    // RESP3 |attribute pairs
+	Args           []string          `json:"args,omitempty"`          // full command incl. every arg (request)
+	Reply          string            `json:"reply,omitempty"`         // fully rendered reply (response)
+	ReplyType      string            `json:"replyType,omitempty"`     // "string"|"array"|"error"|"integer"|"map"|"set"|"push"|"null"
+	DBIndex        int               `json:"dbIndex,omitempty"`       // tracked from successful SELECT n
+	PipelineDepth  int               `json:"pipelineDepth,omitempty"` // outstanding pipelined requests when this one was queued
+	Attributes     map[string]string `json:"attributes,omitempty"`    // RESP3 |attribute pairs
+	ErrorKind      string            `json:"errorKind,omitempty"`
+	Slot           *int              `json:"slot,omitempty"` // non-nil on a parsed cluster redirect, including slot 0
+	RedirectTarget string            `json:"redirectTarget,omitempty"`
+}
+
+// MemcachedDetail carries counts and outcomes only; keys and values are not retained.
+type MemcachedDetail struct {
+	Command    string `json:"command,omitempty"`
+	Outcome    string `json:"outcome,omitempty"`
+	Keys       int    `json:"keys,omitempty"`       // requested retrieval keys
+	Hits       *int   `json:"hits,omitempty"`       // returned values, including zero on a miss
+	ValueBytes *int64 `json:"valueBytes,omitempty"` // submitted (storage) or returned (retrieval)
 }
 
 // PGColumn is one RowDescription column.

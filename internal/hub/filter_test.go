@@ -56,6 +56,52 @@ func TestCompileFilter(t *testing.T) {
 	}
 }
 
+func TestRedisRedirectFilters(t *testing.T) {
+	e := &api.Entry{Response: api.Payload{Redis: &api.RedisDetail{
+		ErrorKind: "moved", Slot: new(int), RedirectTarget: "cache:6380",
+	}}}
+	for _, expr := range []string{
+		`redis.errorKind == "moved"`, `redis.slot == 0`, `redis.slot < 1`,
+		`redis.redirectTarget == "cache:6380"`,
+	} {
+		pred, err := CompileFilter(expr)
+		if err != nil {
+			t.Errorf("%s: %v", expr, err)
+		} else if !pred(e) || pred(&api.Entry{}) {
+			t.Errorf("%s: must match only the redirect", expr)
+		}
+	}
+}
+
+func TestMemcachedFilters(t *testing.T) {
+	miss := &api.Entry{
+		Request:  api.Payload{Memcached: &api.MemcachedDetail{Command: "gets", Keys: 3}},
+		Response: api.Payload{Memcached: &api.MemcachedDetail{Outcome: "miss", Hits: new(int), ValueBytes: new(int64)}},
+	}
+	oneWay := &api.Entry{
+		Request: api.Payload{Memcached: &api.MemcachedDetail{Command: "set", Outcome: "noreply", ValueBytes: new(int64(250))}},
+	}
+	for _, tt := range []struct {
+		expr string
+		want *api.Entry
+	}{
+		{`memcached.command == "gets" and memcached.keys >= 3`, miss},
+		{`memcached.hits == 0 and memcached.valueBytes < 1 and memcached.outcome == "miss"`, miss},
+		{`memcached.outcome == "noreply" and memcached.valueBytes > 150`, oneWay},
+	} {
+		pred, err := CompileFilter(tt.expr)
+		if err != nil {
+			t.Errorf("%s: %v", tt.expr, err)
+			continue
+		}
+		for _, e := range []*api.Entry{miss, oneWay, {}} {
+			if pred(e) != (e == tt.want) {
+				t.Errorf("%s: wrong result for %+v", tt.expr, e)
+			}
+		}
+	}
+}
+
 // TestNamespaceFilter exercises the bare "namespace"/"ns" field, which
 // matches either src or dst rather than a single struct field — sample()
 // isn't useful here since both sides share the same namespace, so this uses

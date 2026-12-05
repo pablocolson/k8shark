@@ -71,6 +71,8 @@ type pipeline struct {
 	// {5672: true}.
 	amqpPorts map[int]bool
 
+	memcachedPorts map[int]bool // extra Memcached text dispatch ports
+
 	// Capture-depth bounds (per direction). Defaults from config; overridden by
 	// applyCaptureOpts from the worker Options.
 	captureBodies bool
@@ -720,6 +722,8 @@ func (p *pipeline) consumeStreamID(c connID, r io.Reader) {
 		return
 	}
 	switch {
+	case p.isMemcachedPort(dst) || p.isMemcachedPort(src):
+		p.consumeMemcachedID(c, r, p.isMemcachedPort(dst))
 	case dst == pgPort || src == pgPort:
 		p.consumePostgresID(c, r, dst == pgPort)
 	case dst == mysqlPort || src == mysqlPort:
