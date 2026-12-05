@@ -80,6 +80,7 @@ generates one by default), pass it with `--hub-token` or the
 | `diff_traffic` | What changed between two time windows (volume, error-rate, p95 deltas per group). |
 | `find_error_clusters` | Error/warning entries grouped by signature, with example entry IDs. |
 | `find_policy_verdicts` | Cilium/Hubble verdicts (`GET /api/policy-verdicts`), optionally correlated with one captured entry. See below. |
+| `compare_http_examples` | A failing HTTP entry next to the nearest retained success on the same route (`GET /api/entry/{id}/comparison`). See below. |
 | `list_entries` | Filtered entries with newest or slowest ordering and cursor pagination. |
 | `get_entry` | One entry's summary, or captured headers, bodies and raw samples with `detail=full`. |
 | `get_workers` | Per-node capture status: ring drops, TLS capture, paused state. |
@@ -196,3 +197,26 @@ A `DROPPED` verdict does not by itself mean a policy denied the flow.
 
 Cilium emits verdicts for new flows and drops, so an allowed long-lived
 connection may have no verdict at all.
+
+## Comparing a failure with a success
+
+`compare_http_examples` (`failure_id`, `since`, `until`, `same_caller`) calls
+`GET /api/entry/{id}/comparison` (REST `sameCaller`). The hub finds the
+nearest retained HTTP entry in time that has the same destination, `Host`,
+method and path. The query string is ignored. The entry must be paired and
+successful (status below 400). With `same_caller`, it must also have the same
+source.
+
+The result contains:
+
+- `failure` and `success`: compact records.
+- `matchedOn` and `timeDeltaMs`.
+- `differences`: the query strings, caller, status code, latency, request
+  size, and header names present on only one side. Header values are not
+  compared.
+- `coverage`: the retained span and the counts of other same-route calls,
+  successes and failures.
+
+When no success exists, `success` is null and `reason` says whether every
+same-route call failed or there were no other calls. Only HTTP entries are
+supported; an expired ID returns a tool error.

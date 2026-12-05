@@ -578,6 +578,23 @@ func (s *Server) registerTools() {
 			handler: s.handleFindPolicyVerdicts,
 		},
 		{
+			name: "compare_http_examples",
+			description: "Pair a failing HTTP entry with the nearest retained successful call to the same destination, " +
+				"host, method and path (query ignored), and list what differs (query, caller, status, latency, header " +
+				"names). success is null with a reason when none exists; coverage counts same-route successes/failures.",
+			inputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"failure_id":  map[string]any{"type": "string", "description": "ID of the failing HTTP entry."},
+					"since":       sinceProp,
+					"until":       untilProp,
+					"same_caller": map[string]any{"type": "boolean", "description": "Only compare against calls from the same source workload (default false)."},
+				},
+				"required": []string{"failure_id"},
+			},
+			handler: s.handleCompareHTTPExamples,
+		},
+		{
 			name: "get_timeline",
 			description: "Bucket matching traffic into a fixed-step time series (entries, errors, warnings per bucket, " +
 				"zero-filled). The hub increases the bucket width for long ranges and reports the effective bucketSeconds.",

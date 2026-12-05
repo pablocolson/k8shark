@@ -103,7 +103,8 @@ user-visible capability.
 - **k8s enrichment**: IP → pod/Service name, namespace, workload (ReplicaSet → Deployment), late re-enrichment
   of entries seen before their pod; paused while on-demand capture is stopped.
 - **REST API**: `/api/entries` (filter, `since`/`until` half-open, cursor pagination, `sort=elapsedMs`),
-  `/api/entry/{id}`, `/api/stats`, `/api/stats/history`, `/api/summary` (group by workload/namespace/
+  `/api/entry/{id}`, `/api/entry/{id}/comparison` (nearest retained HTTP success on the same dst/host/method/
+  path, optional `sameCaller`, differences + same-route coverage), `/api/stats`, `/api/stats/history`, `/api/summary` (group by workload/namespace/
   `http_route`/any field, ranked by `count|errors|errorRate|p95|p50` before `limit`, `minCount`),
   `/api/error-clusters` (namespace-qualified signatures, baseline seen/absent/unknown), `/api/traffic/diff`
   (two windows or `lookback`, coverage-aware novelty), `/api/timeline`, `/api/graph` (service graph, ranked and bounded),
@@ -166,7 +167,7 @@ user-visible capability.
 - Tools: `get_stats`, `list_entries` (bounded JSON pages, `nextCursor`, `sort: newest|slowest`), `get_entry`
   (`detail: summary|full`), `get_traffic_summary` (ranked), `get_service_graph` (bounded, `totalEdges`),
   `diff_traffic` (hub-side, coverage-aware), `find_error_clusters` (hub-side, baseline), `find_policy_verdicts`
-  (Cilium drop evidence, coverage-aware), `get_timeline`
+  (Cilium drop evidence, coverage-aware), `compare_http_examples` (failure vs nearest success), `get_timeline`
   (auto-coarsened buckets), `get_workers`, `get_capture_status` (continuous vs on-demand session state + worker
   capturing/paused rollup, so "no traffic" is distinguishable from "capture off"), `list_filter_fields`, `list_namespaces`, `list_workloads`, gated
   `start_pcap`/`export_pcap` (`--allow-capture`, single rolling `latest.pcap`).
