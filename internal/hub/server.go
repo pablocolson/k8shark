@@ -1545,13 +1545,23 @@ func (s *Server) handleTimeline(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// handleGraph serves GET /api/graph?filter=&since=&until=&focus=, aggregating
+// handleGraph serves GET /api/graph?filter=&since=&until=&focus=&limit=, aggregating
 // the buffered entries into the service call graph: one directed src→dst edge
 // per node pair with counts, error/warning totals and latency percentiles.
 // focus restricts to edges touching one service, matched against either
 // endpoint's workload, name, or namespace-qualified node label. See
 // serviceGraph (graph.go).
 func (s *Server) handleGraph(w http.ResponseWriter, r *http.Request) {
+	query := r.URL.Query()
+	limit := defaultGraphLimit
+	if v := query.Get("limit"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			http.Error(w, "limit must be an integer", http.StatusBadRequest)
+			return
+		}
+		limit = clampInt(n, 1, maxGraphLimit)
+	}
 	pred, err := s.queryPredicate(r)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
@@ -1560,7 +1570,10 @@ func (s *Server) handleGraph(w http.ResponseWriter, r *http.Request) {
 	key := "graph:" + r.URL.RequestURI()
 	body, err := s.cachedAgg(key, func() ([]byte, error) {
 		entries := s.store.recent(s.store.capacity, pred)
-		return json.Marshal(map[string]any{"edges": serviceGraph(entries, r.URL.Query().Get("focus"))})
+		edges := serviceGraph(entries, query.Get("focus"))
+		return json.Marshal(graphResponse{
+			Edges: edges[:min(len(edges), limit)], TotalEdges: len(edges), Truncated: len(edges) > limit,
+		})
 	})
 	if err != nil {
 		http.Error(w, "encode graph: "+err.Error(), http.StatusInternalServerError)

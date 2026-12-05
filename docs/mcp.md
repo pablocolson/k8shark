@@ -75,6 +75,7 @@ generates one by default), pass it with `--hub-token` or the
 |------|---------|
 | `get_stats` | Current totals: entries/sec, per-protocol and per-status counts, workers. |
 | `get_traffic_summary` | Aggregates per workload/namespace/field: volume, error rate, p50/p95/max latency. |
+| `get_service_graph` | Directed service dependencies, busiest first. `/api/graph` and the tool default to 50 edges (`limit` clamped to 1–500) and return `totalEdges` before the limit and `truncated` when edges were omitted. |
 | `get_timeline` | Bucketed entries/errors/warnings over a time window. |
 | `diff_traffic` | What changed between two time windows (volume, error-rate, p95 deltas per group). |
 | `find_error_clusters` | Error/warning entries grouped by signature, with example entry IDs. |
@@ -86,9 +87,10 @@ generates one by default), pass it with `--hub-token` or the
 | `start_pcap` | Placeholder, only registered with `--allow-capture`. |
 
 All tools except `start_pcap` are annotated `readOnlyHint: true`, so clients
-that understand annotations can auto-approve them. Tool output is capped at
-100 KB with an explicit truncation notice; `list_entries` pages with
-`before_seq` when a page is full.
+that understand annotations can auto-approve them. Oversized JSON results
+return a structured tool error rather than partial JSON. Plain-text payloads
+over 100 KB get a truncation notice; `list_entries` pages with `before_seq`
+when a page is full.
 
 ## Notes
 

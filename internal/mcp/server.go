@@ -260,6 +260,11 @@ func (s *Server) callTool(ctx context.Context, req rpcRequest) rpcResponse {
 		s.log.Warn("tool failed", "tool", p.Name, "err", err)
 		return s.ok(req.ID, toolError(err.Error()))
 	}
+	if len(text) > maxToolTextBytes && json.Valid([]byte(text)) {
+		return s.ok(req.ID, toolError(fmt.Sprintf(
+			`{"error":"JSON result exceeds the tool output limit; narrow the filter or use a smaller limit","truncated":true,"maxBytes":%d,"originalBytes":%d}`,
+			maxToolTextBytes, len(text))))
+	}
 	return s.ok(req.ID, toolResult(capText(text), false))
 }
 
@@ -268,9 +273,8 @@ func (s *Server) callTool(ctx context.Context, req rpcRequest) rpcResponse {
 // big) can't blow past the calling agent's context window.
 const maxToolTextBytes = 100_000
 
-// capText truncates s to at most maxToolTextBytes (at a valid UTF-8
-// boundary), appending an explicit notice — never a silent, misleadingly
-// "complete-looking" cut — that also says how to get a smaller result.
+// capText caps the plain-text payload at a valid UTF-8 boundary, then
+// appends a notice explaining how to get a smaller result.
 func capText(s string) string {
 	if len(s) <= maxToolTextBytes {
 		return s
@@ -432,7 +436,8 @@ func (s *Server) registerTools() {
 			name: "get_service_graph",
 			description: "Get the service dependency graph from buffered traffic: one directed src→dst edge per " +
 				"workload pair (falling back to pod/service name, then IP) with call count, error/warning counts and " +
-				"latency percentiles (p50/p95/max), busiest edges first. Use it to walk the call chain around an " +
+				"latency percentiles (p50/p95/max), busiest edges first. totalEdges counts all matching edges before " +
+				"the limit; truncated is true if only the busiest subset is returned. Use it to walk the call chain around an " +
 				"incident — who calls the failing service, and what does it call downstream — before assigning blame " +
 				"to a single hop. Pass focus to restrict to edges touching one service.",
 			inputSchema: map[string]any{
@@ -441,6 +446,10 @@ func (s *Server) registerTools() {
 					"filter": map[string]any{"type": "string", "description": filterDesc},
 					"since":  sinceProp,
 					"until":  untilProp,
+					"limit": map[string]any{
+						"type":        "integer",
+						"description": "Maximum edges to return (default 50, clamped to 1–500).",
+					},
 					"focus": map[string]any{
 						"type": "string",
 						"description": "Restrict to edges where one endpoint is this service, matched exactly " +
@@ -698,6 +707,7 @@ func (s *Server) handleTrafficSummary(ctx context.Context, args map[string]any) 
 // edges with per-edge counts and latency percentiles, aggregated hub-side.
 func (s *Server) handleGetServiceGraph(ctx context.Context, args map[string]any) (string, error) {
 	q := url.Values{}
+	q.Set("limit", strconv.Itoa(argInt(args, "limit", 50)))
 	if f := argString(args, "filter"); f != "" {
 		q.Set("filter", f)
 	}
