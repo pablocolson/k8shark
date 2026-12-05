@@ -107,7 +107,8 @@ user-visible capability.
   path, optional `sameCaller`, differences + same-route coverage), `/api/stats`, `/api/stats/history`, `/api/summary` (group by workload/namespace/
   `http_route`/any field, ranked by `count|errors|errorRate|p95|p50` before `limit`, `minCount`),
   `/api/error-clusters` (namespace-qualified signatures, baseline seen/absent/unknown), `/api/traffic/diff`
-  (two windows or `lookback`, coverage-aware novelty), `/api/timeline`, `/api/graph` (service graph, ranked and bounded),
+  (two windows or `lookback`, coverage-aware novelty), `/api/timeline`, `/api/graph` (service graph, ranked and bounded;
+  `direction=outbound|inbound` around `focus`, `examples=true`, per-edge `protocols`, `focusCandidates`),
   `/api/pcap` (synthesized pcap), `/api/workers`, `/api/fields`, `/api/policies`, `/api/appsec`,
   `/api/namespaces/flows`, capture session endpoints.
 - **WebSocket fan-out** to dashboards with live server-side filters (`MsgFilter`), shared batch bytes per
@@ -165,7 +166,8 @@ user-visible capability.
 
 ### MCP server (`k8shark mcp`, stdio JSON-RPC, no SDK)
 - Tools: `get_stats`, `list_entries` (bounded JSON pages, `nextCursor`, `sort: newest|slowest`), `get_entry`
-  (`detail: summary|full`), `get_traffic_summary` (ranked), `get_service_graph` (bounded, `totalEdges`),
+  (`detail: summary|full`), `get_traffic_summary` (ranked), `get_service_graph` (bounded, `totalEdges`, `direction`, `rank_by`,
+  `include_examples`, per-edge protocols, candidates for an ambiguous focus),
   `diff_traffic` (hub-side, coverage-aware), `find_error_clusters` (hub-side, baseline), `find_policy_verdicts`
   (Cilium drop evidence, coverage-aware), `compare_http_examples` (failure vs nearest success),
   `get_namespace_flows` (crossings, `unexpected_only`, bounded edges, explicit `enabled=false`), `get_appsec_status`

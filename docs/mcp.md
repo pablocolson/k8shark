@@ -75,7 +75,7 @@ generates one by default), pass it with `--hub-token` or the
 |------|---------|
 | `get_stats` | Current totals: entries/sec, per-protocol and per-status counts, workers. |
 | `get_traffic_summary` | Aggregates per workload/namespace/field: volume, error rate, p50/p95/max latency. See how group counts work below. |
-| `get_service_graph` | Directed service dependencies, busiest first. `/api/graph` and the tool default to 50 edges (`limit` clamped to 1–500) and return `totalEdges` before the limit and `truncated` when edges were omitted. |
+| `get_service_graph` | Directed service dependencies. `/api/graph` and the tool default to 50 edges (`limit` clamped to 1–500) and return `totalEdges` before the limit and `truncated` when edges were omitted. Each edge has per-protocol counts. With `focus`, `direction` (`outbound`, `inbound`, `both`; REST `direction`) keeps edges leaving or entering that service. `rank_by` (`volume`, `errors`, `p95`; REST `rank`) orders edges before the limit, and `include_examples` (REST `examples=true`) adds one `exampleId` per edge: the newest error, else the newest entry. When an unqualified `focus` such as `api` matches several services, the hub reports `focusCandidates` and the tool returns `ambiguous: true` with the candidates instead of merged edges. |
 | `get_timeline` | Bucketed entries/errors/warnings over a time window, with the effective bucket width. |
 | `diff_traffic` | What changed between two time windows (volume, error-rate, p95 deltas per group). |
 | `find_error_clusters` | Error/warning entries grouped by signature, with example entry IDs. |

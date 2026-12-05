@@ -482,11 +482,12 @@ func (s *Server) registerTools() {
 		{
 			name: "get_service_graph",
 			description: "Get the service dependency graph from buffered traffic: one directed src→dst edge per " +
-				"workload pair (falling back to pod/service name, then IP) with call count, error/warning counts and " +
-				"latency percentiles (p50/p95/max), busiest edges first. totalEdges counts all matching edges before " +
-				"the limit; truncated is true if only the busiest subset is returned. Use it to walk the call chain around an " +
-				"incident — who calls the failing service, and what does it call downstream — before assigning blame " +
-				"to a single hop. Pass focus to restrict to edges touching one service.",
+				"workload pair (falling back to pod/service name, then IP) with call count, error/warning counts, " +
+				"per-protocol counts and latency percentiles (p50/p95/max), ranked by rank_by. totalEdges counts all " +
+				"matching edges before the limit; truncated is true if only a subset is returned. Use it to walk the call " +
+				"chain around an incident before assigning blame to a single hop: focus on a service, then direction=" +
+				"inbound for its callers or outbound for its dependencies. If an unqualified focus names several " +
+				"services, the result lists candidates instead of edges.",
 			inputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -503,6 +504,9 @@ func (s *Server) registerTools() {
 							"against its workload, pod/service name, or namespace-qualified label (e.g. \"checkout\" " +
 							"or \"shop/checkout\").",
 					},
+					"direction":        map[string]any{"type": "string", "enum": []string{"both", "outbound", "inbound"}, "description": "With focus: edges leaving it (outbound), entering it (inbound) or both (default)."},
+					"rank_by":          map[string]any{"type": "string", "enum": []string{"volume", "errors", "p95"}, "description": "Edge ranking before the limit (default volume)."},
+					"include_examples": map[string]any{"type": "boolean", "description": "Add one exampleId per edge (newest error, else newest entry)."},
 				},
 			},
 			handler: s.handleGetServiceGraph,
@@ -796,10 +800,39 @@ func (s *Server) handleGetServiceGraph(ctx context.Context, args map[string]any)
 		q.Set("filter", f)
 	}
 	setTimeArgs(q, args)
-	if f := argString(args, "focus"); f != "" {
-		q.Set("focus", f)
+	focus := argString(args, "focus")
+	if focus != "" {
+		q.Set("focus", focus)
 	}
-	return s.getPretty(ctx, "/api/graph?"+q.Encode(), "graph")
+	if d := argString(args, "direction"); d != "" && d != "both" {
+		if focus == "" {
+			return "", fmt.Errorf("direction %s requires focus", d)
+		}
+		q.Set("direction", d)
+	}
+	if r := argString(args, "rank_by"); r != "" {
+		q.Set("rank", r)
+	}
+	if v, ok := args["include_examples"].(bool); ok && v {
+		q.Set("examples", "true")
+	}
+	var graph map[string]any
+	if err := s.getJSON(ctx, "/api/graph?"+q.Encode(), &graph); err != nil {
+		return "", err
+	}
+	// An unqualified name matching several nodes (e.g. "api" in two
+	// namespaces) would merge unrelated services: return the candidates.
+	if cands, ok := graph["focusCandidates"].([]any); ok && len(cands) > 1 && !strings.Contains(focus, "/") {
+		return marshalPretty(map[string]any{
+			"edges":      []any{},
+			"ambiguous":  true,
+			"focus":      focus,
+			"candidates": cands,
+			"hint":       "focus matches several services; call again with one candidate label as focus",
+		}, "graph")
+	}
+	delete(graph, "focusCandidates")
+	return marshalPretty(graph, "graph")
 }
 
 // handleTimeline proxies /api/timeline: zero-filled per-bucket entry/error
