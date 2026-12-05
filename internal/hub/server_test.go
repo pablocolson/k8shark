@@ -354,6 +354,36 @@ func TestFlushBroadcastGroupsByFilter(t *testing.T) {
 	}
 }
 
+func TestFlushBroadcastKeepsEntryThatMatchesAgainInSameBatch(t *testing.T) {
+	s := New(discardLogger(), Options{})
+	c := &frontClient{
+		send: make(chan []byte, 1),
+		pred: func(e *api.Entry) bool { return e.Status == "success" },
+	}
+	s.frontClients[c] = struct{}{}
+	original := &api.Entry{ID: "entry", Seq: 1, Status: "success"}
+	excluded := &api.Entry{ID: "entry", Seq: 1, Rev: 1, Status: "error"}
+	matching := &api.Entry{ID: "entry", Seq: 1, Rev: 2, Status: "success"}
+	raw, err := json.Marshal(matching)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.pending = []pendingEntry{{entry: excluded, prev: original}, {entry: matching, raw: raw, prev: excluded}}
+	s.flushBroadcast()
+	select {
+	case frame := <-c.send:
+		var got api.Envelope
+		if err := json.Unmarshal(frame, &got); err != nil {
+			t.Fatal(err)
+		}
+		if len(got.Entries) != 1 || got.Entries[0].Rev != matching.Rev || len(got.RemovedIDs) != 0 || len(got.Retracted) != 0 {
+			t.Fatalf("want the final matching revision without a retraction, got %+v", got)
+		}
+	default:
+		t.Fatal("no live batch sent")
+	}
+}
+
 // The per-client send queue is bounded by bytes as well as by slot count, so
 // one stalled tab can't pin hundreds of megabytes of batch frames.
 func TestTrySendByteBudget(t *testing.T) {

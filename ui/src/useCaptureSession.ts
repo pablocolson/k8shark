@@ -1,6 +1,10 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 
+// The hub answers from its last reconcile pass (every 5s), so a settled session
+// has nothing newer to say before then. Transitions and errors poll faster, to
+// pick up that pass soon after it lands.
 const POLL_MS = 2_000;
+const SETTLED_POLL_MS = 5_000;
 
 export interface CaptureSession {
   enabled: boolean;
@@ -12,6 +16,7 @@ export interface CaptureSession {
   defaultDuration: string;
   maxDuration: string;
   idleTimeout?: string;
+  observedAt?: string;
 }
 
 // A 404 means an older/default hub, where the existing capture-pause control
@@ -30,7 +35,10 @@ export function useCaptureSession() {
       if (data) { setSession(data); setError(""); }
     } catch { setError("Unable to reach the hub while checking capture session."); }
   }, []);
-  useEffect(() => { load(); const id = setInterval(load, POLL_MS); return () => clearInterval(id); }, [load]);
+  const settled = !error && (session?.state === "running" || session?.state === "stopped");
+  const pollMs = settled ? SETTLED_POLL_MS : POLL_MS;
+  useEffect(() => { void load(); }, [load]);
+  useEffect(() => { const id = setInterval(load, pollMs); return () => clearInterval(id); }, [load, pollMs]);
   const mutate = useCallback(async (path: string, duration?: string) => {
     try {
       const r = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: duration ? JSON.stringify({ duration }) : undefined });

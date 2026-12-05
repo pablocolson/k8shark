@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { trafficParams, type HistoricalRange } from "./query";
-import type { Entry, Envelope, Stats, StatsPoint } from "./types";
+import type { Entry, EntryRef, Envelope, Stats, StatsPoint } from "./types";
 
 export const MAX_ENTRIES = 2000;
 
@@ -60,48 +60,80 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : "Unable to load entries.";
 }
 
-// flushUpdater builds the setEntries updater one flush uses: prepend this
-// frame's batch (already newest-first) and trim to the cap. Factored out of
-// flush() — and exported — purely so it can be invoked repeatedly in a test:
-// React treats an updater as a pure function of `prev` and may call it more
-// than once for a single update, so it must not mutate the captured batch.
-// (This used to end up doing `batch.reverse().concat(prev)`, which silently
-// re-ordered the batch oldest-first on the second call.)
-function correctionRank(entry: Entry): number {
-  return (entry.httpStreamRevision ? 2 : 0) + (entry.appsec ? 1 : 0);
+// --- merging corrections ---------------------------------------------------
+// The hub republishes corrections as a higher rev of the same (id, seq).
+// A row that stops matching is named in the batch's retractions.
+
+// Mirrors the hub's replayHistory limit: a list at least this long may have
+// older matches that were never sent.
+const HISTORY_REPLAY = 500;
+
+const entryKey = (e: EntryRef) => `${e.seq ?? 0}:${e.id}`;
+
+// Legacy hubs mark HTTP and AppSec corrections without a revision number.
+const legacyCorrectionRank = (entry: Entry) =>
+  (entry.httpStreamRevision ? 2 : 0) + (entry.appsec ? 1 : 0);
+
+const supersedes = (a: Entry, b: Entry) =>
+  ((a.rev ?? 0) - (b.rev ?? 0) || legacyCorrectionRank(a) - legacyCorrectionRank(b)) >= 0;
+
+// mergeEntries is an ordered upsert of a newest-first batch into the
+// newest-first list, keyed by (id, seq). Pure: inputs are left untouched.
+export function mergeEntries(prev: Entry[], batch: Entry[]): Entry[] {
+  const incoming = new Map<string, Entry>();
+  for (const e of batch) {
+    const seen = incoming.get(entryKey(e));
+    if (!seen || !supersedes(seen, e)) incoming.set(entryKey(e), e);
+  }
+  // A row already on screen keeps its place.
+  const kept = prev.map((row) => {
+    const key = entryKey(row);
+    const e = incoming.get(key);
+    if (!e) return row;
+    incoming.delete(key);
+    return supersedes(e, row) ? e : row;
+  });
+  // New captures go on top in arrival order; a corrected entry that is not on
+  // screen yet goes where its seq belongs.
+  const fresh: Entry[] = [];
+  const late: Entry[] = [];
+  for (const e of incoming.values()) (e.rev ? late : fresh).push(e);
+  const next = fresh.concat(kept);
+  for (const e of late) {
+    const at = next.findIndex((row) => (row.seq ?? 0) < (e.seq ?? 0));
+    if (at >= 0) next.splice(at, 0, e);
+    // Below the oldest row of a long list it would leave a hole that "load
+    // older" pages past; that request returns it, corrected.
+    else if (prev.length < HISTORY_REPLAY) next.push(e);
+  }
+  return next;
 }
 
-export function flushUpdater(batch: Entry[], cap: number, removed = new Set<string>()): (prev: Entry[]) => Entry[] {
-  const corrections = new Map<string, Entry>();
-  for (const e of batch) {
-    const previous = corrections.get(e.id);
-    const rank = correctionRank(e);
-    if (rank > (previous ? correctionRank(previous) : 0)) corrections.set(e.id, e);
+// Keep newer revisions even if a retraction for an earlier revision arrives.
+export function retractEntries(rows: Entry[], retracted: EntryRef[]): Entry[] {
+  const gone = new Map<string, number>();
+  for (const ref of retracted) {
+    const key = entryKey(ref);
+    gone.set(key, Math.max(gone.get(key) ?? 0, ref.rev ?? 0));
   }
+  return rows.filter((e) => {
+    const rev = gone.get(entryKey(e));
+    return rev === undefined || (e.rev ?? 0) > rev;
+  });
+}
+
+// flushUpdater builds the setEntries updater one flush uses: merge this frame's
+// batch (already newest-first) and trim to the cap. Factored out of flush() —
+// and exported — purely so it can be invoked repeatedly in a test: React treats
+// an updater as a pure function of `prev` and may call it more than once for a
+// single update, so it must not mutate the captured batch. (This used to end up
+// doing `batch.reverse().concat(prev)`, which silently re-ordered the batch
+// oldest-first on the second call.)
+export function flushUpdater(batch: Entry[], cap: number, removed = new Set<string>()): (prev: Entry[]) => Entry[] {
   return (prev) => {
-    if (removed.size) prev = prev.filter((e) => !removed.has(e.id));
-    let next: Entry[];
-    if (corrections.size === 0 && !prev.some((e) => correctionRank(e))) {
-      next = (removed.size ? batch.filter((e) => !removed.has(e.id)) : batch).concat(prev);
-    } else {
-      // The hub publishes a verdict as a second copy, not a second capture.
-      // Keep rows already on screen in place; a verdict can also be the
-      // first copy to match the viewer's filter.
-      const placed = new Set<string>();
-      const updated = prev.map((e) => {
-        const correction = corrections.get(e.id);
-        if (correction || correctionRank(e)) placed.add(e.id);
-        return correction && correctionRank(correction) >= correctionRank(e) ? correction : e;
-      });
-      next = [];
-      for (const e of batch) {
-        if (placed.has(e.id) || removed.has(e.id)) continue;
-        const correction = corrections.get(e.id);
-        if (correction) placed.add(e.id);
-        next.push(correction ?? e);
-      }
-      next = next.concat(updated);
-    }
+    const next = removed.size
+      ? mergeEntries(prev.filter((e) => !removed.has(e.id)), batch.filter((e) => !removed.has(e.id)))
+      : mergeEntries(prev, batch);
     if (next.length > cap) next.length = cap;
     return next;
   };
@@ -144,6 +176,11 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
   // mirrors stats so clear() can snapshot without re-creating on every update.
   const [baseline, setBaseline] = useState<StatsBaseline | null>(null);
   const statsRef = useRef<Stats | null>(null);
+
+  // Newest seq received, and the one at the last clear(): a later correction
+  // of a cleared row must not bring it back.
+  const maxSeqRef = useRef(0);
+  const clearedSeqRef = useRef(0);
 
   const wsRef = useRef<WebSocket | null>(null);
   const pausedRef = useRef(paused);
@@ -213,6 +250,29 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
     }
   }, []);
 
+  // Feeds one frame's entries (oldest first) into the flush buffer.
+  const receive = useCallback((batch: Entry[]) => {
+    if (pausedRef.current) {
+      // A correction is not traffic that went by.
+      const captured = batch.filter((e) => !e.rev && !e.httpStreamRevision).length;
+      setPausedCount((c) => c + captured);
+      return;
+    }
+    for (const e of batch) {
+      const seq = e.seq ?? 0;
+      if (e.rev && seq <= clearedSeqRef.current) continue;
+      maxSeqRef.current = Math.max(maxSeqRef.current, seq);
+      bufRef.current.push(e);
+    }
+    scheduleFlush();
+  }, [scheduleFlush]);
+
+  const retract = useCallback((retracted: EntryRef[]) => {
+    if (pausedRef.current) return;
+    bufRef.current = retractEntries(bufRef.current, retracted);
+    setEntries((prev) => retractEntries(prev, retracted));
+  }, []);
+
   const connect = useCallback((filter: string) => {
     wsRef.current?.close();
     setConnected(false);
@@ -221,6 +281,8 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
     ws.onopen = () => {
       setConnected(true);
       backoffRef.current = BACKOFF_BASE; // healthy connection resets the backoff
+      // A restarted hub counts seq from zero again.
+      maxSeqRef.current = clearedSeqRef.current = 0;
     };
     ws.onerror = (ev) => {
       console.error("hub websocket error", ev);
@@ -257,28 +319,22 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
           return next;
         });
       } else if (msg.type === "entry" && msg.entry) {
-        if (pausedRef.current) {
-          setPausedCount((c) => c + 1);
-          return;
-        }
-        bufRef.current.push(msg.entry);
-        scheduleFlush();
-      } else if (msg.type === "entryBatch" && msg.entries) {
+        receive([msg.entry]);
+      } else if (msg.type === "entryBatch") {
         // A batch is equivalent to its entries arriving as individual frames,
         // oldest first — feed them through the same buffer/pause path.
-        const batch = msg.entries;
-        if (pausedRef.current) {
-          setPausedCount((c) => c + batch.length);
-          return;
+        if (msg.entries?.length) receive(msg.entries);
+        if (msg.retracted?.length) {
+          retract(msg.retracted);
+        } else if (!pausedRef.current && msg.removedIds?.length) {
+          for (const id of msg.removedIds) removedRef.current.add(id);
+          scheduleFlush();
         }
-        for (const e of batch) bufRef.current.push(e);
-        for (const id of msg.removedIds ?? []) removedRef.current.add(id);
-        scheduleFlush();
       } else if (msg.type === "filterError") {
         setFilterError(msg.error ?? "invalid filter");
       }
     };
-  }, [scheduleFlush]);
+  }, [receive, retract, scheduleFlush]);
 
   // Hydrate history once from the hub's rolling buffer so a fresh page load
   // shows a trend immediately instead of an empty sparkline that only fills
@@ -373,6 +429,7 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
     setRequestError(null);
     setOlderError(null);
     bufRef.current = [];
+    clearedSeqRef.current = maxSeqRef.current;
     removedRef.current = new Set();
     setEntries([]);
     setTruncated(false);
@@ -411,7 +468,11 @@ export function useHub(filter: string, range: HistoricalRange | null = null, ran
           return;
         }
         capRef.current += older.length;
-        setEntries((cur) => cur.concat(older));
+        // A correction may have delivered one of these already.
+        setEntries((cur) => {
+          const shown = new Set(cur.map(entryKey));
+          return cur.concat(older.filter((e) => !shown.has(entryKey(e))));
+        });
       })
       .catch((error: unknown) => {
         if (!controller.signal.aborted) setOlderError(errorMessage(error));

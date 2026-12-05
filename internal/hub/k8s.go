@@ -27,20 +27,24 @@ const (
 	enrichInterval = 20 * time.Second
 	// maxPendingResolve bounds the catch-up registry (see trackPending) so a
 	// steady stream of external / never-cluster IPs can't grow it without limit;
-	// past this the newest unresolved entries are simply not tracked.
+	// past this the oldest record is dropped, being the first the ring evicts.
 	maxPendingResolve = 8192
-	// maxResolveAttempts is how many refresh cycles an entry waits in the
-	// catch-up registry before being dropped as unresolvable (an external IP
-	// never enters byIP). At enrichInterval=20s that is ~2 minutes.
-	maxResolveAttempts = 6
+	// maxPendingAge is how long an entry waits for its IP to be listed before it
+	// is given up on (an external IP never enters byIP).
+	maxPendingAge = 2 * time.Minute
+	// correctionBurst is how many late corrections are applied before pausing
+	// for one fan-out window, so a large catch-up doesn't become one giant frame.
+	correctionBurst = 256
 )
 
-// pendingResolve is a buffered entry still carrying a bare endpoint IP, awaiting a
-// late IP -> identity resolution, with the count of refresh cycles it has waited
-// (dropped after maxResolveAttempts).
+// pendingResolve is the catch-up record of one buffered entry with a bare
+// endpoint IP. It names the entry instead of pointing at it, so the registry
+// never keeps an entry alive after the ring dropped it.
 type pendingResolve struct {
-	e        *api.Entry
-	attempts int
+	id    string
+	seq   int64
+	ips   [2]string // unresolved source / destination IP; "" once not awaited
+	since time.Time
 }
 
 // ref is the resolved k8s identity behind an IP (a pod or a service).
@@ -77,23 +81,20 @@ type resolver struct {
 	// pmu guards pending, and nothing else: catch-up bookkeeping must never
 	// contend with the hot enrich() path (which now reads byIP lock-free).
 	pmu sync.Mutex
-	// pending is the catch-up registry: entries whose endpoint IP wasn't known
-	// at ingest, keyed by entry ID, so a later refresh can re-run enrichment
-	// once the resolver learns the mapping (e.g. a pod created after the entry
-	// was captured). See trackPending / retryPending.
-	pending map[string]*pendingResolve
+	// pending is the catch-up registry, oldest first: entries whose endpoint IP
+	// wasn't known at ingest, so a later refresh can name them once the resolver
+	// learns the mapping (e.g. a pod listed after the entry was captured). See
+	// trackPending / retryPending.
+	pending []pendingResolve
 
-	// onResolved, when non-nil, receives a freshly-enriched *copy* of an entry
-	// whose previously-bare endpoint IP the resolver has now learned (see
-	// retryPending). It is the seam through which a caller applies the late
-	// correction *safely*. The resolver must never mutate the entry the ring
-	// buffer holds: store.go marks entries immutable-after-add and the REST read
-	// paths marshal those pointers with no lock held, so an in-place write here
-	// would data-race concurrent readers. The catch-up therefore hands back a
-	// copy and leaves applying it (a store.mu-guarded slot swap + re-broadcast,
-	// which lives in store.go / server.go) to the caller. Left nil — the default
-	// — the catch-up performs detection and bookkeeping only.
-	onResolved func(*api.Entry)
+	// onResolved, when non-nil, is told that an endpoint IP of the buffered
+	// entry (id, seq) can now be named. The hub applies the correction through
+	// store.update, copy-on-write (see Server.applyLateEnrichment).
+	onResolved func(id string, seq int64)
+	// retained, when non-nil, reports whether the ring still holds (id, seq).
+	retained func(id string, seq int64) bool
+	// now is the clock behind pendingResolve.since; nil means time.Now.
+	now func() time.Time
 
 	// refreshFailures counts refresh() cycles that gave up without updating
 	// byIP (a failed/partial API call — see refresh), exposed via /metrics so
@@ -122,7 +123,7 @@ func (r *resolver) kick() {
 }
 
 func newResolver(log *slog.Logger) *resolver {
-	r := &resolver{log: log, pending: map[string]*pendingResolve{}, wake: make(chan struct{}, 1)}
+	r := &resolver{log: log, wake: make(chan struct{}, 1)}
 	r.setByIP(map[string]ref{})
 	host, port := os.Getenv("KUBERNETES_SERVICE_HOST"), os.Getenv("KUBERNETES_SERVICE_PORT")
 	token, err := os.ReadFile(saTokenPath)
@@ -431,17 +432,8 @@ func (r *resolver) listServices(ctx context.Context) map[string]ref {
 	return m
 }
 
-// enrich fills Name/Namespace on the entry's endpoints from the IP map, when
-// known and not already set. Safe to call when disabled (no-op). It also
-// registers the entry for catch-up re-enrichment when an endpoint IP is still
-// unresolved (see trackPending), so a pod that appears later still gets a name.
-func (r *resolver) enrich(e *api.Entry) {
-	r.enrichEndpoints(e)
-	if e != nil && r.enabled() {
-		r.trackPending(e)
-	}
-}
-
+// enrichEndpoints fills Name/Namespace/Workload on the entry's endpoints from
+// the IP map, when known and not already set. Safe to call when disabled.
 func (r *resolver) enrichEndpoints(e *api.Entry) {
 	if e == nil || !r.enabled() {
 		return
@@ -491,100 +483,94 @@ func endpointUnresolved(ep *api.Endpoint) bool {
 	return ep.IP != "" && ep.Name == ""
 }
 
-// hasUnresolvedEntry reports whether either endpoint of e is still bare.
-func hasUnresolvedEntry(e *api.Entry) bool {
-	return endpointUnresolved(&e.Source) || endpointUnresolved(&e.Destination)
+// unresolvedIPs returns the source and destination IPs of e that still have no
+// name, "" for a side that needs nothing.
+func unresolvedIPs(e *api.Entry) (ips [2]string) {
+	if endpointUnresolved(&e.Source) {
+		ips[0] = e.Source.IP
+	}
+	if endpointUnresolved(&e.Destination) {
+		ips[1] = e.Destination.IP
+	}
+	return ips
+}
+
+func (r *resolver) clock() time.Time {
+	if r.now != nil {
+		return r.now()
+	}
+	return time.Now()
 }
 
 // trackPending records e in the catch-up registry when it still has a bare
-// endpoint IP after enrich, so a later refresh can re-run enrichment once the
-// resolver learns the mapping. Called from enrich, i.e. while the ingest
-// goroutine still exclusively owns e; the registry only ever *reads* e's fields
-// afterwards (retryPending copies before enriching), so retaining the pointer is
-// safe against store.go's immutable-after-add contract. A fully resolved entry
-// has nothing to track.
+// endpoint IP. Called once per entry, after store.add assigned its Seq.
 func (r *resolver) trackPending(e *api.Entry) {
-	// Checked *before* taking pmu, which is the only exclusive lock the ingest
-	// path touches (and so the only hard serialisation point between concurrent
-	// worker-connection goroutines). In a cluster with working enrichment the
-	// overwhelming majority of entries resolve at ingest and return right here,
-	// never contending. The lock used to be taken unconditionally for a
-	// delete(pending, e.ID) that can never hit: entry IDs are unique monotonic
-	// counters and enrich() runs exactly once per entry, so an already-resolved
-	// entry was never inserted in the first place. (And were an ID ever reused,
-	// retryPending drops a tracked entry as soon as it fully resolves, so the
-	// registry still self-heals.)
-	if !hasUnresolvedEntry(e) {
+	// Checked *before* taking pmu, which is the only exclusive lock this adds to
+	// the ingest path: in a cluster with working enrichment the overwhelming
+	// majority of entries resolve at ingest and return right here.
+	ips := unresolvedIPs(e)
+	if ips == [2]string{} {
 		return
 	}
+	rec := pendingResolve{id: e.ID, seq: e.Seq, ips: ips, since: r.clock()}
 	r.pmu.Lock()
 	defer r.pmu.Unlock()
-	if r.pending == nil {
-		r.pending = map[string]*pendingResolve{}
-	}
-	if _, ok := r.pending[e.ID]; ok {
-		return // already tracked; keep its accumulated attempts
-	}
-	if len(r.pending) >= maxPendingResolve {
-		return // registry full: drop this one (see maxPendingResolve)
-	}
-	r.pending[e.ID] = &pendingResolve{e: e}
+	r.pending = capPending(append(r.pending, rec))
 }
 
-// retryPending re-runs enrichment against the freshly rebuilt byIP map for every
-// tracked entry, and returns how many gained a name this cycle. It never mutates
-// a tracked (store-shared) entry: for each one it enriches a *copy* and, when
-// that copy resolved something new, hands the copy to onResolved for the caller
-// to apply safely (see the onResolved field doc). Entries fully resolved, or
-// that have waited maxResolveAttempts cycles without progress (presumed
-// external), are dropped from the registry.
+// capPending drops the oldest records past maxPendingResolve.
+func capPending(p []pendingResolve) []pendingResolve {
+	if over := len(p) - maxPendingResolve; over > 0 {
+		clear(p[:over]) // release the strings before the array is reallocated
+		return p[over:]
+	}
+	return p
+}
+
+// retryPending checks every tracked IP against the freshly rebuilt byIP map and
+// returns how many entries gained a name this cycle. Records are dropped once
+// nothing is left to resolve, once the ring no longer holds the entry, or after
+// maxPendingAge.
 func (r *resolver) retryPending() int {
+	// Take the registry over: ingest appends to a fresh one meanwhile.
 	r.pmu.Lock()
-	if len(r.pending) == 0 {
-		r.pmu.Unlock()
+	pending := r.pending
+	r.pending = nil
+	r.pmu.Unlock()
+	if len(pending) == 0 {
 		return 0
 	}
-	pend := make([]*pendingResolve, 0, len(r.pending))
-	for _, pe := range r.pending {
-		pend = append(pend, pe)
-	}
-	r.pmu.Unlock()
 
+	now := r.clock()
 	resolved := 0
-	var drop []string
-	for _, pe := range pend {
-		// Read-only shallow copy of the shared entry, then enrich the copy only —
-		// the original stays untouched (see the onResolved field doc for why).
-		cp := *pe.e
-		r.enrichEndpoint(&cp.Source)
-		r.enrichEndpoint(&cp.Destination)
-		progressed := (endpointUnresolved(&pe.e.Source) && !endpointUnresolved(&cp.Source)) ||
-			(endpointUnresolved(&pe.e.Destination) && !endpointUnresolved(&cp.Destination))
-		if progressed {
+	keep := make([]pendingResolve, 0, len(pending))
+	for _, p := range pending {
+		if r.retained != nil && !r.retained(p.id, p.seq) {
+			continue
+		}
+		found := false
+		for i, ip := range p.ips {
+			if _, ok := r.ipRef(ip); ip != "" && ok {
+				p.ips[i], found = "", true
+			}
+		}
+		if found {
 			resolved++
 			r.resolvedLate.Add(1)
 			if r.onResolved != nil {
-				r.onResolved(&cp)
+				r.onResolved(p.id, p.seq)
+				if resolved%correctionBurst == 0 {
+					time.Sleep(broadcastFlushInterval)
+				}
 			}
 		}
-		if !hasUnresolvedEntry(&cp) {
-			drop = append(drop, pe.e.ID) // fully resolved
-			continue
-		}
-		// attempts is only ever touched from the single refresh goroutine that
-		// drives retryPending, so it needs no extra synchronisation.
-		pe.attempts++
-		if pe.attempts >= maxResolveAttempts {
-			drop = append(drop, pe.e.ID)
+		if p.ips != [2]string{} && now.Sub(p.since) < maxPendingAge {
+			keep = append(keep, p)
 		}
 	}
 
-	if len(drop) > 0 {
-		r.pmu.Lock()
-		for _, id := range drop {
-			delete(r.pending, id)
-		}
-		r.pmu.Unlock()
-	}
+	r.pmu.Lock()
+	r.pending = capPending(append(keep, r.pending...))
+	r.pmu.Unlock()
 	return resolved
 }

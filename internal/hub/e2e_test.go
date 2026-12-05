@@ -114,10 +114,12 @@ func TestE2EHTTPStreamCompletionReplacesRowAndUpdatesLiveFilters(t *testing.T) {
 	writeEnvelope(t, worker, api.Envelope{Type: api.MsgEntryBatch, HTTPUpdates: []*api.Entry{&final, &final}})
 	updated := readBatch(all).Entries
 	if len(updated) != 1 || updated[0].ID != open.ID || updated[0].Seq != original[0].Seq ||
-		updated[0].HTTPResponseOpen() || !updated[0].HTTPStreamRevision || updated[0].ElapsedMs != 1234 {
+		updated[0].Rev != 1 || updated[0].HTTPResponseOpen() || !updated[0].HTTPStreamRevision || updated[0].ElapsedMs != 1234 {
 		t.Fatalf("want one same-sequence correction, got %+v", updated)
 	}
-	if batch := readBatch(openOnly); len(batch.Entries) != 0 || len(batch.RemovedIDs) != 1 || batch.RemovedIDs[0] != open.ID {
+	ref := api.EntryRef{ID: open.ID, Seq: original[0].Seq, Rev: 1}
+	if batch := readBatch(openOnly); len(batch.Entries) != 0 || len(batch.RemovedIDs) != 1 ||
+		batch.RemovedIDs[0] != open.ID || len(batch.Retracted) != 1 || batch.Retracted[0] != ref {
 		t.Fatalf("open-only subscriber should remove the completed entry, got %+v", batch)
 	}
 	readAPI := func(path string, value any) {
