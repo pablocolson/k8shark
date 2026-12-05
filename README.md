@@ -125,6 +125,10 @@ headers, on by default), `--enable-tls` / `--proc-root` (eBPF TLS capture),
 `--pcap-file` (replay a pcap file through the dissectors instead of live
 capture — offline analysis, works on any OS), `--hub-token` (hub auth).
 
+Each worker caps its connection, DNS, MongoDB and Kafka request-pairing maps
+at 100,000 keys each. When a map fills, adding a new key evicts an arbitrary
+pending entry, so some requests may go unpaired during a burst.
+
 Hub flags of note: `--buffer` (in-memory entry ring size), `--buffer-bytes` (serialized JSON history budget; not RSS), `--api-token`
 (require a bearer token on `/api` and the WebSocket endpoints; also read from
 `$K8SHARK_API_TOKEN`), `--worker-token` / `--admin-token` (distinct

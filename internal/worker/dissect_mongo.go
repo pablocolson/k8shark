@@ -218,6 +218,7 @@ func mongoPendingFor(command, collection, database string, src, dst api.Endpoint
 func (p *pipeline) mongoStore(key string, id int32, pend *mongoPending) {
 	p.mu.Lock()
 	p.mongo[mongoKey(key, id)] = pend
+	evictOverCapLocked(p.mongo, p.maxPending, nil)
 	p.mu.Unlock()
 }
 

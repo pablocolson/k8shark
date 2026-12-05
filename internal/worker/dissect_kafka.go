@@ -186,6 +186,7 @@ func (p *pipeline) kafkaResponses(br *bufio.Reader, cr *capReader, key string) {
 func (p *pipeline) kafkaStore(key string, corrID int32, pend *kafkaPending) {
 	p.mu.Lock()
 	p.kafka[kafkaKey(key, corrID)] = pend
+	evictOverCapLocked(p.kafka, p.maxPending, nil)
 	p.mu.Unlock()
 }
 

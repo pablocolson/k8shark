@@ -48,11 +48,12 @@ type pipeline struct {
 
 	seq atomic.Uint64
 
-	mu    sync.Mutex
-	conns map[string]*connState    // request/response pairing, keyed by canonical conn
-	dns   map[string]*dnsPending   // DNS query pairing, keyed by client+message-id
-	mongo map[string]*mongoPending // MongoDB pairing, keyed by conn+requestID (see dissect_mongo.go)
-	kafka map[string]*kafkaPending // Kafka pairing, keyed by conn+correlationID (see dissect_kafka.go)
+	mu         sync.Mutex
+	conns      map[string]*connState    // request/response pairing, keyed by canonical conn
+	dns        map[string]*dnsPending   // DNS query pairing, keyed by client+message-id
+	mongo      map[string]*mongoPending // MongoDB pairing, keyed by conn+requestID (see dissect_mongo.go)
+	kafka      map[string]*kafkaPending // Kafka pairing, keyed by conn+correlationID (see dissect_kafka.go)
+	maxPending int                      // per-map cap, set before capture starts
 
 	// afPacketStreams counts the live AF_PACKET stream directions per
 	// connection key (guarded by mu). It is the explicit "which capture path
@@ -109,6 +110,7 @@ func newPipeline(s *sink, node, nodeIP string, log *slog.Logger) *pipeline {
 		dns:             map[string]*dnsPending{},
 		mongo:           map[string]*mongoPending{},
 		kafka:           map[string]*kafkaPending{},
+		maxPending:      defaultMaxPending,
 		flows:           map[string]*flowState{},
 		afPacketStreams: map[string]int{},
 		respPorts:       map[int]api.Protocol{redisPort: api.ProtocolRedis},
@@ -262,7 +264,7 @@ func (p *pipeline) appendPending(key string, pr *pendingReq) {
 	if len(cs.reqs) > reqBacklogCap {
 		cs.reqs = cs.reqs[1:] // drop the oldest pending request to bound growth
 	}
-	evictOverCapLocked(p.conns, maxPending, nil)
+	evictOverCapLocked(p.conns, p.maxPending, nil)
 	p.mu.Unlock()
 }
 
@@ -1046,7 +1048,7 @@ func (p *pipeline) dnsQuery(client, server api.Endpoint, dns *layers.DNS, raw []
 		ts:        time.Now(),
 		raw:       rawViewFromBytes(raw, p.rawCap),
 	}
-	evictOverCapLocked(p.dns, maxPending, nil)
+	evictOverCapLocked(p.dns, p.maxPending, nil)
 	p.mu.Unlock()
 }
 
@@ -1159,12 +1161,8 @@ func (p *pipeline) consumeDNSTCPID(c connID, r io.Reader, isRequest bool) {
 // stall to one batch.
 const gcDeleteBatch = 512
 
-// maxPending bounds each of the pending-pairing maps (p.conns, p.dns, p.mongo,
-// p.kafka) the way maxFlows bounds p.flows: gc only reaps by
-// timestamp every 15s, so without a cap a burst of connections — or a capture
-// that only ever sees requests — can grow them without limit in between
-// cycles. A var (not a const) only so tests can shrink it.
-var maxPending = 100000
+// defaultMaxPending bounds each pairing map between the timestamp sweeps in gc.
+const defaultMaxPending = 100000
 
 // sweepStale removes every entry of m for which expired reports true, without
 // ever holding mu for the whole map. The scan does need the lock (iterating a
@@ -1197,27 +1195,6 @@ func sweepStale[V any](mu *sync.Mutex, m map[string]V, expired func(V) bool) {
 			}
 		}
 		mu.Unlock()
-	}
-}
-
-// trimOverCap drops arbitrary entries from m, in batches, until it is back
-// within cap. Used for the pending maps whose insert sites live in dissectors
-// that don't cap them at insert time; the timestamp sweep above is the primary
-// reclaim, this is only the ceiling that keeps a 15s burst bounded.
-func trimOverCap[V any](mu *sync.Mutex, m map[string]V, cap int) {
-	for {
-		mu.Lock()
-		for n := 0; n < gcDeleteBatch && len(m) > cap; n++ {
-			for k := range m {
-				delete(m, k)
-				break
-			}
-		}
-		over := len(m) > cap
-		mu.Unlock()
-		if !over {
-			return
-		}
 	}
 }
 
@@ -1266,13 +1243,6 @@ func (p *pipeline) gc() {
 		}
 		p.mu.Unlock()
 	}
-
-	// Capacity ceilings. p.conns and p.dns are also capped at insert time
-	// (enqueueRequestOnly / dnsQuery, both here in pipeline.go); p.mongo,
-	// and p.kafka are only inserted into from the dissectors, so this 15s trim
-	// is their only bound for now.
-	trimOverCap(&p.mu, p.mongo, maxPending)
-	trimOverCap(&p.mu, p.kafka, maxPending)
 }
 
 // --- helpers ----------------------------------------------------------------
