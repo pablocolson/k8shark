@@ -70,7 +70,8 @@ user-visible capability.
 
 ### Protocols dissected (`pkg/api` `Protocol*`)
 - **HTTP/1.x** (methods, status, headers, bodies with bounded gzip/deflate decoding, HEAD and 1xx handling,
-  TTFB, W3C `traceparent` / `x-request-id` correlation → `trace.id`, WebSocket upgrade → `ws` frames).
+  capture-time upload/final response wait/download and overlap (parser-time estimate for decrypted TLS),
+  W3C `traceparent` / `x-request-id` correlation → `trace.id`, WebSocket upgrade → `ws` frames).
 - **DNS** over UDP and TCP (question/answers, rcode, flags), keyed by both endpoints + transport + ID with the
   echoed question checked; `dns.outcome` (answer/nxdomain/servfail/refused/nodata/no-reply/other),
   `dns.transport`, `dns.truncated`; unanswered queries reported as "no reply observed" (not "timeout").

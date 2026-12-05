@@ -44,6 +44,18 @@ describe("EntryDetail", () => {
     expect(screen.getByText("/api/cart")).toBeInTheDocument();
   });
 
+  it("shows upload and download timing with a zero wait when they overlap", () => {
+    render(<EntryDetail entry={{
+      ...httpEntry,
+      request: { ...httpEntry.request, http: { uploadMs: 125, timingSource: "capture" } },
+      response: { ...httpEntry.response, http: { finalTtfbMs: 0, downloadMs: 30, uploadOverlapMs: 55, timingSource: "capture" } },
+    }} onClose={vi.fn()} />);
+    expect(screen.getByText("Upload: 125 ms")).toBeInTheDocument();
+    expect(screen.getByText("Wait for final response: 0 ms")).toBeInTheDocument();
+    expect(screen.getByText("Download: 30 ms")).toBeInTheDocument();
+    expect(screen.getByText("Final response started 55 ms before upload ended.")).toBeInTheDocument();
+  });
+
   it("shows a broker confirm's direction and scope without inventing latency", () => {
     render(<EntryDetail entry={{
       ...httpEntry, protocol: "amqp", elapsedMs: 0,

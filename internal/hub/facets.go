@@ -198,6 +198,9 @@ var fieldCatalog = []FieldSpec{
 	{Name: "response.size", Type: FieldTypeNumber, Operators: opsNumber, TrackValues: false},
 	{Name: "postgres.rowcount", Type: FieldTypeNumber, Operators: opsNumber, TrackValues: false},
 	{Name: "http.ttfbms", Type: FieldTypeNumber, Operators: opsNumber, TrackValues: false},
+	{Name: "http.uploadms", Type: FieldTypeNumber, Operators: opsNumber, TrackValues: false},
+	{Name: "http.finalttfbms", Type: FieldTypeNumber, Operators: opsNumber, TrackValues: false},
+	{Name: "http.downloadms", Type: FieldTypeNumber, Operators: opsNumber, TrackValues: false},
 
 	// Remaining L4Info fields (previously view-only in the detail L4 tab).
 	{Name: "l4.srcmac", Type: FieldTypeString, Operators: opsString, TrackValues: false},

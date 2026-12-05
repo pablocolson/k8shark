@@ -32,6 +32,7 @@ A single Go binary provides three roles, selected by sub-command:
 ## Features
 
 - **Real-time L7 traffic** — HTTP, DNS, Redis/Valkey (RESP2/RESP3, incl. pub/sub), Memcached (text metadata), Postgres, AMQP 0-9-1, and generic TCP/UDP/ICMP flows, paired request↔response with latency.
+  HTTP/1.x over packet capture or pcap replay uses byte-boundary capture timestamps: upload, wait for the final response (excluding informational responses), and download. An early final response shows overlap rather than negative wait. `elapsedMs` runs from the first request byte to the last observed response byte; decrypted TLS timings are parser estimates, without packet phases.
 - **Redis/Valkey troubleshooting** — multi-channel subscription confirmations stay with their command; `redis.errorKind`, `redis.slot`, and `redis.redirectTarget` filter observed cluster redirects without implying the client retried.
 - **Memcached privacy** — the text dissector retains only commands, outcomes, key/hit counts, and value sizes. It never retains keys, values, error text, or raw payloads, regardless of capture flags. Synthesized pcap contains metadata summaries only. Binary and meta protocols are not dissected.
   AMQP methods are standalone sender→receiver events: the detail shows the channel, delivery tag and applicable acknowledgment/requeue/redelivery flags, without inferring delivery-to-ack latency.

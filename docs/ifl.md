@@ -88,6 +88,9 @@ Which operators a given field accepts depends on its **type**:
 | `request.size` `response.size` | number |
 | `response.contenttype` | string |
 | `http.ttfbms` | number |
+| `http.uploadMs` | number |
+| `http.finalTtfbMs` | number |
+| `http.downloadMs` | number |
 | `request.header.<name>` `response.header.<name>` | freetext (any captured header, resolved by prefix) |
 
 ### DNS

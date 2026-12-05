@@ -317,8 +317,44 @@ function OverviewTab({ entry }: { entry: Entry }) {
     push(rows, "bytes", rq.bytes);
   }
   return (
-    <Section title="overview">
-      <KV rows={rows} />
+    <>
+      <Section title="overview">
+        <KV rows={rows} />
+      </Section>
+      {proto === "http" && <HTTPTiming entry={entry} />}
+    </>
+  );
+}
+
+function HTTPTiming({ entry }: { entry: Entry }) {
+  const upload = entry.request.http?.uploadMs;
+  const response = entry.response.http;
+  const source = response?.timingSource ?? entry.request.http?.timingSource;
+  if (!source) return null;
+  if (source === "parser") {
+    return <Section title="HTTP timing"><p>Parser-time estimate; packet timing unavailable.</p></Section>;
+  }
+  const wait = response?.finalTtfbMs;
+  const download = response?.downloadMs;
+  const overlap = response?.uploadOverlapMs;
+  const responseStart = Math.max(0, (upload ?? 0) + (wait ?? 0) - (overlap ?? 0));
+  const total = Math.max(1, upload ?? 0, responseStart + (download ?? 0));
+  const rows = [
+    { label: "Upload", ms: upload, start: 0 },
+    { label: "Wait for final response", ms: wait, start: upload ?? 0 },
+    { label: "Download", ms: download, start: responseStart },
+  ];
+  return (
+    <Section title={source === "demo" ? "HTTP timing (simulated)" : "HTTP timing (packet capture)"}>
+      {rows.map(({ label, ms, start }) => ms !== undefined && (
+        <div key={label} className="http-timing-row">
+          <span>{label}: {ms} ms</span>
+          <div className="http-timing-track" aria-hidden="true">
+            <div style={{ left: `${100 * start / total}%`, width: `${100 * ms / total}%` }} />
+          </div>
+        </div>
+      ))}
+      {overlap !== undefined && <p>Final response started {overlap} ms before upload ended.</p>}
     </Section>
   );
 }

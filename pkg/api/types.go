@@ -177,10 +177,15 @@ type RawView struct {
 
 // HTTPDetail is the rich HTTP request/response extras.
 type HTTPDetail struct {
-	Version     string            `json:"version,omitempty"` // "HTTP/1.1"
-	Query       map[string]string `json:"query,omitempty"`   // parsed query params (request side)
-	ContentType string            `json:"contentType,omitempty"`
-	TTFBMs      int64             `json:"ttfbMs,omitempty"` // response side: request-sent -> first response byte
+	Version         string            `json:"version,omitempty"` // "HTTP/1.1"
+	Query           map[string]string `json:"query,omitempty"`   // parsed query params (request side)
+	ContentType     string            `json:"contentType,omitempty"`
+	TTFBMs          int64             `json:"ttfbMs,omitempty"`          // request start -> first final response byte
+	TimingSource    string            `json:"timingSource,omitempty"`    // capture, parser, or demo
+	UploadMs        *int64            `json:"uploadMs,omitempty"`        // request start -> end
+	FinalTTFBMs     *int64            `json:"finalTtfbMs,omitempty"`     // request end -> final response start, floored at zero
+	DownloadMs      *int64            `json:"downloadMs,omitempty"`      // final response start -> end
+	UploadOverlapMs *int64            `json:"uploadOverlapMs,omitempty"` // how early the response started before the upload ended
 }
 
 // DNSQuestion is one question section entry.

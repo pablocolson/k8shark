@@ -79,6 +79,11 @@ export interface HTTPDetail {
   query?: Record<string, string>;
   contentType?: string;
   ttfbMs?: number;
+  timingSource?: "capture" | "parser" | "demo";
+  uploadMs?: number;
+  finalTtfbMs?: number;
+  downloadMs?: number;
+  uploadOverlapMs?: number;
 }
 
 export interface DNSQuestion {

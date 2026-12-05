@@ -315,6 +315,10 @@ func genEntry(rnd *rand.Rand, node, nodeIP string, seq int64) *api.Entry {
 		if hairpin {
 			e.Destination.Port, host = 80, "auth.demo.example"
 		}
+		upload := int64(0)
+		if reqCT != "" {
+			upload = elapsed / 5
+		}
 		e.Request = api.Payload{
 			Method:      method,
 			Path:        path,
@@ -322,14 +326,11 @@ func genEntry(rnd *rand.Rand, node, nodeIP string, seq int64) *api.Entry {
 			Summary:     method + " " + path,
 			ContentType: reqCT,
 			Headers:     map[string]string{"user-agent": "k8shark-demo/1.0", "accept": "application/json"},
-			HTTP:        &api.HTTPDetail{Version: "HTTP/1.1", ContentType: reqCT, Query: demoQuery(rnd)},
+			HTTP:        &api.HTTPDetail{Version: "HTTP/1.1", ContentType: reqCT, Query: demoQuery(rnd), TimingSource: "demo", UploadMs: new(upload)},
 			Raw:         demoRaw(method + " " + path + " HTTP/1.1\r\nHost: " + host + "\r\nUser-Agent: k8shark-demo/1.0\r\nAccept: application/json\r\n\r\n"),
 		}
 		body := demoJSONBody(code)
-		// TTFB is modeled as the bulk of the total latency (headers/status-line
-		// dominate for these small JSON bodies), leaving a smaller random tail
-		// for body transfer — there's no real request/response gap to measure
-		// in synthetic traffic, unlike the real dissectors.
+		// The phase split models a small upload and a longer wait for headers.
 		ttfb := elapsed/2 + int64(rnd.Intn(int(elapsed/2)+1))
 		e.Response = api.Payload{
 			StatusCode:  code,
@@ -338,8 +339,11 @@ func genEntry(rnd *rand.Rand, node, nodeIP string, seq int64) *api.Entry {
 			ContentType: "application/json",
 			Body:        body,
 			Size:        len(body),
-			HTTP:        &api.HTTPDetail{Version: "HTTP/1.1", ContentType: "application/json", TTFBMs: ttfb},
-			Raw:         demoRaw("HTTP/1.1 " + strconv.Itoa(code) + " " + statusText(code) + "\r\nContent-Type: application/json\r\nContent-Length: " + strconv.Itoa(len(body)) + "\r\n\r\n" + body),
+			HTTP: &api.HTTPDetail{
+				Version: "HTTP/1.1", ContentType: "application/json", TimingSource: "demo", TTFBMs: ttfb,
+				FinalTTFBMs: new(ttfb - upload), DownloadMs: new(elapsed - ttfb),
+			},
+			Raw: demoRaw("HTTP/1.1 " + strconv.Itoa(code) + " " + statusText(code) + "\r\nContent-Type: application/json\r\nContent-Length: " + strconv.Itoa(len(body)) + "\r\n\r\n" + body),
 		}
 		e.StatusCode = code
 		e.Status = classifyHTTP(code)

@@ -12,7 +12,6 @@ import (
 	"strconv"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/google/gopacket"
 	"github.com/google/gopacket/layers"
@@ -1103,16 +1102,12 @@ func TestPostgresSSLPreferDoubleUntyped(t *testing.T) {
 
 // --- HTTP ---------------------------------------------------------------
 
-// TTFBMs must measure request-sent -> response-first-byte, distinct from (and
-// smaller than) the total ElapsedMs — a real gap between the two consumeHTTP
-// calls proves it's an actual duration, not a dead always-zero field.
-func TestHTTPTTFB(t *testing.T) {
+func TestHTTPWithoutPacketTimestampsReportsParserTiming(t *testing.T) {
 	s := newSink("", "", "n", discardLogger())
 	p := newPipeline(s, "n", "1.2.3.4", discardLogger())
 	rNet, rTr, sNet, sTr := flows(40200, 80)
 
 	p.consumeHTTP(rNet, rTr, strings.NewReader("GET /x HTTP/1.1\r\nHost: h\r\n\r\n"))
-	time.Sleep(10 * time.Millisecond)
 	p.consumeHTTP(sNet, sTr, strings.NewReader("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"))
 
 	got := drain(s)
@@ -1122,8 +1117,8 @@ func TestHTTPTTFB(t *testing.T) {
 	if got[0].Response.HTTP == nil {
 		t.Fatalf("entry has no Response.HTTP")
 	}
-	if got[0].Response.HTTP.TTFBMs <= 0 {
-		t.Errorf("TTFBMs = %d, want > 0 given a real gap between request and response", got[0].Response.HTTP.TTFBMs)
+	if h := got[0].Response.HTTP; h.TimingSource != "parser" || h.FinalTTFBMs != nil || h.DownloadMs != nil {
+		t.Errorf("want parser timing without capture phases: %+v", h)
 	}
 	if got[0].Response.HTTP.TTFBMs > got[0].ElapsedMs {
 		t.Errorf("TTFBMs (%d) should not exceed total ElapsedMs (%d)", got[0].Response.HTTP.TTFBMs, got[0].ElapsedMs)
