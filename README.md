@@ -257,6 +257,7 @@ make docker-build    # both container images for $PLATFORM (default linux/amd64)
 make docker-buildx   # multi-arch build + push (linux/amd64,linux/arm64)
 make helm-lint       # lint the chart
 make test            # Go unit tests
+make bench           # hub and worker benchmarks with allocation reporting
 ```
 
 > **Live capture requires Linux.** `AF_PACKET` (and its cgo build) only exist
