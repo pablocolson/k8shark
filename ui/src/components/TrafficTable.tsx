@@ -1,5 +1,5 @@
 import type { CSSProperties, ReactNode } from "react";
-import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { isTypingTarget } from "../dom";
 import type { Entry } from "../types";
@@ -148,13 +148,13 @@ function cellContent(key: string, e: Entry): ReactNode {
 interface Props {
   entries: Entry[];
   selectedId: string | null;
-  onSelect: (e: Entry) => void;
+  onSelect: (e: Entry, keepListFocus?: boolean) => void;
   onLoadOlder: () => void;
   loadingOlder: boolean;
   noMoreHistory: boolean;
   pinnedIds: Set<string>;
   onTogglePin: (e: Entry) => void;
-  onCompare: () => void;
+  onCompare: (restoreFocus: () => void) => void;
   onReturnToRecent?: () => void;
   onRefreshRanking?: () => void;
   emptyState?: ReactNode;
@@ -183,7 +183,11 @@ export const TrafficTable = memo(function TrafficTable({
   const [frozenBase, setFrozenBase] = useState<Entry[] | null>(null);
 
   useEffect(() => {
-    localStorage.setItem(VISIBLE_COLUMNS_KEY, JSON.stringify([...visible]));
+    try {
+      localStorage.setItem(VISIBLE_COLUMNS_KEY, JSON.stringify([...visible]));
+    } catch {
+      // Keep using the selected columns in memory.
+    }
   }, [visible]);
 
   const toggleColumn = (key: string) => {
@@ -264,6 +268,14 @@ export const TrafficTable = memo(function TrafficTable({
   // instead of absolutely-positioned rows, which table layout doesn't
   // support well.
   const scrollRef = useRef<HTMLDivElement>(null);
+  const compareFromRow = useCallback((id: string) => {
+    onCompare(() => {
+      const list = scrollRef.current;
+      const row = list && Array.from(list.querySelectorAll<HTMLElement>("[data-entry-id]"))
+        .find((element) => element.dataset.entryId === id);
+      (row ?? list)?.focus({ preventScroll: true });
+    });
+  }, [onCompare]);
   const rowVirtualizer = useVirtualizer({
     count: displayEntries.length,
     getScrollElement: () => scrollRef.current,
@@ -297,10 +309,15 @@ export const TrafficTable = memo(function TrafficTable({
   useEffect(() => {
     const onKeyDown = (ev: KeyboardEvent) => {
       if (ev.key !== "ArrowDown" && ev.key !== "ArrowUp") return;
-      if (isTypingTarget(ev.target)) return;
+      if (ev.defaultPrevented || isTypingTarget(ev.target)) return;
+      const list = scrollRef.current;
+      const focused = document.activeElement;
+      const row = focused?.closest("[data-entry-id]");
+      if (!list || (focused !== document.body && focused !== list && (!row || !list.contains(row)))) return;
       const { displayEntries: rows, selectedId: curId, onSelect: select } = keyNavRef.current;
       if (rows.length === 0) return;
-      const curIdx = curId ? rows.findIndex((e) => e.id === curId) : -1;
+      const activeId = row?.getAttribute("data-entry-id") ?? curId;
+      const curIdx = activeId ? rows.findIndex((e) => e.id === activeId) : -1;
       const next =
         curIdx === -1
           ? 0
@@ -309,7 +326,8 @@ export const TrafficTable = memo(function TrafficTable({
             : Math.max(curIdx - 1, 0);
       if (next === curIdx) return;
       ev.preventDefault();
-      select(rows[next]);
+      list.focus({ preventScroll: true });
+      select(rows[next], true);
       rowVirtualizer.scrollToIndex(next);
     };
     window.addEventListener("keydown", onKeyDown);
@@ -407,10 +425,14 @@ export const TrafficTable = memo(function TrafficTable({
           </>
         )}
         {pinnedIds.size > 0 && (
-          <button type="button" className="chip" onClick={onCompare} disabled={pinnedIds.size !== 2}>
+          <button type="button" className="chip" disabled={pinnedIds.size !== 2} onClick={(event) => {
+            const trigger = event.currentTarget;
+            onCompare(() => (trigger.isConnected ? trigger : scrollRef.current)?.focus());
+          }}>
             {pinnedIds.size === 2 ? "compare pinned (2)" : `pinned ${pinnedIds.size}/2 — pick one more`}
           </button>
         )}
+        {pinnedIds.size === 2 && <span className="table-toolbar-hint">Press C on a pinned row to compare</span>}
         {sort && (
           <span className="table-toolbar-hint">
             sorted by {sort.key} ({sort.dir}) — click the header again to change, a third click resets
@@ -429,7 +451,21 @@ export const TrafficTable = memo(function TrafficTable({
       )}
       <div
         className="table-wrap"
+        id="traffic-list"
         ref={scrollRef}
+        role="region"
+        aria-label="Traffic list"
+        aria-keyshortcuts="ArrowUp ArrowDown Enter"
+        title="Use Up and Down to select a row, then Enter to focus its details."
+        tabIndex={0}
+        onKeyDown={(event) => {
+          if (event.key !== "Enter" || event.target !== event.currentTarget || !selectedId) return;
+          const selected = displayEntries.find((entry) => entry.id === selectedId);
+          if (selected) {
+            event.preventDefault();
+            onSelect(selected);
+          }
+        }}
         onScroll={(e) => {
           if (e.currentTarget.scrollTop <= 0) setNewCount(0);
           if (ignoreNextScrollRef.current) {
@@ -444,17 +480,18 @@ export const TrafficTable = memo(function TrafficTable({
             <tr>
               <th className="col-pin" title="pin up to two entries to compare"></th>
               {columns.map((c) => {
-                const active = !!sort && !!c.sortKey && sort.key === c.sortKey;
+                const sortKey = onReturnToRecent ? undefined : c.sortKey;
+                const direction = sort?.key === sortKey ? sort?.dir : undefined;
+                const ariaSort = onReturnToRecent && c.sortKey === "latency" ? "descending"
+                  : direction === "asc" ? "ascending" : direction === "desc" ? "descending" : undefined;
                 return (
-                  <th
-                    key={c.key}
-                    className={c.className}
-                    onClick={c.sortKey && !onReturnToRecent ? () => onHeaderClick(c.sortKey!) : undefined}
-                    aria-sort={onReturnToRecent && c.sortKey === "latency" ? "descending" : active ? (sort!.dir === "asc" ? "ascending" : "descending") : undefined}
-                    style={c.sortKey && !onReturnToRecent ? { cursor: "pointer" } : undefined}
-                  >
-                    {c.label}
-                    {active && <span className="sort-arrow">{sort!.dir === "asc" ? " ▲" : " ▼"}</span>}
+                  <th key={c.key} scope="col" className={c.className} aria-sort={ariaSort}>
+                    {sortKey ? (
+                      <button type="button" className="th-sort" onClick={() => onHeaderClick(sortKey)}>
+                        {c.label}
+                        {direction && <span className="sort-arrow" aria-hidden="true">{direction === "asc" ? " ▲" : " ▼"}</span>}
+                      </button>
+                    ) : c.label}
                   </th>
                 );
               })}
@@ -482,6 +519,7 @@ export const TrafficTable = memo(function TrafficTable({
                   onSelect={onSelect}
                   pinned={pinnedIds.has(e.id)}
                   onTogglePin={onTogglePin}
+                  onCompare={pinnedIds.size === 2 && pinnedIds.has(e.id) ? compareFromRow : undefined}
                 />
               );
             })}
@@ -552,6 +590,7 @@ const Row = memo(function Row({
   onSelect,
   pinned,
   onTogglePin,
+  onCompare,
 }: {
   e: Entry;
   columns: ColumnDef[];
@@ -559,15 +598,22 @@ const Row = memo(function Row({
   onSelect: (e: Entry) => void;
   pinned: boolean;
   onTogglePin: (e: Entry) => void;
+  onCompare?: (id: string) => void;
 }) {
   return (
     <tr
       className={`row ${selected ? "sel" : ""} st-${e.status || "na"}`}
       role="button"
       tabIndex={0}
+      data-entry-id={e.id}
+      aria-keyshortcuts={onCompare ? "C" : undefined}
       onClick={() => onSelect(e)}
       onKeyDown={(ev) => {
-        if (ev.key === "Enter" || ev.key === " ") {
+        if (ev.target !== ev.currentTarget) return;
+        if (onCompare && ev.key.toLowerCase() === "c" && !ev.altKey && !ev.ctrlKey && !ev.metaKey) {
+          ev.preventDefault();
+          onCompare(e.id);
+        } else if (ev.key === "Enter" || ev.key === " ") {
           ev.preventDefault();
           onSelect(e);
         }

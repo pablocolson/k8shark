@@ -1,5 +1,6 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import userEvent from "@testing-library/user-event";
 import { App } from "./App";
 import type { Entry } from "./types";
 
@@ -45,7 +46,7 @@ it("narrows a permalink query with a removable destination chip while keeping it
 
   const chip = 'dst.name == "backend" and dst.namespace == "shop"';
   const remove = screen.getByRole("button", { name: `Remove filter ${chip}` });
-  expect(screen.getByRole("combobox")).toHaveValue(base);
+  expect(screen.getByRole("combobox", { name: "IFL filter expression" })).toHaveValue(base);
   const params = new URLSearchParams(location.search);
   expect(params.get("chip")).toBe(chip);
   expect(params.get("since")).toBe(range.since);
@@ -58,7 +59,7 @@ it("narrows a permalink query with a removable destination chip while keeping it
 
   fireEvent.click(remove);
   expect(new URLSearchParams(location.search).has("chip")).toBe(false);
-  expect(screen.getByRole("combobox")).toHaveFocus();
+  expect(screen.getByRole("combobox", { name: "IFL filter expression" })).toHaveFocus();
 });
 
 it("opens a trace across the retained history and restores the previous scope", async () => {
@@ -198,4 +199,218 @@ it("shows range and pagination failures as retryable states", async () => {
   expect(await screen.findByRole("alert")).toHaveTextContent("Request failed");
   fireEvent.click(screen.getByRole("button", { name: "Retry loading older" }));
   expect(await screen.findByText("no more history")).toBeInTheDocument();
+});
+
+it("renders hub dependencies and opens the exact directed error pair within the incident range", async () => {
+  const request = vi.mocked(fetch);
+  const fallback = request.getMockImplementation()!;
+  const graph = {
+    totalEdges: 54, truncated: true,
+    edges: [
+      { src: "store/web", dst: "shop/backend", count: 40, errors: 2, warnings: 1, p50Ms: 16, p95Ms: 75, maxMs: 100 },
+      { src: "shop/backend", dst: "10.0.0.8", count: 15, errors: 0, warnings: 0, p50Ms: 6, p95Ms: 20, maxMs: 20 },
+    ],
+  };
+  request.mockImplementation((url, init) => String(url).startsWith("/api/graph?")
+    ? Promise.resolve(Response.json(graph)) : fallback(url, init));
+  const base = 'protocol == "http"';
+  history.replaceState(null, "", `?${new URLSearchParams({ ...range, filter: base, focus: "shop/backend" })}`);
+  render(<App />);
+
+  const inbound = await screen.findByRole("table", { name: "Inbound" });
+  expect(within(inbound).getByRole("rowheader")).toHaveTextContent("store/web → shop/backend");
+  for (const value of ["40", "2", "5.0%", "16", "75"]) expect(within(inbound).getByRole("cell", { name: value })).toBeVisible();
+  expect(within(screen.getByRole("table", { name: "Outbound" })).getByRole("rowheader")).toHaveTextContent("shop/backend → 10.0.0.8");
+  expect(screen.getByText("Showing 2 of 54 edges (truncated).")).toBeVisible();
+
+  fireEvent.change(screen.getByLabelText("Rank by"), { target: { value: "errors" } });
+  const errors = await screen.findByRole("button", { name: "View errors for store/web → shop/backend" });
+  fireEvent.click(errors);
+  const chip = 'src.node == "store/web" and dst.node == "shop/backend" and status == "error"';
+  expect(screen.getByRole("button", { name: `Remove filter ${chip}` })).toBeVisible();
+  const params = new URLSearchParams(location.search);
+  expect(params.get("view")).toBe("list");
+  expect(params.get("focus")).toBe("shop/backend");
+  expect(params.get("chip")).toBe(chip);
+  expect(screen.getByRole("region", { name: "Traffic list" })).toHaveFocus();
+  await waitFor(() => {
+    const calls = request.mock.calls.map(([url]) => new URL(String(url), location.origin));
+    const graph = calls.find((url) => url.pathname === "/api/graph" && url.searchParams.get("rank") === "errors");
+    const list = calls.find((url) => url.pathname === "/api/entries" && url.searchParams.get("filter") === `(${base}) and (${chip})`);
+    expect(graph?.searchParams.get("focus")).toBe("shop/backend");
+    expect(graph?.searchParams.get("filter")).toBe(base);
+    for (const url of [graph, list]) {
+      expect(url?.searchParams.get("since")).toBe(range.since);
+      expect(url?.searchParams.get("until")).toBe(range.until);
+    }
+  });
+});
+
+it("saves, reloads, renames, applies and deletes a fixed focused view", async () => {
+  localStorage.removeItem("k8shark.savedViews");
+  const user = userEvent.setup();
+  const saved = new URLSearchParams({ ...range, filter: "http", status: "error", chip: 'src.namespace == "store"', view: "map", focus: "shop/backend" });
+  history.replaceState(null, "", `?${saved}`);
+  const first = render(<App />);
+  await user.click(screen.getByText("Saved views"));
+  await user.click(screen.getByRole("button", { name: "Save view" }));
+  await user.type(screen.getByRole("textbox", { name: "View name" }), "Incident");
+  await user.click(screen.getByRole("button", { name: "Save" }));
+  first.unmount();
+
+  history.replaceState(null, "", "/");
+  render(<App />);
+  await user.click(screen.getByText("Saved views"));
+  await user.selectOptions(screen.getByLabelText("Saved view"), "Incident");
+  await user.click(screen.getByRole("button", { name: "Rename view" }));
+  const name = screen.getByRole("textbox", { name: "View name" });
+  await user.clear(name);
+  await user.type(name, "Backend errors");
+  await user.click(screen.getByRole("button", { name: "Rename" }));
+  await user.click(screen.getByRole("button", { name: "Apply view" }));
+  const applied = new URLSearchParams(location.search);
+  for (const [key, value] of saved) expect(applied.get(key)).toBe(value);
+
+  await user.click(screen.getByText("Saved views"));
+  await user.click(screen.getByRole("button", { name: "Delete view" }));
+  expect(screen.queryByRole("option", { name: "Backend errors" })).not.toBeInTheDocument();
+});
+
+it("applies a saved live view when storage reads and writes throw", async () => {
+  const user = userEvent.setup();
+  const original = localStorage;
+  vi.stubGlobal("localStorage", {
+    ...original,
+    getItem: () => { throw new Error("blocked"); },
+    setItem: () => { throw new Error("blocked"); },
+  });
+  render(<App />);
+  await user.click(screen.getByText("Saved views"));
+  await user.click(screen.getByRole("button", { name: "Save view" }));
+  await user.type(screen.getByRole("textbox", { name: "View name" }), "Live incident");
+  await user.click(screen.getByRole("button", { name: "Save" }));
+  expect(screen.getByText("Saved views are available until this page is reloaded.")).toBeVisible();
+
+  await user.click(screen.getByRole("button", { name: "5m" }));
+  expect(new URLSearchParams(location.search).has("since")).toBe(true);
+  await user.click(screen.getByRole("button", { name: "Apply view" }));
+  expect(screen.getByRole("button", { name: "Live" })).toHaveAttribute("aria-pressed", "true");
+  expect(new URLSearchParams(location.search).has("since")).toBe(false);
+});
+
+it.each(["list", "map"])("shows the linked entry and copies its exact %s scope", async (view) => {
+  const expected = new URLSearchParams({ ...range, filter: "http", protocol: "http", chip: "elapsedMs > 0", focus: "shop/backend", view, entry: entry.id });
+  history.replaceState(null, "", `?${expected}`);
+  const user = userEvent.setup();
+  const writeText = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue();
+  try {
+    render(<App />);
+    await screen.findByRole("button", { name: "Copy finding" });
+    await user.click(screen.getByRole("button", { name: "Copy link" }));
+    expect(writeText).toHaveBeenCalledOnce();
+    const [url] = writeText.mock.calls[0];
+    const actual = new URL(url).searchParams;
+    expect(Object.fromEntries(actual)).toEqual(Object.fromEntries(expected));
+    expect(new URL(url).href).toBe(location.href);
+  } finally {
+    writeText.mockRestore();
+  }
+});
+
+it("keeps a missing entry permalink and its scope open after a 404", async () => {
+  const params = new URLSearchParams({ ...range, filter: "http", entry: "aged/out" });
+  history.replaceState(null, "", `?${params}`);
+  render(<App />);
+  expect(await screen.findByText("Entry no longer retained.")).toBeVisible();
+  expect(screen.getByText("GET /cart")).toBeVisible();
+  expect(Object.fromEntries(new URLSearchParams(location.search))).toEqual(Object.fromEntries(params));
+  fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+  expect(screen.queryByText("Entry no longer retained.")).not.toBeInTheDocument();
+  expect(new URLSearchParams(location.search).get("since")).toBe(range.since);
+});
+
+it("keeps arrow navigation in List and lets Enter move focus to the selected evidence", async () => {
+  const user = userEvent.setup();
+  const rows = [entry, { ...entry, id: "demo/2", request: { summary: "GET /checkout" } }];
+  history.replaceState(null, "", `?${new URLSearchParams(range)}`);
+  vi.mocked(fetch).mockImplementation((url) => Promise.resolve(String(url).startsWith("/api/entries?")
+    ? Response.json(rows) : new Response(null, { status: 404 })));
+  render(<App />);
+  await screen.findByText("GET /checkout");
+  const list = screen.getByRole("region", { name: "Traffic list" });
+  list.focus();
+  await user.keyboard("{ArrowDown}{ArrowDown}");
+  expect(list).toHaveFocus();
+  expect(new URLSearchParams(location.search).get("entry")).toBe("demo/2");
+  await user.keyboard("{Enter}");
+  expect(screen.getByRole("button", { name: "close" })).toHaveFocus();
+});
+
+it("consumes Escape in suggestions and the compare dialog before closing details", async () => {
+  const user = userEvent.setup();
+  const rows = [entry, { ...entry, id: "demo/2", request: { summary: "GET /checkout" } }];
+  history.replaceState(null, "", `?${new URLSearchParams(range)}`);
+  vi.mocked(fetch).mockImplementation((url) => {
+    if (url === "/api/fields") return Promise.resolve(Response.json({ fields: [{ name: "protocol", type: "string", operators: ["=="] }] }));
+    if (String(url).startsWith("/api/entries?")) return Promise.resolve(Response.json(rows));
+    return Promise.resolve(new Response(null, { status: 404 }));
+  });
+
+  render(<App />);
+  const list = within(screen.getByRole("region", { name: "Traffic list" }));
+  await user.click(await list.findByRole("button", { name: /GET \/cart/ }));
+  const detail = screen.getByRole("button", { name: "Copy finding" });
+  const filter = screen.getByRole("combobox", { name: "IFL filter expression" });
+  await user.click(filter);
+  await screen.findByRole("listbox");
+  await user.keyboard("{Escape}");
+  expect(screen.queryByRole("listbox")).not.toBeInTheDocument();
+  expect(detail).toBeVisible();
+
+  for (const pin of list.getAllByRole("checkbox")) await user.click(pin);
+  const trigger = screen.getByRole("button", { name: "compare pinned (2)" });
+  await user.click(trigger);
+  const dialog = within(screen.getByRole("dialog", { name: "Compare entries" }));
+  const close = dialog.getByRole("button", { name: "close compare" });
+  const content = dialog.getByRole("region", { name: "Entry comparison" });
+  expect(close).toHaveFocus();
+  await user.tab({ shift: true });
+  expect(content).toHaveFocus();
+  await user.tab();
+  expect(close).toHaveFocus();
+  await user.keyboard("{Escape}");
+  expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  expect(trigger).toHaveFocus();
+  expect(detail).toBeVisible();
+
+  await user.keyboard("{Escape}");
+  expect(detail).not.toBeInTheDocument();
+});
+
+it("restores compare focus by entry id, then falls back to List when that row scrolls away", async () => {
+  const user = userEvent.setup();
+  const rows = Array.from({ length: 100 }, (_, index) => ({
+    ...entry, id: `demo/${index}`, seq: 100 - index, request: { summary: `GET /item/${index}` },
+  }));
+  history.replaceState(null, "", `?${new URLSearchParams(range)}`);
+  vi.mocked(fetch).mockImplementation((url) => Promise.resolve(String(url).startsWith("/api/entries?")
+    ? Response.json(rows) : new Response(null, { status: 404 })));
+  render(<App />);
+  const list = screen.getByRole("region", { name: "Traffic list" });
+  const getRow = () => within(list).getByRole("button", { name: /GET \/item\/0\b/ });
+  await user.click(await within(list).findByRole("checkbox", { name: "pin GET /item/0 to compare" }));
+  await user.click(within(list).getByRole("checkbox", { name: "pin GET /item/1 to compare" }));
+
+  getRow().focus();
+  await user.keyboard("c{Escape}");
+  expect(getRow()).toHaveFocus();
+
+  const first = getRow();
+  await user.keyboard("c");
+  expect(screen.getByRole("dialog", { name: "Compare entries" })).toBeVisible();
+  list.scrollTop = 2200;
+  fireEvent.scroll(list);
+  await waitFor(() => expect(first).not.toBeInTheDocument());
+  await user.keyboard("{Escape}");
+  expect(list).toHaveFocus();
 });

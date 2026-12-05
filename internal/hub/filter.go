@@ -506,12 +506,12 @@ func buildFieldPredicate(field string, match func(actual string) bool) (Predicat
 // compare they'd otherwise fall to — no *.ip field's real value is ever itself
 // a CIDR literal, so this can't misfire against a legitimate exact-match use.
 // Ordering comparisons need a numeric want; anything else is a compile error
-// (see below). Entry IDs and HTTP route keys compare literally.
+// (see below). Entry IDs, graph node labels and HTTP route keys compare literally.
 func valueMatcher(field, op, want string) (func(actual string) bool, error) {
 	switch op {
 	case "==", "!=":
 		switch strings.ToLower(field) {
-		case "entry.id", "http_route":
+		case "entry.id", "http_route", "src.node", "dst.node":
 			return func(actual string) bool { return (actual == want) == (op == "==") }, nil
 		}
 		if _, ipnet, err := net.ParseCIDR(want); err == nil {
@@ -800,6 +800,8 @@ func fieldGetter(field string) func(*api.Entry) string {
 		return func(e *api.Entry) string { return e.Source.Name }
 	case "src.namespace", "src.ns":
 		return func(e *api.Entry) string { return e.Source.Namespace }
+	case "src.node":
+		return func(e *api.Entry) string { return nodeLabel(&e.Source) }
 	case "src.workload":
 		return func(e *api.Entry) string { return e.Source.Workload }
 	case "dst.ip":
@@ -810,6 +812,8 @@ func fieldGetter(field string) func(*api.Entry) string {
 		return func(e *api.Entry) string { return e.Destination.Name }
 	case "dst.namespace", "dst.ns":
 		return func(e *api.Entry) string { return e.Destination.Namespace }
+	case "dst.node":
+		return func(e *api.Entry) string { return nodeLabel(&e.Destination) }
 	case "dst.workload":
 		return func(e *api.Entry) string { return e.Destination.Workload }
 	case "http_route":

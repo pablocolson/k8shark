@@ -88,7 +88,7 @@ describe("TrafficTable", () => {
     expect(onSelect).toHaveBeenCalledWith(entries[0]);
   });
 
-  it("sorts by latency ascending, then descending, then resets on a third click", async () => {
+  it("sorts by latency from the keyboard and exposes the active order", async () => {
     const user = userEvent.setup();
     const entries = [
       entry({ id: "slow", elapsedMs: 300, request: { summary: "slow" } }),
@@ -99,14 +99,18 @@ describe("TrafficTable", () => {
 
     const summaries = () => Array.from(document.querySelectorAll("td.col-summary")).map((td) => td.textContent);
 
-    const latencyHeader = screen.getByText("latency");
-    await user.click(latencyHeader);
+    const latencyHeader = screen.getByRole("columnheader", { name: "latency" });
+    screen.getByRole("button", { name: "latency" }).focus();
+    await user.keyboard("{Enter}");
+    expect(latencyHeader).toHaveAttribute("aria-sort", "ascending");
     expect(summaries()).toEqual(["fast", "mid", "slow"]);
 
-    await user.click(latencyHeader);
+    await user.keyboard(" ");
+    expect(latencyHeader).toHaveAttribute("aria-sort", "descending");
     expect(summaries()).toEqual(["slow", "mid", "fast"]);
 
-    await user.click(latencyHeader);
+    await user.keyboard("{Enter}");
+    expect(latencyHeader).not.toHaveAttribute("aria-sort");
     // Reset to arrival order (the order passed in via `entries`).
     expect(summaries()).toEqual(["slow", "fast", "mid"]);
   });
@@ -154,7 +158,7 @@ describe("TrafficTable", () => {
       const onSelect = vi.fn();
       render(<TrafficTable {...baseProps} entries={entries} selectedId={null} onSelect={onSelect} />);
       await user.keyboard("{ArrowDown}");
-      expect(onSelect).toHaveBeenCalledWith(entries[0]);
+      expect(onSelect).toHaveBeenCalledWith(entries[0], true);
     });
 
     it("moves to the next entry on ArrowDown", async () => {
@@ -162,7 +166,16 @@ describe("TrafficTable", () => {
       const onSelect = vi.fn();
       render(<TrafficTable {...baseProps} entries={entries} selectedId="b" onSelect={onSelect} />);
       await user.keyboard("{ArrowDown}");
-      expect(onSelect).toHaveBeenLastCalledWith(entries[2]);
+      expect(onSelect).toHaveBeenLastCalledWith(entries[2], true);
+    });
+
+    it("moves from the focused row even when no entry is selected", async () => {
+      const user = userEvent.setup();
+      const onSelect = vi.fn();
+      render(<TrafficTable {...baseProps} entries={entries} selectedId={null} onSelect={onSelect} />);
+      screen.getByText("GET /b").closest("tr")?.focus();
+      await user.keyboard("{ArrowDown}");
+      expect(onSelect).toHaveBeenCalledExactlyOnceWith(entries[2], true);
     });
 
     it("moves to the previous entry on ArrowUp", async () => {
@@ -170,7 +183,7 @@ describe("TrafficTable", () => {
       const onSelect = vi.fn();
       render(<TrafficTable {...baseProps} entries={entries} selectedId="b" onSelect={onSelect} />);
       await user.keyboard("{ArrowUp}");
-      expect(onSelect).toHaveBeenLastCalledWith(entries[0]);
+      expect(onSelect).toHaveBeenLastCalledWith(entries[0], true);
     });
 
     it("does not call onSelect past the last entry", async () => {
@@ -199,9 +212,10 @@ describe("TrafficTable", () => {
       const user = userEvent.setup();
       const onSelect = vi.fn();
       render(<TrafficTable {...baseProps} entries={bySpeed} selectedId={null} onSelect={onSelect} />);
-      await user.click(screen.getByText("latency")); // sorts ascending: fast, mid, slow
+      await user.click(screen.getByRole("button", { name: "latency" })); // sorts ascending: fast, mid, slow
+      screen.getByRole("region", { name: "Traffic list" }).focus();
       await user.keyboard("{ArrowDown}");
-      expect(onSelect).toHaveBeenLastCalledWith(bySpeed[1]); // "fast" is fastest/first
+      expect(onSelect).toHaveBeenLastCalledWith(bySpeed[1], true); // "fast" is fastest/first
     });
 
     it("moves according to the active sort order, not arrival order", async () => {
@@ -211,13 +225,14 @@ describe("TrafficTable", () => {
       const user = userEvent.setup();
       const onSelect = vi.fn();
       render(<TrafficTable {...baseProps} entries={bySpeed} selectedId="slow" onSelect={onSelect} />);
-      await user.click(screen.getByText("latency")); // sorts ascending: fast, mid, slow
+      await user.click(screen.getByRole("button", { name: "latency" })); // sorts ascending: fast, mid, slow
+      screen.getByRole("region", { name: "Traffic list" }).focus();
 
       await user.keyboard("{ArrowDown}"); // "slow" is last in sorted order -> clamped, no-op
       expect(onSelect).not.toHaveBeenCalled();
 
       await user.keyboard("{ArrowUp}"); // previous-in-sorted-order is "mid", not arrival's "fast"
-      expect(onSelect).toHaveBeenLastCalledWith(bySpeed[2]);
+      expect(onSelect).toHaveBeenLastCalledWith(bySpeed[2], true);
     });
 
     it("ignores arrow keys while typing in an input", async () => {
@@ -226,11 +241,16 @@ describe("TrafficTable", () => {
       render(
         <>
           <input aria-label="some other input" />
+          <button type="button">Outside the list</button>
           <TrafficTable {...baseProps} entries={entries} selectedId={null} onSelect={onSelect} />
         </>
       );
       await user.click(screen.getByLabelText("some other input"));
       await user.keyboard("{ArrowDown}");
+      expect(onSelect).not.toHaveBeenCalled();
+
+      screen.getByRole("button", { name: "Outside the list" }).focus();
+      await user.keyboard("{ArrowUp}");
       expect(onSelect).not.toHaveBeenCalled();
     });
   });

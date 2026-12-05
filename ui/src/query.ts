@@ -86,3 +86,14 @@ export function effectiveFilter(base: string, chips: FilterChip[]): string {
   const clauses = [base.trim(), ...chips.map(chipClause)].filter(Boolean);
   return clauses.length > 1 ? clauses.map((clause) => `(${clause})`).join(" and ") : clauses[0] ?? "";
 }
+
+
+// An entry-only link is also used in finding previews, where filter text could
+// contain values from captured traffic.
+export function incidentLink(search: string, entryId?: string | null): URL {
+  const url = new URL(location.pathname, location.origin);
+  const params = new URLSearchParams(search);
+  if (entryId) params.set("entry", entryId);
+  url.search = params.toString();
+  return url;
+}

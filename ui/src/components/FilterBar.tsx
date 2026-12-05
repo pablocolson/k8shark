@@ -7,6 +7,8 @@ import { downloadFile, entriesToCSV, entriesToJSON } from "../export";
 import { entriesToPcap } from "../pcap";
 import { chipClause, type FilterChip, type HistoricalRange } from "../query";
 import type { Entry } from "../types";
+import { ClipboardButton } from "./ClipboardButton";
+import { SavedViews } from "./SavedViews";
 import { FilterSuggest, pickInsertion, useSuggestItems } from "./FilterSuggest";
 
 const EXAMPLES = [
@@ -67,6 +69,9 @@ interface Props {
   entries: Entry[];
   historicalRange: HistoricalRange | null;
   ranked?: boolean;
+  savedScope?: string;
+  onApplySavedView?: (search: string) => void;
+  permalink?: string;
 }
 
 export function FilterBar({
@@ -89,6 +94,9 @@ export function FilterBar({
   entries,
   historicalRange,
   ranked = false,
+  savedScope,
+  onApplySavedView,
+  permalink,
 }: Props) {
   const [draft, setDraft] = useState(value);
   const [caret, setCaret] = useState(value.length);
@@ -154,7 +162,7 @@ export function FilterBar({
   };
 
   const handleKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
-    if (!open || activeCount === 0) return;
+    if (!open || (activeCount === 0 && e.key !== "Escape")) return;
     switch (e.key) {
       case "ArrowDown":
         e.preventDefault();
@@ -365,6 +373,8 @@ export function FilterBar({
             Namespaces
           </button>
         </div>
+        {savedScope !== undefined && onApplySavedView && <SavedViews search={savedScope} onApply={onApplySavedView} />}
+        {permalink && <ClipboardButton label="Copy link" text={permalink} />}
         <ExportMenu entries={entries} filter={effectiveFilter} historicalRange={historicalRange} />
       </div>
 

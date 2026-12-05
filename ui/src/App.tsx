@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { effectiveFilter, incidentParams, readIncidentQuery, type HistoricalRange, type IncidentQuery } from "./query";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { effectiveFilter, incidentLink, incidentParams, readIncidentQuery, type HistoricalRange, type IncidentQuery } from "./query";
 import { RangeBar } from "./components/RangeBar";
 import { useHub } from "./useHub";
 import { useCaptureSession } from "./useCaptureSession";
@@ -24,7 +24,9 @@ type View = "list" | "map" | "top" | "policies" | "namespaces" | "failures" | "c
 
 // parseView maps the ?view= query param to a View, defaulting to the list.
 function parseView(search: string): View {
-  const v = new URLSearchParams(search).get("view");
+  const params = new URLSearchParams(search);
+  const v = params.get("view");
+  if (v === null && params.get("focus")) return "map";
   return v === "map" || v === "top" || v === "policies" || v === "namespaces" || v === "failures" || v === "compare" ? v : "list";
 }
 
@@ -38,15 +40,19 @@ export function App() {
   const [previousQuery, setPreviousQuery] = useState<IncidentQuery | null>(null);
   const filter = useMemo(() => effectiveFilter(base, chips), [base, chips]);
   const [view, setView] = useState<View>(() => parseView(location.search));
+  const [mapFocus, setMapFocus] = useState(() => new URLSearchParams(location.search).get("focus") ?? "");
   const [slowest, setSlowest] = useState(() => new URLSearchParams(location.search).get("sort") === "elapsedMs");
   const ranked = view === "list" && slowest;
   const hub = useHub(filter, range, ranked);
   const capture = useCaptureSession();
   const { paused, setPaused } = hub;
   const [pendingEntry, setPendingEntry] = useState(() => new URLSearchParams(location.search).get("entry"));
+  const [entryError, setEntryError] = useState<"missing" | "failed" | null>(null);
   const [selected, setSelected] = useState<Entry | null>(null);
+  const [keepListFocus, setKeepListFocus] = useState(false);
   const [pinned, setPinned] = useState<Entry[]>([]);
   const [showCompare, setShowCompare] = useState(false);
+  const compareTrigger = useRef<(() => void) | null>(null);
 
   // Selecting a row to read its detail auto-pauses the live stream (unless
   // already paused), so the table doesn't keep scrolling out from under
@@ -57,15 +63,25 @@ export function App() {
   // during selection is left alone.
   const autoPausedRef = useRef(false);
   const detailTriggerRef = useRef<HTMLElement | null>(null);
+  const focusListOnOpen = useRef(false);
+
+  useLayoutEffect(() => {
+    if (view === "list" && focusListOnOpen.current) {
+      focusListOnOpen.current = false;
+      document.getElementById("traffic-list")?.focus();
+    }
+  }, [view]);
 
   const selectEntry = useCallback(
-    (e: Entry) => {
+    (e: Entry, keepFocus = false) => {
+      setKeepListFocus(keepFocus);
       if (document.activeElement instanceof HTMLElement) detailTriggerRef.current = document.activeElement;
       if (!range && !ranked && !paused) {
         autoPausedRef.current = true;
         setPaused(true);
       }
       setPendingEntry(null);
+      setEntryError(null);
       setSelected(e);
     },
     [paused, range, ranked, setPaused]
@@ -73,6 +89,7 @@ export function App() {
 
   const closeSelection = useCallback(() => {
     setPendingEntry(null);
+    setEntryError(null);
     setSelected(null);
     if (autoPausedRef.current) {
       autoPausedRef.current = false;
@@ -112,7 +129,11 @@ export function App() {
     });
   }, []);
 
-  const openCompare = useCallback(() => setShowCompare(true), []);
+  const openCompare = useCallback((restoreFocus: () => void) => {
+    compareTrigger.current = restoreFocus;
+    setShowCompare(true);
+  }, []);
+  const restoreCompareFocus = useCallback(() => compareTrigger.current?.(), []);
   const closeCompare = useCallback(() => setShowCompare(false), []);
 
   const onApply = useCallback(
@@ -128,6 +149,16 @@ export function App() {
     setPaused(false);
   }, [closeSelection, setPaused]);
 
+  const applySavedView = useCallback((search: string) => {
+    const params = new URLSearchParams(search);
+    resetSelectionAndPause();
+    setPreviousQuery(null);
+    setQuery(readIncidentQuery(params));
+    setView(parseView(search));
+    setMapFocus(params.get("focus") ?? "");
+    setSlowest(params.get("sort") === "elapsedMs");
+  }, [resetSelectionAndPause]);
+
   const changeRange = useCallback((next: HistoricalRange | null) => {
     resetSelectionAndPause();
     setQuery((current) => ({ ...current, range: next }));
@@ -141,33 +172,40 @@ export function App() {
     if (!pendingEntry) return;
     const controller = new AbortController();
     fetch(`/api/entry/${encodeURIComponent(pendingEntry)}`, { signal: controller.signal })
-      .then((r) => (r.ok ? r.json() : null))
-      .then((e) => {
-        if (!controller.signal.aborted && e) selectEntry(e);
+      .then((r) => {
+        if (controller.signal.aborted) return;
+        if (r.status === 404) setEntryError("missing");
+        else if (!r.ok) setEntryError("failed");
+        else return r.json();
       })
-      .catch(() => {})
-      .finally(() => {
-        if (!controller.signal.aborted) setPendingEntry(null);
+      .then((entry) => {
+        if (!controller.signal.aborted && entry) selectEntry(entry);
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setEntryError("failed");
       });
     return () => controller.abort();
     // Only fetch when resolving the permalink; selecting can change pause state.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pendingEntry]);
 
-  // Keep the URL in sync with filter/view/selection so the current view is
-  // bookmarkable and shareable, without piling up history entries.
-  useEffect(() => {
+  const scopeSearch = useMemo(() => {
     const params = incidentParams(query);
-    if (view !== "list") params.set("view", view);
+    if (view !== "list" || mapFocus) params.set("view", view);
+    if (mapFocus) params.set("focus", mapFocus);
     if (ranked) {
       params.set("sort", "elapsedMs");
       params.set("order", "desc");
     }
-    const id = selected?.id ?? pendingEntry;
-    if (id) params.set("entry", id);
-    const qs = params.toString();
-    history.replaceState(null, "", qs ? `${location.pathname}?${qs}` : location.pathname);
-  }, [query, view, ranked, selected, pendingEntry]);
+    return params.toString();
+  }, [query, view, mapFocus, ranked]);
+  const entryId = selected?.id ?? pendingEntry;
+  const permalink = useMemo(() => incidentLink(scopeSearch, entryId).href, [scopeSearch, entryId]);
+
+  // Share the same URL state with the address bar and clipboard.
+  useEffect(() => {
+    history.replaceState(null, "", permalink);
+  }, [permalink]);
 
   const activeProto = chips.find((chip) => chip.kind === "protocol")?.value;
   const activeStatus = chips.find((chip) => chip.kind === "status")?.value;
@@ -217,6 +255,7 @@ export function App() {
   // closes the detail panel.
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || document.activeElement?.closest("dialog[open]")) return;
       if (e.key === "/" && !isTypingTarget(e.target)) {
         e.preventDefault();
         focusFilter();
@@ -224,7 +263,7 @@ export function App() {
         e.preventDefault();
         autoPausedRef.current = false;
         setPaused(!paused);
-      } else if (e.key === "Escape" && selected && !e.defaultPrevented) {
+      } else if (e.key === "Escape" && selected) {
         closeDetail();
       }
     };
@@ -253,15 +292,17 @@ export function App() {
   // Memoised for the same reason as the callbacks above: ServiceMap memoises
   // its node subcomponents on this identity.
   const applyClauseAndShowList = useCallback(
-    (clause: string) => {
+    (clause: string, focusList = false) => {
       setQuery((current) => current.chips.some((chip) => chip.kind === "clause" && chip.value === clause)
         ? current : { ...current, chips: [...current.chips, { kind: "clause", value: clause }] });
       closeSelection();
       setView("list");
-      focusFilter();
+      if (focusList) focusListOnOpen.current = true;
+      else focusFilter();
     },
     [closeSelection]
   );
+  const openGraphCalls = useCallback((clause: string) => applyClauseAndShowList(clause, true), [applyClauseAndShowList]);
 
   const openFailureExamples = useCallback((clause: string, id?: string) => {
     setSlowest(false);
@@ -354,6 +395,9 @@ export function App() {
         entries={hub.entries}
         historicalRange={range}
         ranked={ranked}
+        savedScope={scopeSearch}
+        onApplySavedView={applySavedView}
+        permalink={permalink}
       />
       <RangeBar range={range} onChange={changeRange}
         comparisonSwitch={otherComparisonRange ? {
@@ -361,8 +405,14 @@ export function App() {
           onClick: () => changeRange(otherComparisonRange),
         } : undefined} />
       <Timeline filter={filter} onRangeSelect={selectRange} />
-      {view === "list" ? (
-        <div className="main split">
+      {entryError && (
+        <div className="entry-link-status">
+          <span role="status">{entryError === "missing" ? "Entry no longer retained." : "Could not load the linked entry."}</span>
+          <button type="button" className="toggle" onClick={closeDetail}>Dismiss</button>
+        </div>
+      )}
+      <div className="main split">
+        {view === "list" ? (
           <TrafficTable
             entries={hub.entries}
             selectedId={selectedLive?.id ?? null}
@@ -378,40 +428,30 @@ export function App() {
             emptyState={emptyState}
             olderError={hub.olderError}
           />
-          {selectedLive && (
-            <EntryDetail entry={selectedLive} onClose={closeDetail} onApply={applyClauseAndShowList} onOpenTrace={openTrace} />
-          )}
-          {showCompare && pinned.length === 2 && (
-            <CompareView a={pinned[0]} b={pinned[1]} onClose={closeCompare} />
-          )}
-        </div>
-      ) : view === "map" ? (
-        <div className="main">
-          {range && (hub.loadingRange || hub.requestError)
+        ) : view === "map" ? (
+          !mapFocus && range && (hub.loadingRange || hub.requestError)
             ? <div className="map-empty">{emptyState}</div>
-            : <ServiceMap entries={hub.entries} fixedRange={!!range} onNodeClick={applyClauseAndShowList} />}
-        </div>
-      ) : view === "policies" ? (
-        <div className="main">
+            : <ServiceMap entries={hub.entries} filter={filter} range={range} focus={mapFocus}
+                onFocus={setMapFocus} onApply={openGraphCalls} />
+        ) : view === "policies" ? (
           <PoliciesView onApply={applyClauseAndShowList} />
-        </div>
-      ) : view === "compare" ? (
-        <div className="main">
+        ) : view === "compare" ? (
           <TrafficDiffView filter={filter} range={range} onPivot={openComparisonEntries} />
-        </div>
-      ) : view === "failures" ? (
-        <div className="main">
+        ) : view === "failures" ? (
           <FailuresView filter={filter} range={range} onExamples={openFailureExamples} />
-        </div>
-      ) : view === "namespaces" ? (
-        <div className="main">
+        ) : view === "namespaces" ? (
           <NamespacesView filter={filter} range={range} onApply={showNamespaceEntries} />
-        </div>
-      ) : (
-        <div className="main">
+        ) : (
           <TopView filter={filter} range={range} onApply={applyClauseAndShowList} onSlowestRequests={openSlowest} />
-        </div>
-      )}
+        )}
+        {selectedLive && (
+          <EntryDetail entry={selectedLive} onClose={closeDetail} onApply={applyClauseAndShowList} onOpenTrace={openTrace}
+            focusOnOpen={!keepListFocus} />
+        )}
+        {view === "list" && showCompare && pinned.length === 2 && (
+          <CompareView a={pinned[0]} b={pinned[1]} onClose={closeCompare} restoreFocus={restoreCompareFocus} />
+        )}
+      </div>
     </div>
   );
 }

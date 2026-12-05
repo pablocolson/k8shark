@@ -56,12 +56,11 @@ func focusMatches(ep *api.Endpoint, focus string) bool {
 }
 
 // serviceGraph aggregates entries into src→dst call-graph edges, sorted by
-// count descending (errors, then src/dst, as tiebreaks) so the busiest edges
-// come first. Unlike the summary's endpoint-union grouping, direction is kept:
+// rank, defaulting to count descending (errors, then src/dst, as tiebreaks). Unlike the summary's endpoint-union grouping, direction is kept:
 // a→b and b→a are distinct edges, and a self-call is one a→a edge. focus,
 // when non-empty, keeps only edges with a matching endpoint (see
 // focusMatches) — the "who calls X, and what does X call" view.
-func serviceGraph(entries []*api.Entry, focus string) []GraphEdge {
+func serviceGraph(entries []*api.Entry, focus, rank string, exactFocus bool) []GraphEdge {
 	type acc struct {
 		GraphEdge
 		elapsed []int64
@@ -72,7 +71,8 @@ func serviceGraph(entries []*api.Entry, focus string) []GraphEdge {
 		if src == "" || dst == "" {
 			continue // an edge with an unnameable end says nothing useful
 		}
-		if focus != "" && !focusMatches(&e.Source, focus) && !focusMatches(&e.Destination, focus) {
+		if focus != "" && src != focus && dst != focus &&
+			(exactFocus || (!focusMatches(&e.Source, focus) && !focusMatches(&e.Destination, focus))) {
 			continue
 		}
 		key := [2]string{src, dst}
@@ -104,6 +104,12 @@ func serviceGraph(entries []*api.Entry, focus string) []GraphEdge {
 		out = append(out, a.GraphEdge)
 	}
 	sort.Slice(out, func(i, j int) bool {
+		if rank == "errors" && out[i].Errors != out[j].Errors {
+			return out[i].Errors > out[j].Errors
+		}
+		if rank == "p95" && out[i].P95Ms != out[j].P95Ms {
+			return out[i].P95Ms > out[j].P95Ms
+		}
 		if out[i].Count != out[j].Count {
 			return out[i].Count > out[j].Count
 		}

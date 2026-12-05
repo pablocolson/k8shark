@@ -1,5 +1,5 @@
 import { describe, expect, it, vi, beforeEach } from "vitest";
-import { render, screen } from "@testing-library/react";
+import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { EntryDetail } from "./EntryDetail";
 import type { Entry } from "../types";
@@ -204,4 +204,44 @@ describe("EntryDetail", () => {
     const panel = container.querySelector(".detail") as HTMLElement;
     expect(panel.style.width).toBe("320px");
   });
+});
+
+it("previews a finding and copies only the displayed shareable fields", async () => {
+  const user = userEvent.setup();
+  const writeText = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue();
+  const shareEntry: Entry = {
+    ...httpEntry,
+    request: {
+      ...httpEntry.request,
+      summary: "POST /api/cart?token=query-secret",
+      path: "https://user:authority-secret@backend/api/cart?token=query-secret#fragment-secret",
+      headers: { authorization: "header-secret" },
+      body: "request-secret",
+      http: { query: { token: "query-map-secret" } },
+    },
+    response: { ...httpEntry.response, body: "response-secret" },
+    pairing: "unpaired-request",
+    appsec: { action: "ban", checkedAt: httpEntry.timestamp },
+    policy: { verdict: "DROPPED", direction: "egress", dropReason: "POLICY_DENIED" },
+  };
+  history.replaceState(null, "", "/?filter=scope-secret");
+  try {
+    render(<EntryDetail entry={shareEntry} onClose={vi.fn()} />);
+    await user.click(screen.getByRole("button", { name: "Copy finding" }));
+    const preview = within(screen.getByRole("dialog", { name: "Finding preview" }));
+    expect(writeText).not.toHaveBeenCalled();
+    const text = preview.getByText(/shop\/frontend → orders\/backend/).textContent!;
+    for (const value of [
+      shareEntry.timestamp, "http", "POST /api/cart", "Status success 200", "Latency unavailable",
+      "Pairing unpaired-request", "AppSec ban", "Cilium DROPPED egress POLICY_DENIED",
+      `${location.origin}/?entry=e1`,
+    ]) expect(text).toContain(value);
+    expect(text).not.toContain("secret");
+
+    await user.click(preview.getByRole("button", { name: "Copy to clipboard" }));
+    expect(writeText).toHaveBeenCalledExactlyOnceWith(text);
+  } finally {
+    writeText.mockRestore();
+    history.replaceState(null, "", "/");
+  }
 });

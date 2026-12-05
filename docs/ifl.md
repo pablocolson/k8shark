@@ -71,6 +71,7 @@ Which operators a given field accepts depends on its **type**:
 | `src.name` `dst.name` | string (k8s pod/service name) |
 | `src.namespace` `dst.namespace` | string |
 | `src.workload` `dst.workload` | string (owning Deployment/StatefulSet/…) |
+| `src.node` `dst.node` | string (case-sensitive equality; service graph identity: workload, then name, then IP, prefixed with namespace when present) |
 | `src.ip` `dst.ip` | string |
 | `src.port` `dst.port` | number |
 

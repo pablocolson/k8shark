@@ -1,4 +1,5 @@
 import { useMemo } from "react";
+import { Modal } from "./Modal";
 import type { Entry } from "../types";
 
 // Above this many lines the O(n*m) LCS diff below gets expensive; just show
@@ -82,21 +83,26 @@ const META_ROWS: Array<[string, (e: Entry) => string]> = [
   ["summary", (e) => e.request.summary || "—"],
 ];
 
-export function CompareView({ a, b, onClose }: { a: Entry; b: Entry; onClose: () => void }) {
+export function CompareView({ a, b, onClose, restoreFocus }: {
+  a: Entry;
+  b: Entry;
+  onClose: () => void;
+  restoreFocus: () => void;
+}) {
   const bodyA = a.response.body ?? "";
   const bodyB = b.response.body ?? "";
   const hasBodies = !!(a.response.body || b.response.body);
   const rows = useMemo(() => META_ROWS.map(([label, get]) => [label, get(a), get(b)] as const), [a, b]);
 
   return (
-    <div className="compare-overlay">
+    <Modal className="compare-overlay" titleId="compare-title" onClose={onClose} restoreFocus={restoreFocus}>
       <div className="compare-head">
-        <span className="compare-title">Compare entries</span>
+        <h2 className="compare-title" id="compare-title">Compare entries</h2>
         <button type="button" className="icon-btn" onClick={onClose} title="close" aria-label="close compare">
           ✕
         </button>
       </div>
-      <div className="compare-body">
+      <div className="compare-body" role="region" aria-label="Entry comparison" tabIndex={0}>
         <table className="kv compare-meta">
           <thead>
             <tr>
@@ -123,6 +129,6 @@ export function CompareView({ a, b, onClose }: { a: Entry; b: Entry; onClose: ()
           </>
         )}
       </div>
-    </div>
+    </Modal>
   );
 }

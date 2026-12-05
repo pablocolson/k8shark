@@ -1,5 +1,6 @@
 import { describe, expect, it, vi, beforeEach } from "vitest";
-import { render, waitFor, fireEvent } from "@testing-library/react";
+import { render, waitFor, fireEvent, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { Timeline } from "./Timeline";
 import type { TimelineBucket } from "../types";
 
@@ -121,4 +122,26 @@ describe("Timeline", () => {
     fireEvent.mouseLeave(svg);
     expect(onRangeSelect).not.toHaveBeenCalled();
   });
+});
+
+it("keeps the original half-open range in the keyboard picker after buckets refresh", async () => {
+  const buckets = [bucket(0, 10), bucket(1, 5), bucket(2, 20), bucket(3, 8)];
+  stubTimeline(buckets);
+  const onRangeSelect = vi.fn();
+  const user = userEvent.setup();
+  const { rerender } = render(<Timeline filter="" onRangeSelect={onRangeSelect} />);
+  const trigger = await screen.findByText("Select timeline range");
+  await user.tab();
+  expect(trigger).toHaveFocus();
+  await user.keyboard("{Enter}");
+  await user.selectOptions(screen.getByLabelText("First bucket"), buckets[1].start);
+  await user.selectOptions(screen.getByLabelText("Last bucket"), buckets[2].start);
+  stubTimeline([bucket(3, 5), bucket(4, 10)], 120);
+  rerender(<Timeline filter="http" onRangeSelect={onRangeSelect} />);
+  await screen.findByRole("img", { name: /2 buckets of 120s/ });
+  await user.tab();
+  expect(screen.getByRole("button", { name: "Apply timeline range" })).toHaveFocus();
+  await user.keyboard("{Enter}");
+  expect(onRangeSelect).toHaveBeenCalledExactlyOnceWith(buckets[1].start, buckets[3].start);
+  expect(trigger).toHaveFocus();
 });

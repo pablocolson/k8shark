@@ -106,7 +106,7 @@ user-visible capability.
   `/api/entry/{id}`, `/api/stats`, `/api/stats/history`, `/api/summary` (group by workload/namespace/
   `http_route`/any field, ranked by `count|errors|errorRate|p95|p50` before `limit`, `minCount`),
   `/api/error-clusters` (namespace-qualified signatures, baseline seen/absent/unknown), `/api/traffic/diff`
-  (two windows or `lookback`, coverage-aware novelty), `/api/timeline`, `/api/graph` (service graph, bounded),
+  (two windows or `lookback`, coverage-aware novelty), `/api/timeline`, `/api/graph` (service graph, ranked and bounded),
   `/api/pcap` (synthesized pcap), `/api/workers`, `/api/fields`, `/api/policies`, `/api/appsec`,
   `/api/namespaces/flows`, capture session endpoints.
 - **WebSocket fan-out** to dashboards with live server-side filters (`MsgFilter`), shared batch bytes per
@@ -138,13 +138,15 @@ user-visible capability.
 ### Dashboard (`ui/`)
 - **List**: virtualized live table, pause/resume, protocol pills and status chips, entry detail (overview,
   request/response, headers, bodies with JSON rendering, raw hex, L4 metadata, Cilium verdict panel), copy as
-  cURL, pin + **Compare** two entries (body diff), permalinks.
+  cURL, pin + **Compare** two entries (body diff), and a previewable plain-text finding with an entry permalink.
 - **Shared incident scope**: one Live/fixed time range (presets, editable bounds, URL-backed) across List, Top,
   Map and Failures; **drill-downs add removable filter chips** (`(base) and (chip)…`) instead of replacing the query;
   "open whole trace" with one-click restore of the previous scope.
-- **Filter bar**: IFL with autocomplete (fields, operators, observed values), recent filters, examples.
-- **Timeline** with brush-to-range; **Top** (server-ranked groups by calls/errors/error %/p50/p95 with
-  min-samples, "slowest requests"); **Map** (service graph); **Policies** (Cilium); **Namespaces** (crossing
+- **Filter bar**: IFL with autocomplete (fields, operators, observed values), recent filters, examples, locally saved incident views, and a Copy link action for the current scope and
+  selected entry. A missing linked entry leaves the incident scope open.
+- **Timeline** with drag or keyboard selection of a bucket range; **Top** (server-ranked groups by calls/errors/error %/p50/p95 with
+  min-samples, "slowest requests"); **Map** (live overview and hub-ranked inbound/outbound dependencies for the focused service, with
+  directed call/error drill-downs); **Policies** (Cilium); **Namespaces** (crossing
   matrix, ingress hairpins, policy readiness).
 - **Compare windows**: server-ranked volume, error-rate, and p95 changes by workload, namespace, or HTTP
   route, with retained coverage and one-click switching between windows in List drill-downs.
@@ -154,7 +156,8 @@ user-visible capability.
 - **Explained empty/stale states** (capture off, workers starting, no matches, request failed, stale Top).
 - **Capture controls**: start/stop on-demand sessions with duration, "capture off" state, auto-off notice.
 - **Exports**: JSON, CSV, pcap (hub-synthesized).
-- Light/dark theme, keyboard navigation, resizable detail panel.
+- Light/dark theme, keyboard sorting and row navigation, a focus-trapped comparison dialog with focus
+  restoration, and a resizable detail panel.
 
 ### MCP server (`k8shark mcp`, stdio JSON-RPC, no SDK)
 - Tools: `get_stats`, `list_entries` (bounded JSON pages, `nextCursor`, `sort: newest|slowest`), `get_entry`
