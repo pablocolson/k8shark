@@ -1,6 +1,9 @@
 package hub
 
 import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -89,6 +92,50 @@ func TestSummarizeUnknownFieldYieldsNothing(t *testing.T) {
 	}
 	if validGroupBy("workload") == false || validGroupBy("dst.name") == false {
 		t.Error("workload / dst.name should be valid groupBy keys")
+	}
+}
+
+func TestHandleSummaryCountsContributionsBeforeLimit(t *testing.T) {
+	s := New(discardLogger(), Options{})
+	now := time.Now()
+	web := api.Endpoint{Namespace: "shop", Workload: "web"}
+	apiServer := api.Endpoint{Namespace: "prod", Workload: "api"}
+	unknown := api.Endpoint{}
+	for _, entry := range []*api.Entry{
+		mkEntry(now, api.ProtocolHTTP, "success", 1, web, apiServer),
+		mkEntry(now, api.ProtocolHTTP, "success", 1, web, apiServer),
+		mkEntry(now, api.ProtocolHTTP, "success", 1, web, web),
+		mkEntry(now, api.ProtocolHTTP, "success", 1, web, unknown),
+		mkEntry(now, api.ProtocolHTTP, "success", 1, unknown, unknown),
+		mkEntry(now, api.ProtocolDNS, "success", 1, apiServer, web),
+	} {
+		s.store.add(entry)
+	}
+	for _, tc := range []struct {
+		groupBy, mode, key string
+		contributions      int64
+		count              int64
+	}{
+		{"workload", "distinctEndpoints", "shop/web", 6, 4},
+		{"namespace", "distinctEndpoints", "shop", 6, 4},
+		{"dst.namespace", "fieldValue", "prod", 3, 2},
+		{"protocol", "fieldValue", "http", 5, 5},
+	} {
+		t.Run(tc.groupBy, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			s.handleSummary(rec, httptest.NewRequest(http.MethodGet,
+				"/api/summary?limit=1&filter=protocol%20%3D%3D%20http&groupBy="+tc.groupBy, nil))
+			var out summaryResponse
+			if err := json.Unmarshal(rec.Body.Bytes(), &out); rec.Code != http.StatusOK || err != nil {
+				t.Fatalf("status = %d, decode = %v: %s", rec.Code, err, rec.Body.String())
+			}
+			if out.Total != 5 || out.TotalContributions != tc.contributions || out.GroupCountMode != tc.mode {
+				t.Errorf("summary = %+v, want total 5, contributions %d, mode %s", out, tc.contributions, tc.mode)
+			}
+			if len(out.Groups) != 1 || out.Groups[0].Key != tc.key || out.Groups[0].Count != tc.count {
+				t.Errorf("groups = %+v, want only %q with count %d", out.Groups, tc.key, tc.count)
+			}
+		})
 	}
 }
 

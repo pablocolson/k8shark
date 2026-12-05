@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -260,6 +261,11 @@ func (s *Server) callTool(ctx context.Context, req rpcRequest) rpcResponse {
 		s.log.Warn("tool failed", "tool", p.Name, "err", err)
 		return s.ok(req.ID, toolError(err.Error()))
 	}
+	if len(text) > maxToolTextBytes && json.Valid([]byte(text)) {
+		return s.ok(req.ID, toolError(fmt.Sprintf(
+			`{"error":"JSON result exceeds the tool output limit; narrow the filter or use a smaller limit","truncated":true,"maxBytes":%d,"originalBytes":%d}`,
+			maxToolTextBytes, len(text))))
+	}
 	return s.ok(req.ID, toolResult(capText(text), false))
 }
 
@@ -268,9 +274,8 @@ func (s *Server) callTool(ctx context.Context, req rpcRequest) rpcResponse {
 // big) can't blow past the calling agent's context window.
 const maxToolTextBytes = 100_000
 
-// capText truncates s to at most maxToolTextBytes (at a valid UTF-8
-// boundary), appending an explicit notice — never a silent, misleadingly
-// "complete-looking" cut — that also says how to get a smaller result.
+// capText caps the plain-text payload at a valid UTF-8 boundary, then
+// appends a notice explaining how to get a smaller result.
 func capText(s string) string {
 	if len(s) <= maxToolTextBytes {
 		return s
@@ -411,7 +416,10 @@ func (s *Server) registerTools() {
 		{
 			name: "get_traffic_summary",
 			description: "Aggregate the buffered traffic per group: entry count, error/warning counts, protocols and " +
-				"latency percentiles (p50/p95/max) per workload, namespace, or any filter field. The fastest way to answer " +
+				"latency percentiles (p50/p95/max) per workload, namespace, or any filter field. total counts matching " +
+				"entries once. For workload and namespace, an entry contributes once to each distinct known endpoint " +
+				"group, so cross-group traffic counts in both groups. Use totalContributions (sum of group counts before " +
+				"the limit) as the denominator for shares of grouped traffic. The fastest way to answer " +
 				"\"which service is failing/slow?\" — prefer this over pulling raw entries.",
 			inputSchema: map[string]any{
 				"type": "object",
@@ -432,7 +440,8 @@ func (s *Server) registerTools() {
 			name: "get_service_graph",
 			description: "Get the service dependency graph from buffered traffic: one directed src→dst edge per " +
 				"workload pair (falling back to pod/service name, then IP) with call count, error/warning counts and " +
-				"latency percentiles (p50/p95/max), busiest edges first. Use it to walk the call chain around an " +
+				"latency percentiles (p50/p95/max), busiest edges first. totalEdges counts all matching edges before " +
+				"the limit; truncated is true if only the busiest subset is returned. Use it to walk the call chain around an " +
 				"incident — who calls the failing service, and what does it call downstream — before assigning blame " +
 				"to a single hop. Pass focus to restrict to edges touching one service.",
 			inputSchema: map[string]any{
@@ -441,6 +450,10 @@ func (s *Server) registerTools() {
 					"filter": map[string]any{"type": "string", "description": filterDesc},
 					"since":  sinceProp,
 					"until":  untilProp,
+					"limit": map[string]any{
+						"type":        "integer",
+						"description": "Maximum edges to return (default 50, clamped to 1–500).",
+					},
 					"focus": map[string]any{
 						"type": "string",
 						"description": "Restrict to edges where one endpoint is this service, matched exactly " +
@@ -557,7 +570,8 @@ func (s *Server) registerTools() {
 		s.tools = append(s.tools, &tool{
 			name: "start_pcap",
 			description: "Export the hub's buffered traffic to a local PCAP file and return its path, ready to " +
-				"open in Wireshark/tshark. Each captured L7 entry becomes a synthesized request/response pair " +
+				"open in Wireshark/tshark. The next export replaces that file; copy it to keep it. " +
+				"Each captured L7 entry becomes a synthesized request/response pair " +
 				"(real endpoints and, when known, real L4 metadata, but reconstructed headers — not a wire " +
 				"capture). Optionally scope with an IFL filter and/or a time window. Also callable as export_pcap.",
 			inputSchema: map[string]any{
@@ -698,6 +712,7 @@ func (s *Server) handleTrafficSummary(ctx context.Context, args map[string]any) 
 // edges with per-edge counts and latency percentiles, aggregated hub-side.
 func (s *Server) handleGetServiceGraph(ctx context.Context, args map[string]any) (string, error) {
 	q := url.Values{}
+	q.Set("limit", strconv.Itoa(argInt(args, "limit", 50)))
 	if f := argString(args, "filter"); f != "" {
 		q.Set("filter", f)
 	}
@@ -772,7 +787,7 @@ func (s *Server) handleListWorkloads(ctx context.Context, _ map[string]any) (str
 
 // handleExportPcap fetches the hub's GET /api/pcap (which synthesizes a classic
 // .pcap from the buffered entries, honoring the same filter/since/until as the
-// other read tools), writes it to a temp file, and returns the path plus a
+// other read tools), replaces the last local export, and returns the path plus a
 // one-line Wireshark/tshark hint. This is the one tool with a local side effect
 // (the written file); the hub stays read-only.
 func (s *Server) handleExportPcap(ctx context.Context, args map[string]any) (string, error) {
@@ -796,20 +811,41 @@ func (s *Server) handleExportPcap(ctx context.Context, args map[string]any) (str
 		return "", fmt.Errorf("hub returned %d: %s", status, strings.TrimSpace(string(body)))
 	}
 
-	f, err := os.CreateTemp("", "k8shark-*.pcap")
+	cache, err := os.UserCacheDir()
 	if err != nil {
-		return "", fmt.Errorf("creating pcap file: %w", err)
+		return "", fmt.Errorf("locating pcap cache directory: %w", err)
 	}
-	name := f.Name()
+	dir := filepath.Join(cache, "k8shark", "captures")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", fmt.Errorf("creating pcap cache directory: %w", err)
+	}
+	f, err := os.CreateTemp(dir, ".pcap-*")
+	if err != nil {
+		return "", fmt.Errorf("staging pcap file: %w", err)
+	}
+	staged := f.Name()
+	defer func() {
+		if staged != "" {
+			if err := os.Remove(staged); err != nil {
+				s.log.Warn("removing staged pcap failed", "path", staged, "err", err)
+			}
+		}
+	}()
 	if _, err := f.Write(body); err != nil {
 		_ = f.Close()
-		return "", fmt.Errorf("writing pcap file %s: %w", name, err)
+		return "", fmt.Errorf("writing pcap file %s: %w", staged, err)
 	}
 	if err := f.Close(); err != nil {
-		return "", fmt.Errorf("closing pcap file %s: %w", name, err)
+		return "", fmt.Errorf("closing pcap file %s: %w", staged, err)
 	}
+	name := filepath.Join(dir, "latest.pcap")
+	if err := os.Rename(staged, name); err != nil {
+		return "", fmt.Errorf("publishing pcap file %s: %w", name, err)
+	}
+	staged = ""
+	s.log.Info("exported pcap", "path", name)
 	return fmt.Sprintf("Exported %d bytes of synthesized PCAP to %s\n"+
-		"Open it in Wireshark, or: tshark -r %s", len(body), name, name), nil
+		"Open it in Wireshark, or pass this path to tshark with -r.", len(body), name), nil
 }
 
 // --- hub HTTP helpers ------------------------------------------------------

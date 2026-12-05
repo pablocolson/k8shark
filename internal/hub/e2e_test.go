@@ -15,6 +15,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -72,6 +73,42 @@ func httpEntry(id string) *api.Entry {
 		Status:    "success",
 		Request:   api.Payload{Method: "GET", Path: "/" + id, Summary: "GET /" + id},
 		Response:  api.Payload{StatusCode: 200, Summary: "200 OK"},
+	}
+}
+
+func TestWorkerReconnectKeepsReplacementConnected(t *testing.T) {
+	s := New(discardLogger(), Options{})
+	ts := httptest.NewServer(s.handler())
+	defer ts.Close()
+
+	connect := func(version string) *websocket.Conn {
+		c := dialWS(t, wsURL(ts.URL, "/ws/worker"), nil)
+		t.Cleanup(func() { _ = c.Close() })
+		writeEnvelope(t, c, api.Envelope{Type: api.MsgHello, Hello: &api.Hello{Node: "node-a", Version: version}})
+		waitFor(t, func() bool {
+			rows := s.workerSnapshot()
+			return len(rows) == 1 && rows[0].Connected && rows[0].Version == version
+		}, "worker "+version+" to register")
+		return c
+	}
+	closeWorker := func(c *websocket.Conn) {
+		t.Helper()
+		if err := c.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	old, current := connect("old"), connect("current")
+	closeWorker(old)
+	waitFor(t, func() bool { return atomic.LoadInt32(&s.workerCount) == 1 }, "old worker handler to return")
+	if rows := s.workerSnapshot(); len(rows) != 1 || !rows[0].Connected || rows[0].Version != "current" {
+		t.Fatalf("worker registry after stale disconnect = %+v, want current worker connected", rows)
+	}
+
+	closeWorker(current)
+	waitFor(t, func() bool { return atomic.LoadInt32(&s.workerCount) == 0 }, "current worker handler to return")
+	if rows := s.workerSnapshot(); len(rows) != 1 || rows[0].Connected {
+		t.Fatalf("worker registry after current disconnect = %+v, want worker disconnected", rows)
 	}
 }
 

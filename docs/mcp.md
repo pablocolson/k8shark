@@ -74,7 +74,8 @@ generates one by default), pass it with `--hub-token` or the
 | Tool | Answers |
 |------|---------|
 | `get_stats` | Current totals: entries/sec, per-protocol and per-status counts, workers. |
-| `get_traffic_summary` | Aggregates per workload/namespace/field: volume, error rate, p50/p95/max latency. |
+| `get_traffic_summary` | Aggregates per workload/namespace/field: volume, error rate, p50/p95/max latency. See how group counts work below. |
+| `get_service_graph` | Directed service dependencies, busiest first. `/api/graph` and the tool default to 50 edges (`limit` clamped to 1–500) and return `totalEdges` before the limit and `truncated` when edges were omitted. |
 | `get_timeline` | Bucketed entries/errors/warnings over a time window. |
 | `diff_traffic` | What changed between two time windows (volume, error-rate, p95 deltas per group). |
 | `find_error_clusters` | Error/warning entries grouped by signature, with example entry IDs. |
@@ -83,12 +84,22 @@ generates one by default), pass it with `--hub-token` or the
 | `get_workers` | Per-node capture status: ring drops, TLS capture, paused state. |
 | `list_filter_fields` | The IFL field catalog (call before writing non-trivial filters). |
 | `list_namespaces`, `list_workloads` | Observed namespaces/workloads to scope filters. |
-| `start_pcap` | Placeholder, only registered with `--allow-capture`. |
+| `start_pcap` (`export_pcap`) | Exports buffered traffic as a synthesized PCAP. Available only with `--allow-capture`. Returns the path to `k8shark/captures/latest.pcap` in the user's cache; copy it elsewhere to keep it before another export replaces it. |
 
 All tools except `start_pcap` are annotated `readOnlyHint: true`, so clients
-that understand annotations can auto-approve them. Tool output is capped at
-100 KB with an explicit truncation notice; `list_entries` pages with
-`before_seq` when a page is full.
+that understand annotations can auto-approve them. Oversized JSON results
+return a structured tool error rather than partial JSON. Plain-text payloads
+over 100 KB get a truncation notice; `list_entries` pages with `before_seq`
+when a page is full.
+
+For `/api/summary` and `get_traffic_summary`, `total` counts each matching
+entry once. With `groupCountMode: "distinctEndpoints"` (workload or namespace),
+traffic between different known groups counts once in each; traffic within the
+same group counts once, and unknown groups are omitted. `groupCountMode:
+"fieldValue"` counts an entry only if the selected field has a value. Use
+`groups[].count / totalContributions` for shares of grouped traffic when the
+denominator is nonzero: `totalContributions` sums all group counts before the
+group limit, so it can differ from `total`.
 
 ## Notes
 

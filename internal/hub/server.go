@@ -539,15 +539,16 @@ func (s *Server) handleWorker(w http.ResponseWriter, r *http.Request) {
 	// row is this connection's registry row, resolved once at hello so the
 	// per-entry bookkeeping below is two atomic stores rather than a map
 	// lookup under a global mutex. nil until hello arrives (a pre-hello
-	// connection isn't tracked at all — see workerRow).
+	// connection isn't tracked at all — see workerRowLocked).
 	var row *workerEntry
 	defer func() {
-		s.workerUpdate(node, func(wi *workerInfo) { wi.Connected = false })
 		s.wmu.Lock()
-		// Only remove if this connection's channel is still the registered
-		// one — a reconnect for the same node may have already replaced it.
+		// A reconnect may already own the channel and registry status.
 		if s.workerConns[node] == send {
 			delete(s.workerConns, node)
+			if row != nil {
+				row.info.Connected = false
+			}
 		}
 		s.wmu.Unlock()
 		close(send)
@@ -569,14 +570,14 @@ func (s *Server) handleWorker(w http.ResponseWriter, r *http.Request) {
 				version := env.Hello.Version
 				s.log.Info("worker connected", "node", node, "version", version)
 				now := time.Now()
-				row = s.workerRow(node)
-				s.workerUpdate(node, func(wi *workerInfo) {
-					wi.Version = version
-					wi.Connected = true
-					wi.ConnectedAt = now
-					wi.LastSeen = now
-				})
 				s.wmu.Lock()
+				row = s.workerRowLocked(node)
+				if row != nil {
+					row.info.Version = version
+					row.info.Connected = true
+					row.info.ConnectedAt = now
+					row.info.LastSeen = now
+				}
 				s.workerConns[node] = send
 				s.wmu.Unlock()
 			}
@@ -809,26 +810,22 @@ func (s *Server) captureTick(ctx context.Context, now time.Time) {
 
 // workerUpdate applies fn to node's registry row, creating it on first sight.
 // A pre-hello connection ("unknown" node) is not tracked. This is the cold
-// path (connect/disconnect, periodic worker stats) — the per-entry counters go
+// path for periodic worker stats — the per-entry counters go
 // through workerEntry's atomics instead, see handleWorker.
 func (s *Server) workerUpdate(node string, fn func(*workerInfo)) {
-	if we := s.workerRow(node); we != nil {
-		s.wmu.Lock()
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	if we := s.workerRowLocked(node); we != nil {
 		fn(&we.info)
-		s.wmu.Unlock()
 	}
 }
 
-// workerRow returns node's registry row, creating it on first sight, or nil
-// for an untracked ("" / pre-hello "unknown") node. handleWorker resolves the
-// row once at hello and then updates its atomics directly, so the per-entry
-// path costs neither a map lookup nor wmu.
-func (s *Server) workerRow(node string) *workerEntry {
+// workerRowLocked returns or creates node's registry row under wmu. A
+// pre-hello ("unknown") or empty node is not tracked.
+func (s *Server) workerRowLocked(node string) *workerEntry {
 	if node == "" || node == "unknown" {
 		return nil
 	}
-	s.wmu.Lock()
-	defer s.wmu.Unlock()
 	we := s.workers[node]
 	if we == nil {
 		we = &workerEntry{info: workerInfo{Node: node}}
@@ -1503,10 +1500,18 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 	body, err := s.cachedAgg(key, func() ([]byte, error) {
 		entries := s.store.recent(s.store.capacity, pred)
 		groups := summarize(entries, groupBy)
-		if len(groups) > limit {
-			groups = groups[:limit]
+		mode := "fieldValue"
+		if groupBy == "workload" || groupBy == "namespace" {
+			mode = "distinctEndpoints"
 		}
-		return json.Marshal(map[string]any{"groupBy": groupBy, "total": len(entries), "groups": groups})
+		var contributions int64
+		for _, group := range groups {
+			contributions += group.Count
+		}
+		return json.Marshal(summaryResponse{
+			GroupBy: groupBy, Total: len(entries), TotalContributions: contributions,
+			GroupCountMode: mode, Groups: groups[:min(len(groups), limit)],
+		})
 	})
 	if err != nil {
 		http.Error(w, "encode summary: "+err.Error(), http.StatusInternalServerError)
@@ -1548,13 +1553,23 @@ func (s *Server) handleTimeline(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// handleGraph serves GET /api/graph?filter=&since=&until=&focus=, aggregating
+// handleGraph serves GET /api/graph?filter=&since=&until=&focus=&limit=, aggregating
 // the buffered entries into the service call graph: one directed src→dst edge
 // per node pair with counts, error/warning totals and latency percentiles.
 // focus restricts to edges touching one service, matched against either
 // endpoint's workload, name, or namespace-qualified node label. See
 // serviceGraph (graph.go).
 func (s *Server) handleGraph(w http.ResponseWriter, r *http.Request) {
+	query := r.URL.Query()
+	limit := defaultGraphLimit
+	if v := query.Get("limit"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			http.Error(w, "limit must be an integer", http.StatusBadRequest)
+			return
+		}
+		limit = clampInt(n, 1, maxGraphLimit)
+	}
 	pred, err := s.queryPredicate(r)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
@@ -1563,7 +1578,10 @@ func (s *Server) handleGraph(w http.ResponseWriter, r *http.Request) {
 	key := "graph:" + r.URL.RequestURI()
 	body, err := s.cachedAgg(key, func() ([]byte, error) {
 		entries := s.store.recent(s.store.capacity, pred)
-		return json.Marshal(map[string]any{"edges": serviceGraph(entries, r.URL.Query().Get("focus"))})
+		edges := serviceGraph(entries, query.Get("focus"))
+		return json.Marshal(graphResponse{
+			Edges: edges[:min(len(edges), limit)], TotalEdges: len(edges), Truncated: len(edges) > limit,
+		})
 	})
 	if err != nil {
 		http.Error(w, "encode graph: "+err.Error(), http.StatusInternalServerError)

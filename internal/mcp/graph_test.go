@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/url"
+	"strings"
 	"testing"
 )
 
@@ -22,7 +23,7 @@ func TestGetServiceGraphRelaysAndRendersEdges(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"edges":[` +
 			`{"src":"shop/web","dst":"shop/payment","count":12,"errors":3,"warnings":1,"p50Ms":8,"p95Ms":40,"maxMs":90},` +
-			`{"src":"shop/payment","dst":"data/pg","count":5,"errors":0,"warnings":0,"p50Ms":2,"p95Ms":6,"maxMs":9}]}`))
+			`{"src":"shop/payment","dst":"data/pg","count":5,"errors":0,"warnings":0,"p50Ms":2,"p95Ms":6,"maxMs":9}],"totalEdges":3,"truncated":true}`))
 	}, "")
 	defer ts.Close()
 
@@ -31,6 +32,7 @@ func TestGetServiceGraphRelaysAndRendersEdges(t *testing.T) {
 		"since":  "15m",
 		"until":  "5m",
 		"focus":  "shop/payment",
+		"limit":  2,
 	})
 	if isErr {
 		t.Fatalf("get_service_graph failed: %s", resultText(t, m))
@@ -44,6 +46,7 @@ func TestGetServiceGraphRelaysAndRendersEdges(t *testing.T) {
 		"since":  "15m",
 		"until":  "5m",
 		"focus":  "shop/payment",
+		"limit":  "2",
 	} {
 		if got := gotQuery.Get(arg); got != want {
 			t.Errorf("hub query %s = %q, want %q", arg, got, want)
@@ -58,6 +61,8 @@ func TestGetServiceGraphRelaysAndRendersEdges(t *testing.T) {
 			Errors int64  `json:"errors"`
 			P95Ms  int64  `json:"p95Ms"`
 		} `json:"edges"`
+		TotalEdges int  `json:"totalEdges"`
+		Truncated  bool `json:"truncated"`
 	}
 	text := resultText(t, m)
 	if err := json.Unmarshal([]byte(text), &out); err != nil {
@@ -65,6 +70,9 @@ func TestGetServiceGraphRelaysAndRendersEdges(t *testing.T) {
 	}
 	if len(out.Edges) != 2 {
 		t.Fatalf("rendered %d edges, want 2:\n%s", len(out.Edges), text)
+	}
+	if out.TotalEdges != 3 || !out.Truncated {
+		t.Errorf("totalEdges = %d, truncated = %t, want 3/true", out.TotalEdges, out.Truncated)
 	}
 	e := out.Edges[0]
 	if e.Src != "shop/web" || e.Dst != "shop/payment" || e.Count != 12 || e.Errors != 3 || e.P95Ms != 40 {
@@ -86,7 +94,30 @@ func TestGetServiceGraphOmitsAbsentArgs(t *testing.T) {
 	if m, isErr := callToolResult(t, s, "get_service_graph", map[string]any{}); isErr {
 		t.Fatalf("get_service_graph failed: %s", resultText(t, m))
 	}
-	if len(gotQuery) != 0 {
-		t.Errorf("hub query = %v, want no params when no args are given", gotQuery)
+	if len(gotQuery) != 1 || gotQuery.Get("limit") != "50" {
+		t.Errorf("hub query = %v, want only limit=50 by default", gotQuery)
+	}
+}
+
+func TestGetServiceGraphOversizedJSONIsToolError(t *testing.T) {
+	s, ts := fakeHub(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"edges":[{"src":"` + strings.Repeat("x", maxToolTextBytes) + `","dst":"api"}]}`))
+	}, "")
+	defer ts.Close()
+
+	m, isErr := callToolResult(t, s, "get_service_graph", nil)
+	text := resultText(t, m)
+	var out struct {
+		Error         string `json:"error"`
+		Truncated     bool   `json:"truncated"`
+		MaxBytes      int    `json:"maxBytes"`
+		OriginalBytes int    `json:"originalBytes"`
+	}
+	if !isErr || len(text) > maxToolTextBytes {
+		t.Fatalf("oversized JSON: isError=%t, result size=%d", isErr, len(text))
+	}
+	if err := json.Unmarshal([]byte(text), &out); err != nil || !out.Truncated || out.Error == "" ||
+		out.MaxBytes != maxToolTextBytes || out.OriginalBytes <= out.MaxBytes {
+		t.Fatalf("expected structured truncation error; decode=%v, result=%+v", err, out)
 	}
 }

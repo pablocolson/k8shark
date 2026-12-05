@@ -6,6 +6,17 @@ import (
 	"github.com/pablocolson/k8shark/pkg/api"
 )
 
+const (
+	defaultGraphLimit = 50
+	maxGraphLimit     = 500
+)
+
+type graphResponse struct {
+	Edges      []GraphEdge `json:"edges"`
+	TotalEdges int         `json:"totalEdges"`
+	Truncated  bool        `json:"truncated"`
+}
+
 // GraphEdge is one row of /api/graph: all buffered traffic from one source
 // node to one destination node, with latency percentiles from ElapsedMs.
 type GraphEdge struct {
